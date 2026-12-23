@@ -31,7 +31,7 @@ md5 = "0.8.1"
 memchr = "2.8.3"
 qrcodegen = "1.8.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
-russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs", "rsa"] }
+russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "rsa"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
