@@ -9,9 +9,11 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(any(test, debug_assertions))]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::countries::RuleInput;
+#[cfg(any(test, debug_assertions))]
+use crate::exclusive::Exclusive;
 use crate::net::Network;
 use crate::sites::Plan;
 
@@ -31,8 +33,72 @@ pub trait Firewall: Send {
     /// The packets each policy rule matched, by its counter's name, as
     /// `policy_firewall::counter_name` gives it.
     fn policy_counts(&mut self) -> Result<BTreeMap<String, u64>, String>;
+    /// Has the ports behind Cloudflare's proxy admit Cloudflare's published
+    /// `ranges`, in place of the ranges they admitted, in one change.
+    fn set_cloudflare(&mut self, ranges: &[Network]) -> Result<(), String>;
     /// The firewall firewall.sh loaded.
     fn backend(&self) -> Backend;
+}
+
+/// The nftables sets of Cloudflare's IPv4 and IPv6 ranges, which the ports
+/// behind Cloudflare's proxy admit.
+pub const CLOUDFLARE4: &str = "cloudflare4";
+pub const CLOUDFLARE6: &str = "cloudflare6";
+
+/// With iptables, the chain the ports behind Cloudflare's proxy jump to
+/// after their admitted networks: it leaves Cloudflare's ranges to the
+/// rules after ocpanel's and drops every other address.
+pub const CLOUDFLARE_CHAIN: &str = "VPN_CLOUDFLARE";
+
+/// The nft commands that replace the Cloudflare sets' elements with
+/// `ranges`, as one transaction; each set is made first if missing.
+pub fn nft_cloudflare(ranges: &[Network]) -> String {
+    let mut commands = String::new();
+    for (set, kind, v4) in [
+        (CLOUDFLARE4, "ipv4_addr", true),
+        (CLOUDFLARE6, "ipv6_addr", false),
+    ] {
+        commands.push_str(&format!(
+            "add set inet {TABLE} {set} {{ type {kind}; flags interval; }}\n\
+             flush set inet {TABLE} {set}\n"
+        ));
+        let members: Vec<String> = ranges
+            .iter()
+            .filter(|range| range.is_ipv4() == v4)
+            .map(ToString::to_string)
+            .collect();
+        if !members.is_empty() {
+            commands.push_str(&format!(
+                "add element inet {TABLE} {set} {{ {} }}\n",
+                members.join(", ")
+            ));
+        }
+    }
+    commands
+}
+
+/// The rules of the family's Cloudflare chain for `ranges`: each range of
+/// the family returns, and every other address is dropped.
+pub fn cloudflare_chain_rules(ranges: &[Network], v4: bool) -> Vec<String> {
+    let mut rules: Vec<String> = ranges
+        .iter()
+        .filter(|range| range.is_ipv4() == v4)
+        .map(|range| format!("-s {range} -j RETURN"))
+        .collect();
+    rules.push("-j DROP".to_owned());
+    rules
+}
+
+/// The iptables-restore input, for `--noflush`, that replaces the rules of
+/// the family's Cloudflare chain with those `ranges` give; the chain is made
+/// first if missing.
+pub fn iptables_cloudflare(ranges: &[Network], v4: bool) -> String {
+    let mut input = format!("*filter\n:{CLOUDFLARE_CHAIN} - [0:0]\n-F {CLOUDFLARE_CHAIN}\n");
+    for rule in cloudflare_chain_rules(ranges, v4) {
+        input.push_str(&format!("-A {CLOUDFLARE_CHAIN} {rule}\n"));
+    }
+    input.push_str("COMMIT\n");
+    input
 }
 
 /// The firewall firewall.sh loaded, as the entrypoint passes it in
@@ -255,6 +321,27 @@ impl Firewall for System {
         }
     }
 
+    fn set_cloudflare(&mut self, ranges: &[Network]) -> Result<(), String> {
+        match self.backend {
+            Backend::Nftables => {
+                run("nft", &["-f", "-"], nft_cloudflare(ranges).as_bytes())?;
+            }
+            Backend::Iptables => {
+                for v4 in [true, false] {
+                    if !v4 && !std::path::Path::new("/proc/sys/net/ipv6").exists() {
+                        continue;
+                    }
+                    run(
+                        iptables_restore(v4),
+                        &["--noflush"],
+                        iptables_cloudflare(ranges, v4).as_bytes(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn backend(&self) -> Backend {
         self.backend
     }
@@ -265,12 +352,14 @@ impl Firewall for System {
 #[cfg(any(test, debug_assertions))]
 #[derive(Clone, Default)]
 pub struct Fake {
-    pub blocked: Arc<Mutex<Vec<String>>>,
-    pub sites: Arc<Mutex<Option<Plan>>>,
+    pub blocked: Arc<Exclusive<Vec<String>>>,
+    pub sites: Arc<Exclusive<Option<Plan>>>,
     /// The country rules each load requested, in order.
-    pub countries: Arc<Mutex<Vec<Option<RuleInput>>>>,
+    pub countries: Arc<Exclusive<Vec<Option<RuleInput>>>>,
     /// The packets it reports for each policy counter.
-    pub counts: Arc<Mutex<BTreeMap<String, u64>>>,
+    pub counts: Arc<Exclusive<BTreeMap<String, u64>>>,
+    /// The Cloudflare ranges the last change had the ports admit.
+    pub cloudflare: Arc<Exclusive<Vec<String>>>,
     /// Whether it stands for legacy iptables rather than nftables.
     pub iptables: bool,
 }
@@ -280,7 +369,7 @@ impl Fake {
     fn with_list<T>(&self, change: impl FnOnce(&mut Vec<String>) -> T) -> Result<T, String> {
         let mut blocked = self
             .blocked
-            .lock()
+            .claim()
             .map_err(|error| format!("the fake firewall is unusable: {error}"))?;
         Ok(change(&mut blocked))
     }
@@ -301,7 +390,7 @@ impl Firewall for Fake {
         let plan = plan()?;
         let mut loaded = self
             .sites
-            .lock()
+            .claim()
             .map_err(|error| format!("the fake firewall is unusable: {error}"))?;
         *loaded = Some(plan);
         Ok(())
@@ -310,7 +399,7 @@ impl Firewall for Fake {
     fn load_countries(&mut self, input: Option<&RuleInput>) -> Result<(), String> {
         let mut loads = self
             .countries
-            .lock()
+            .claim()
             .map_err(|error| format!("the fake firewall is unusable: {error}"))?;
         loads.push(input.cloned());
         Ok(())
@@ -319,9 +408,18 @@ impl Firewall for Fake {
     fn policy_counts(&mut self) -> Result<BTreeMap<String, u64>, String> {
         let counts = self
             .counts
-            .lock()
+            .claim()
             .map_err(|error| format!("the fake firewall is unusable: {error}"))?;
         Ok(counts.clone())
+    }
+
+    fn set_cloudflare(&mut self, ranges: &[Network]) -> Result<(), String> {
+        let mut admitted = self
+            .cloudflare
+            .claim()
+            .map_err(|error| format!("the fake firewall is unusable: {error}"))?;
+        *admitted = ranges.iter().map(ToString::to_string).collect();
+        Ok(())
     }
 
     fn backend(&self) -> Backend {
@@ -330,5 +428,53 @@ impl Firewall for Fake {
         } else {
             Backend::Nftables
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ranges() -> Vec<Network> {
+        ["173.245.48.0/20", "103.21.244.0/22", "2400:cb00::/32"]
+            .iter()
+            .map(|text| Network::parse(text).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn nftables_replaces_each_family_s_cloudflare_set_in_one_transaction() {
+        assert_eq!(
+            nft_cloudflare(&ranges()),
+            "add set inet vpn_gateway cloudflare4 { type ipv4_addr; flags interval; }\n\
+             flush set inet vpn_gateway cloudflare4\n\
+             add element inet vpn_gateway cloudflare4 { 173.245.48.0/20, 103.21.244.0/22 }\n\
+             add set inet vpn_gateway cloudflare6 { type ipv6_addr; flags interval; }\n\
+             flush set inet vpn_gateway cloudflare6\n\
+             add element inet vpn_gateway cloudflare6 { 2400:cb00::/32 }\n"
+        );
+        assert!(!nft_cloudflare(&[]).contains("add element"));
+    }
+
+    #[test]
+    fn iptables_replaces_the_family_s_cloudflare_chain() {
+        assert_eq!(
+            iptables_cloudflare(&ranges(), true),
+            "*filter\n:VPN_CLOUDFLARE - [0:0]\n-F VPN_CLOUDFLARE\n\
+             -A VPN_CLOUDFLARE -s 173.245.48.0/20 -j RETURN\n\
+             -A VPN_CLOUDFLARE -s 103.21.244.0/22 -j RETURN\n\
+             -A VPN_CLOUDFLARE -j DROP\nCOMMIT\n"
+        );
+        assert_eq!(
+            iptables_cloudflare(&ranges(), false),
+            "*filter\n:VPN_CLOUDFLARE - [0:0]\n-F VPN_CLOUDFLARE\n\
+             -A VPN_CLOUDFLARE -s 2400:cb00::/32 -j RETURN\n\
+             -A VPN_CLOUDFLARE -j DROP\nCOMMIT\n"
+        );
+        assert_eq!(
+            iptables_cloudflare(&[], true),
+            "*filter\n:VPN_CLOUDFLARE - [0:0]\n-F VPN_CLOUDFLARE\n\
+             -A VPN_CLOUDFLARE -j DROP\nCOMMIT\n"
+        );
     }
 }

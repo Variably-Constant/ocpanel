@@ -130,6 +130,26 @@ impl Tokens {
     }
 }
 
+/// A Grafana dashboard file that charts these metrics.
+pub struct Dashboard {
+    /// The name it downloads as, which also ends its address on the panel.
+    pub name: &'static str,
+    pub text: &'static str,
+}
+
+/// The Grafana dashboard, in Grafana's Classic model and in its V2 Resource
+/// model.
+pub const DASHBOARDS: [Dashboard; 2] = [
+    Dashboard {
+        name: "ocpanel-grafana-classic.json",
+        text: include_str!("../assets/grafana/ocpanel-grafana-classic.json"),
+    },
+    Dashboard {
+        name: "ocpanel-grafana-v2.json",
+        text: include_str!("../assets/grafana/ocpanel-grafana-v2.json"),
+    },
+];
+
 /// What the metrics are made of, read at one moment.
 pub struct Figures<'a> {
     pub status: &'a Status,
@@ -238,7 +258,7 @@ pub fn render(figures: &Figures) -> String {
 }
 
 /// The current statistics period's figures, which ocserv zeroes at every
-/// stats-reset-time.
+/// server-stats-reset-time.
 fn period_figures(text: &mut Text, period: &Period) {
     if let Some(since) = period.since {
         text.one(
@@ -418,6 +438,10 @@ fn escaped(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::Value;
+
     use super::*;
     use crate::occtl::{Control, Fake};
     use crate::testdir::TestDir;
@@ -585,6 +609,60 @@ mod tests {
             );
         }
         assert!(!text.contains("ocpanel_country_dropped"), "{text}");
+    }
+
+    /// The metric families the PromQL queries in `value` read, wherever
+    /// they sit in a dashboard file: every query keeps its expression under
+    /// the key `expr`.
+    fn charted<'a>(value: &'a Value, families: &mut BTreeSet<&'a str>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    match field {
+                        Value::String(expr) if key == "expr" => {
+                            let words = expr.split(|c: char| {
+                                !(c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                            });
+                            families.extend(words.filter(|word| {
+                                word.starts_with("ocserv_") || word.starts_with("ocpanel_")
+                            }));
+                        }
+                        other => charted(other, families),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    charted(item, families);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+
+    #[test]
+    fn both_grafana_dashboards_chart_every_family_served_and_no_other() {
+        let (status, period, sessions) = sample();
+        let text = render(&Figures {
+            status: &status,
+            period: period.as_ref(),
+            sessions: &sessions,
+            per_user: true,
+            blocked: 3,
+            country_drops: Some((40, 2400)),
+        });
+        let served: BTreeSet<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .filter_map(|rest| rest.split(' ').next())
+            .collect();
+        assert_eq!(served.len(), 28, "{text}");
+        for dashboard in &DASHBOARDS {
+            let file: Value = serde_json::from_str(dashboard.text).unwrap();
+            let mut families = BTreeSet::new();
+            charted(&file, &mut families);
+            assert_eq!(families, served, "{}", dashboard.name);
+        }
     }
 
     #[test]

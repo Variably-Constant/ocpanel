@@ -4,6 +4,7 @@
 
 use super::slow::{Slow, Step, Work};
 use super::*;
+use crate::alert_send::Attached;
 use crate::alerts::MailServer;
 use crate::config::Host;
 use crate::kit::Kit;
@@ -11,7 +12,15 @@ use crate::onboarding::{self, Link, Links};
 use crate::profiles::Linked;
 
 /// What the audit log calls emailing a setup link.
-const SETUP_LINK: &str = "vpn.user.setup_link";
+pub(super) const SETUP_LINK: &str = "vpn.user.setup_link";
+
+/// Where setup links lead, the mail server that sends them, and how many
+/// hours one works.
+pub(super) struct LinkPlace {
+    origin: String,
+    server: MailServer,
+    hours: u64,
+}
 
 /// What the audit log calls emailing a VPN user's onboarding kit.
 const KIT_EMAIL: &str = "vpn.user.kit_email";
@@ -23,12 +32,9 @@ const PORTAL_SETUP: &str = "portal.setup";
 /// user name can be a lone hyphen.
 const NO_USER: &str = "-";
 
-/// Reads a setting by its name: its value, or none when it has none.
-type Get<'a> = &'a dyn Fn(&str) -> Result<Option<String>, String>;
-
 /// Sends an email through a mail server, greeting it with the panel's
-/// name: to an address, with a subject and a text.
-pub type SendMail = fn(&MailServer, &str, &str, &str, &Host) -> Result<(), String>;
+/// name: to an address, with a subject, a text and files attached.
+pub type SendMail = fn(&MailServer, &str, &str, &str, &[Attached], &Host) -> Result<(), String>;
 
 /// What the service keeps for onboarding by email.
 pub struct Onboarding {
@@ -53,6 +59,7 @@ pub struct Mail {
     address: String,
     subject: &'static str,
     text: Zeroizing<String>,
+    attached: Vec<Attached>,
     what: Sending,
 }
 
@@ -63,6 +70,27 @@ pub(super) enum Sending {
     /// The user's onboarding kit, to show again, and what of its password
     /// and key went with it, in words.
     Kit { kit: Box<Kit>, with: &'static str },
+    /// A link to the portal's page that gives the user a key file from the
+    /// CA that replaces the VPN users' CA.
+    KeyFileLink,
+}
+
+/// The audit action of emailing VPN users a link to their new key file.
+const KEY_FILE_LINK: &str = "certificate.ca.link";
+
+/// The subject and text of the email that leads a user of the VPN at
+/// `server` to the portal at `origin` for a key file from the new CA. It
+/// contains no token: the user signs in as usual.
+fn key_file_link_email(server: &str, origin: &str) -> (&'static str, Zeroizing<String>) {
+    (
+        "Get your new VPN certificate",
+        Zeroizing::new(format!(
+            "The VPN at {server} has a new CA for its users' certificates.\n\n\
+             Sign in at {origin}/ with your password and your authenticator app or a passkey, \
+             then get a new key file under New certificate. Your current certificate signs in \
+             until the old CA retires.\n"
+        )),
+    )
 }
 
 /// What became of an email.
@@ -81,6 +109,7 @@ impl Mail {
             &self.address,
             self.subject,
             &self.text,
+            &self.attached,
             &self.hello,
         );
         Sent {
@@ -146,7 +175,7 @@ fn linked_words(linked: Linked) -> &'static str {
 
 /// The kit's page again, with why emailing it was refused.
 fn kit_refused(kit: Kit, mail_to: Option<Vec<String>>, message: String) -> Step {
-    Step::Answered(Response::Kit {
+    Step::Ready(Response::Kit {
         kit: Box::new(kit),
         mail_to,
         mailed: Some(Err(message)),
@@ -166,10 +195,18 @@ fn kit_email(
         Some(_) => kit.url(),
         None => kit.address.clone(),
     };
+    let pins = match &kit.next_pin {
+        Some(next) => format!(
+            "Server key pins: {} and {next}; the server moves to the second key soon, so give \
+             your client both\n",
+            kit.pin
+        ),
+        None => format!("Server key pin: {}\n", kit.pin),
+    };
     let mut text = format!(
         "An administrator of the VPN at {server} sent you what you need to connect.\n\nUser \
-         name: {}\nServer: {address}\nServer key pin: {}\n",
-        kit.user, kit.pin
+         name: {}\nServer: {address}\n{pins}",
+        kit.user
     );
     if let (true, Some(password)) = (with_password, &kit.password) {
         text.push_str(&format!("Password: {password}\n"));
@@ -183,6 +220,23 @@ fn kit_email(
     } else {
         "\nConnect with OpenConnect, and check that the server's key matches the pin.\n"
     });
+    match kit.authorities.as_slice() {
+        [] => {}
+        [only] => text.push_str(&format!(
+            "The server's certificate authority is attached as {}, for clients that trust it \
+             rather than the pin.\n",
+            only.name
+        )),
+        [first, rest @ ..] => text.push_str(&format!(
+            "The server's certificate authority is attached as {}, and the one replacing it soon \
+             as {}, for clients that trust them rather than the pin; install both.\n",
+            first.name,
+            rest.iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )),
+    }
     if kit.codes {
         text.push_str("The VPN asks for a code from an authenticator app after the password.\n");
     }
@@ -211,13 +265,13 @@ impl Service {
     ) -> Result<Step, String> {
         let session = match self.operating_session(token, csrf, SETUP_LINK, now)? {
             Ok(session) => session,
-            Err(refusal) => return Ok(Step::Answered(refusal)),
+            Err(refusal) => return Ok(Step::Ready(refusal)),
         };
         let from = session.from.to_string();
         let (mail, detail) =
             match self.setup_link_mail(&session.admin, name, groups, email.trim(), now)? {
                 Ok(made) => made,
-                Err(message) => return Ok(Step::Answered(Response::Invalid { message })),
+                Err(message) => return Ok(Step::Ready(Response::Invalid { message })),
             };
         self.audit.record(
             now,
@@ -247,6 +301,58 @@ impl Service {
         email: &str,
         now: u64,
     ) -> Result<Result<(Mail, String), String>, String> {
+        let place = match self.link_place()? {
+            Ok(place) => place,
+            Err(message) => return Ok(Err(message)),
+        };
+        if let Err(message) = vpnusers::check_name(name, "user name") {
+            return Ok(Err(message));
+        }
+        if let Err(message) = crate::alerts::check_address(email) {
+            return Ok(Err(message));
+        }
+        let existing = self
+            .users
+            .list()?
+            .into_iter()
+            .find(|user| user.name == name);
+        let mut detail = match (groups, existing) {
+            (Some(_), Some(_)) => return Ok(Err(format!("a user named {name} already exists"))),
+            (None, None) => return Ok(Err(format!("there is no user named {name}"))),
+            (Some(groups), None) => {
+                let groups = match vpnusers::parse_groups(groups) {
+                    Ok(groups) => groups,
+                    Err(message) => return Ok(Err(message)),
+                };
+                let (_unknown, hash) = self.new_vpn_password()?;
+                self.users.set_password_hash(name, &groups, &hash)?;
+                match groups.as_slice() {
+                    [] => format!("added {name}"),
+                    groups => format!("added {name} in {}", groups.join(", ")),
+                }
+            }
+            (None, Some(user)) => {
+                let (_unknown, hash) = self.new_vpn_password()?;
+                self.users.set_password_hash(name, &user.groups, &hash)?;
+                let mut stopped = format!("stopped the password of {name}");
+                match self.portal_sessions.end_user(name, None) {
+                    0 => {}
+                    1 => stopped.push_str(" and ended their portal session"),
+                    ended => stopped.push_str(&format!(" and ended their {ended} portal sessions")),
+                }
+                stopped
+            }
+        };
+        let (mail, made) = self.setup_mail(admin, name, email, groups.is_some(), place, now)?;
+        detail.push_str("; ");
+        detail.push_str(&made);
+        Ok(Ok((mail, detail)))
+    }
+
+    /// Where a setup link would lead and what would send it, or why none
+    /// can be sent: the portal is off, no mail server is set, or a RADIUS
+    /// server checks the VPN passwords.
+    pub(super) fn link_place(&self) -> Result<Result<LinkPlace, String>, String> {
         let Some(origin) = self.onboarding.portal.clone() else {
             return Ok(Err(
                 "the user portal is off, so a setup link has nowhere to lead; \
@@ -267,61 +373,48 @@ impl Service {
                     .to_owned(),
             ));
         }
-        if let Err(message) = vpnusers::check_name(name, "user name") {
-            return Ok(Err(message));
-        }
-        if let Err(message) = crate::alerts::check_address(email) {
-            return Ok(Err(message));
-        }
-        let hours = self.onboarding_setting(onboarding::link_hours)?;
-        let existing = self
-            .users
-            .list()?
-            .into_iter()
-            .find(|user| user.name == name);
-        let unknown = Zeroizing::new(passphrase::generate()?);
-        let mut detail = match (groups, existing) {
-            (Some(_), Some(_)) => return Ok(Err(format!("a user named {name} already exists"))),
-            (None, None) => return Ok(Err(format!("there is no user named {name}"))),
-            (Some(groups), None) => {
-                let groups = match vpnusers::parse_groups(groups) {
-                    Ok(groups) => groups,
-                    Err(message) => return Ok(Err(message)),
-                };
-                self.users.set_password(name, &groups, &unknown)?;
-                match groups.as_slice() {
-                    [] => format!("added {name}"),
-                    groups => format!("added {name} in {}", groups.join(", ")),
-                }
-            }
-            (None, Some(user)) => {
-                self.users.set_password(name, &user.groups, &unknown)?;
-                let mut stopped = format!("stopped the password of {name}");
-                match self.portal_sessions.end_user(name, None) {
-                    0 => {}
-                    1 => stopped.push_str(" and ended their portal session"),
-                    ended => stopped.push_str(&format!(" and ended their {ended} portal sessions")),
-                }
-                stopped
-            }
-        };
+        let hours = self.setting(onboarding::link_hours)?;
+        Ok(Ok(LinkPlace {
+            origin,
+            server,
+            hours,
+        }))
+    }
+
+    /// Links `email` with `name` and makes their setup link at `place`, for
+    /// a user added now when `new`, or else one whose password stopped: the
+    /// email that sends it, and what was done in words.
+    pub(super) fn setup_mail(
+        &mut self,
+        admin: &str,
+        name: &str,
+        email: &str,
+        new: bool,
+        place: LinkPlace,
+        now: u64,
+    ) -> Result<(Mail, String), String> {
+        let LinkPlace {
+            origin,
+            server,
+            hours,
+        } = place;
         let linked = self.profiles.link_email(name, email)?;
         let (link, token) = self.onboarding.links.make(name, admin, now, hours)?;
-        detail.push_str(&format!(
-            "; emailing a setup link to {email}{}, which works until {}",
+        let detail = format!(
+            "emailing a setup link to {email}{}, which works until {}",
             linked_words(linked),
             onboarding::until(link.expires)
-        ));
+        );
         let (codes, has_key) = self.codes_and_key(name)?;
         let (subject, text) = setup_email(
             name,
             &self.vpn_address.host.authority(),
             &onboarding::url(&origin, &token),
             link.expires,
-            groups.is_some(),
+            new,
             codes && !has_key,
         );
-        Ok(Ok((
+        Ok((
             Mail {
                 send: self.onboarding.send,
                 server,
@@ -330,10 +423,60 @@ impl Service {
                 address: email.to_owned(),
                 subject,
                 text,
+                attached: Vec::new(),
                 what: Sending::Link(link),
             },
             detail,
-        )))
+        ))
+    }
+
+    /// Records, for each setup link emailed for `admin` from `from`,
+    /// whether it was sent; one that was not is cancelled.
+    pub(super) fn finished_setup_links(
+        &mut self,
+        sent: Vec<Sent>,
+        admin: &str,
+        from: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        for Sent {
+            user,
+            address,
+            what,
+            result,
+        } in sent
+        {
+            let Sending::Link(link) = what else {
+                return Err(format!(
+                    "the email to {address} for {user} carried no setup link"
+                ));
+            };
+            match result {
+                Ok(()) => self.audit.record(
+                    now,
+                    admin,
+                    from,
+                    SETUP_LINK,
+                    Outcome::Allowed,
+                    &format!("emailed the setup link of {user} to {address}"),
+                )?,
+                Err(reason) => {
+                    self.onboarding.links.cancel(&user, &link)?;
+                    self.audit.record(
+                        now,
+                        admin,
+                        from,
+                        SETUP_LINK,
+                        Outcome::Denied,
+                        &format!(
+                            "the setup link of {user} could not be emailed to {address}, so it \
+                             was cancelled: {reason}"
+                        ),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Records what became of a setup link's email `admin` asked for from
@@ -393,13 +536,168 @@ impl Service {
                 };
                 self.audit
                     .record(now, admin, from, KIT_EMAIL, outcome, &detail)?;
+                if mailed.is_ok() {
+                    self.note_given(&kit)?;
+                }
                 Ok(Response::Kit {
                     mail_to: self.kit_mail_to(&user)?,
                     kit,
                     mailed: Some(mailed),
                 })
             }
+            (Sending::KeyFileLink, result) => self.finished_key_file_links(
+                vec![Sent {
+                    user,
+                    address,
+                    what: Sending::KeyFileLink,
+                    result,
+                }],
+                Vec::new(),
+                admin,
+                from,
+                now,
+            ),
         }
+    }
+
+    /// Starts emailing, for an owner, each VPN user who has a certificate
+    /// that signs in but none from the CA that replaces the VPN users' CA a
+    /// link to the portal, where they get a key file from it; users with no
+    /// email address are left out and named.
+    pub(super) fn begin_key_file_links(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        now: u64,
+    ) -> Result<Step, String> {
+        let session = match self.operating_session(token, csrf, KEY_FILE_LINK, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(Step::Ready(refusal)),
+        };
+        let refused = |message: &str| {
+            Ok(Step::Ready(Response::Invalid {
+                message: message.to_owned(),
+            }))
+        };
+        if !matches!(self.role_of(&session)?, Role::Owner) {
+            return refused("only owners can email VPN users a link to their new key file");
+        }
+        let Some(origin) = self.onboarding.portal.clone() else {
+            return refused(
+                "the user portal is off, so the link has nowhere to lead; \
+                 PANEL_PORTAL_ENABLED=true turns it on",
+            );
+        };
+        let Some(server) = self.alerts.mail().cloned() else {
+            return refused(
+                "no mail server is set for the email; an owner sets one on the Alerts page",
+            );
+        };
+        let Some(next) = self.next_ca_pem()? else {
+            return refused("no CA replaces the VPN users' CA");
+        };
+        let left = self.ca_move(&next, now)?.left;
+        let (subject, text) = key_file_link_email(&self.vpn_address.host.authority(), &origin);
+        let mut mails = Vec::new();
+        let mut without_address = Vec::new();
+        for user in left {
+            match self.profiles.email(&user).map(str::to_owned) {
+                Some(address) => mails.push(Mail {
+                    send: self.onboarding.send,
+                    server: server.clone(),
+                    hello: self.onboarding.hello.clone(),
+                    user,
+                    address,
+                    subject,
+                    text: text.clone(),
+                    attached: Vec::new(),
+                    what: Sending::KeyFileLink,
+                }),
+                None => without_address.push(user),
+            }
+        }
+        let from = session.from.to_string();
+        if mails.is_empty() {
+            return Ok(Step::Ready(Response::KeyFileLinks {
+                sent: Vec::new(),
+                failed: Vec::new(),
+                without_address,
+            }));
+        }
+        self.audit.record(
+            now,
+            &session.admin,
+            &from,
+            KEY_FILE_LINK,
+            Outcome::Allowed,
+            &format!(
+                "emailing a link to their new key file to {} VPN users",
+                mails.len()
+            ),
+        )?;
+        Ok(Step::Slow(Work {
+            slow: Slow::KeyFileLinks {
+                mails,
+                without_address,
+            },
+            admin: session.admin,
+            from,
+            now,
+        }))
+    }
+
+    /// Records, for each link to a new key file emailed at `admin`'s request
+    /// from `from`, whether it was sent, and replies with who got one.
+    pub(super) fn finished_key_file_links(
+        &mut self,
+        sent: Vec<Sent>,
+        without_address: Vec<String>,
+        admin: &str,
+        from: &str,
+        now: u64,
+    ) -> Result<Response, String> {
+        let mut delivered = Vec::new();
+        let mut failed = Vec::new();
+        for Sent {
+            user,
+            address,
+            result,
+            ..
+        } in sent
+        {
+            match result {
+                Ok(()) => {
+                    self.audit.record(
+                        now,
+                        admin,
+                        from,
+                        KEY_FILE_LINK,
+                        Outcome::Allowed,
+                        &format!("emailed {user} a link to their new key file at {address}"),
+                    )?;
+                    delivered.push(user);
+                }
+                Err(reason) => {
+                    self.audit.record(
+                        now,
+                        admin,
+                        from,
+                        KEY_FILE_LINK,
+                        Outcome::Denied,
+                        &format!(
+                            "the link to {user}'s new key file could not be emailed to \
+                             {address}: {reason}"
+                        ),
+                    )?;
+                    failed.push(user);
+                }
+            }
+        }
+        Ok(Response::KeyFileLinks {
+            sent: delivered,
+            failed,
+            without_address,
+        })
     }
 
     /// The addresses `name`'s kit may be emailed to, their email first,
@@ -408,16 +706,17 @@ impl Service {
     pub(super) fn kit_mail_to(&self, name: &str) -> Result<Option<Vec<String>>, String> {
         if self.onboarding.portal.is_some()
             || self.alerts.mail().is_none()
-            || !self.onboarding_setting(onboarding::email_kit)?
+            || !self.setting(onboarding::email_kit)?
         {
             return Ok(None);
         }
         Ok(Some(self.profiles.emails(name)))
     }
 
-    /// Checks the kit the page showed `name`'s, which held `password` and
-    /// `key`, and links `email` with them, before the slow part emails it
-    /// with the password and the key each when `with` says so.
+    /// Checks the kit the page showed for `name`, with `password` and `key` in
+    /// it, and links `email` with them, before the slow part emails the kit.
+    /// The email includes the password when `with_password` is set and the key
+    /// when `with_key` is set.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_kit_email(
         &mut self,
@@ -432,7 +731,7 @@ impl Service {
     ) -> Result<Step, String> {
         let session = match self.operating_session(token, csrf, KIT_EMAIL, now)? {
             Ok(session) => session,
-            Err(refusal) => return Ok(Step::Answered(refusal)),
+            Err(refusal) => return Ok(Step::Ready(refusal)),
         };
         let Some(user) = self
             .users
@@ -440,7 +739,7 @@ impl Service {
             .into_iter()
             .find(|user| user.name == name)
         else {
-            return Ok(Step::Answered(Response::Invalid {
+            return Ok(Step::Ready(Response::Invalid {
                 message: format!("there is no user named {name}"),
             }));
         };
@@ -448,7 +747,7 @@ impl Service {
         let authenticator = match key {
             Some(key) => match Authenticator::of_key(name, &host, key) {
                 Ok(authenticator) => Some(authenticator),
-                Err(message) => return Ok(Step::Answered(Response::Invalid { message })),
+                Err(message) => return Ok(Step::Ready(Response::Invalid { message })),
             },
             None => None,
         };
@@ -496,6 +795,15 @@ impl Service {
             ),
         )?;
         let (subject, text) = kit_email(&kit, &host, with_password, with_key);
+        let attached = kit
+            .authorities
+            .iter()
+            .map(|file| Attached {
+                name: file.name.clone(),
+                media_type: crate::kit::CaFile::MEDIA_TYPE,
+                bytes: file.pem.clone().into_bytes(),
+            })
+            .collect();
         Ok(Step::Slow(Work {
             slow: Slow::Mail(Mail {
                 send: self.onboarding.send,
@@ -505,6 +813,7 @@ impl Service {
                 address: email.to_owned(),
                 subject,
                 text,
+                attached,
                 what: Sending::Kit {
                     kit: Box::new(kit),
                     with,
@@ -514,19 +823,6 @@ impl Service {
             from,
             now,
         }))
-    }
-
-    /// What `read` makes of the Onboarding settings in force: each stored
-    /// value, else the one the server runs with, else its default.
-    fn onboarding_setting<T>(&self, read: fn(Get<'_>) -> Result<T, String>) -> Result<T, String> {
-        let state = server_settings::read_state(&self.settings.state)?;
-        let stored = server_settings::read_stored(&self.settings.stored)?;
-        read(&|name| match &state {
-            Some(state) if state.iter().any(|line| line.0 == name) => {
-                effective(name, &stored, state).map(Some)
-            }
-            Some(_) | None => Ok(stored.get(name).cloned()),
-        })
     }
 
     /// The user the setup link `token` is for and when it stops working,
@@ -592,7 +888,7 @@ impl Service {
         self.portal_limiter.success(address);
         let issued = self
             .portal_sessions
-            .create(&user, PortalScope::Setup, address, now)?;
+            .create(&user, PortalScope::Setup, address, false, now)?;
         self.audit.record(
             now,
             &user,
@@ -610,6 +906,7 @@ impl Service {
             user,
             scope: PortalScope::Setup,
             expires: issued.expires,
+            created: false,
         })
     }
 
@@ -642,7 +939,9 @@ impl Service {
             self.portal_sessions.end_user(&session.user, None);
             return Ok(PortalResponse::Denied);
         };
-        self.users.set_password(&session.user, &groups, new)?;
+        let hash = self.vpn_password_hash(new)?;
+        self.users
+            .set_password_hash(&session.user, &groups, &hash)?;
         let (scope, detail) = match self.codes_and_key(&session.user)? {
             (true, false) => (
                 PortalScope::EnrollKey,

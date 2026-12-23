@@ -3,60 +3,89 @@ title: Sign In With RADIUS Or OIDC
 weight: 5
 ---
 
-The server can check VPN users' passwords with a RADIUS server instead of its password file, which is the usual way to Duo, Authentik, FreeIPA or Active Directory with multi-factor, and send it an accounting record of every session. It can also offer a browser login at an OpenID Connect provider beside the password, for clients that ask for single sign-on.
+ocserv can check VPN users' passwords with a RADIUS server instead of its password file, which is the usual way to Duo, Authentik, FreeIPA or Active Directory with multi-factor, and send it an accounting record of every session. Built with single sign-on, it can also offer a browser login at an OpenID Connect provider beside the password, for clients that ask for one. On a plain host both stay ocserv.conf's own: the **RADIUS** and **Single sign-on (OIDC)** tabs of **Settings** show them as set by ocserv.conf, and ocpanel changes neither.
+
+![The RADIUS tab of the Settings page on a plain host, every setting grayed out as set by ocserv.conf](/images/panel/settings-radius.png)
 
 ## RADIUS
 
-### From the admin panel
+ocserv reaches the RADIUS server through radcli, whose files Debian, Fedora and Alpine keep in `/etc/radcli`. Name the server in `/etc/radcli/radiusclient.conf`:
 
-On the **RADIUS** tab of **Settings**, set **RADIUS server** and **Shared secret**, and save. These settings wait for the next container start, so restart the container once they are saved. **Check VPN users' passwords with it** and **Send it each session's accounting** are on with a server; turn the first off to keep the password file and send accounting only.
-
-![The RADIUS tab of the Settings page with a server and its shared secret saved, both waiting for the next start, and the password check and accounting on](/images/panel/settings-radius.png)
-
-### From the command line
-
-```yaml
-    environment:
-      RADIUS_SERVER: radius.example.com
-      RADIUS_SECRET: the secret the RADIUS server shares with this server
+```
+authserver radius.example.com
+acctserver radius.example.com
+servers /etc/radcli/servers
+dictionary /etc/radcli/dictionary
+default_realm
+radius_timeout 10
+radius_retries 3
+bindaddr *
 ```
 
-### Either way
+Put the secret it shares with this host in `/etc/radcli/servers`, as the server, a space and the secret, and let only root read it with `sudo chmod 600 /etc/radcli/servers`:
+
+```
+radius.example.com the secret the RADIUS server shares with this host
+```
+
+Then point ocserv.conf's `auth` line at radcli, and add an `acct` line for the accounting records:
+
+```
+auth = "radius[config=/etc/radcli/radiusclient.conf]"
+acct = "radius[config=/etc/radcli/radiusclient.conf]"
+```
+
+and restart ocserv, with **Restart ocserv** on the Settings page or:
+
+```bash
+sudo systemctl restart ocserv
+```
+
+On Alpine, `sudo rc-service ocserv restart`.
 
 - ocserv combines no two password methods, so while the RADIUS server checks passwords, the password file and its one-time passwords are not used. A second factor is the RADIUS server's: when it replies with a challenge, as Duo can, ocserv asks the user for the code it wants.
-- The server waits 10 seconds for each reply and sends a request 3 more times when none comes. A RADIUS server that waits to reply until the user approves the sign-in on their phone needs a longer **Wait for each reply**, `RADIUS_TIMEOUT`: past it, the request goes out again, which can send a second push. Other sign-ins wait while a reply is outstanding.
-- `AUTH_MODE` still sets whether a certificate is needed too (`both`) or is enough alone (`either`). `certificate` asks for no password, so it does not go with the RADIUS password check.
-- Each user's groups come from the Class attributes the server sends, as `OU=staff` or a bare `staff`, and their per-user and per-group settings, from the panel or `/config`, still apply.
-- Accounting records go to the same host on port 1813. ocserv sends no NAS-Port, so a FreeRADIUS server must leave NAS-Port out of its `acct_unique` policy.
-- The secret is written to a file only root reads, and the panel never shows it: its field stays empty, and an empty field keeps it.
+- radcli waits `radius_timeout` seconds for each reply and sends a request `radius_retries` more times when none comes. A RADIUS server that waits to reply until the user approves the sign-in on their phone needs a longer `radius_timeout`: past it, the request goes out again, which can send a second push. Other sign-ins wait while a reply is outstanding.
+- Accounting records go to `acctserver` on port 1813. ocserv sends no NAS-Port, so a FreeRADIUS server must leave NAS-Port out of its `acct_unique` policy.
+- `nas-identifier` names this server to the RADIUS server: `auth = "radius[config=/etc/radcli/radiusclient.conf,nas-identifier=vpn1]"`.
+- Each user's groups come from the Class attributes the server sends, as `OU=staff` or a bare `staff`, and their groups' settings apply.
+- For a certificate as well, put `auth = "certificate"` before the RADIUS line; for either one, make the RADIUS line the `auth` line and add `enable-auth = "certificate"`, as [Sign In With Certificates](../sign-in-with-certificates/) shows for the password file.
+- ocpanel's session hook runs for RADIUS sessions as for any other.
 
 ## Single sign-on with OIDC
 
-Single sign-on needs the image built with it: run `markusmcnugen/openconnect:latest-oidc`, or another `-oidc` tag, in place of `latest`. Its OIDC module brings OpenSSL's libraries, which the default image leaves out. The default image refuses the OIDC settings at start, and its Settings page shows the **Single sign-on (OIDC)** tab without taking values.
+The browser login needs ocserv built with it. Debian's and Fedora's ocserv are built without it. On Alpine, the repository's `ocserv-oidc` has it, with ocpanel's change that offers it beside the password, and takes the place of `ocserv`:
+
+```sh
+apk add ocserv-oidc
+```
 
 ### Register the server with the provider
 
 At the provider, create a client for the VPN that uses the authorization code flow, and give it the redirect URI `https://`, the address VPN clients connect to, and `/sso/callback`, such as `https://vpn.example.com/sso/callback`. A confidential client also gets a secret; a public one is protected by PKCE alone. The provider must respond at the address it names as its issuer.
 
-### From the admin panel
+### Configure ocserv
 
-On the **Single sign-on (OIDC)** tab of **Settings**, set **Provider's issuer**, **Client ID** and, for a confidential client, **Client secret**, and save; restart the container.
+Write the login's settings in `/etc/ocserv/oidc.json`, and let only root read it, since it contains the client's secret:
 
-### From the command line
-
-```yaml
-    environment:
-      OIDC_ISSUER: https://id.example.com/realms/vpn
-      OIDC_CLIENT_ID: openconnect
-      OIDC_CLIENT_SECRET: the client's secret
+```json
+{
+  "openid_configuration_url": "https://id.example.com/realms/vpn/.well-known/openid-configuration",
+  "user_name_claim": "preferred_username",
+  "required_claims": {},
+  "client_id": "openconnect",
+  "client_secret": "the client's secret",
+  "redirect_uri": "https://vpn.example.com/sso/callback"
+}
 ```
 
-### Either way
+Offer the login beside the password with an `enable-auth` line in ocserv.conf, then restart ocserv:
 
-- Clients that ask for single sign-on, Cisco Secure Client and the OpenConnect client with an external browser, log in at the provider; other clients keep the password, or the certificate `AUTH_MODE` requires.
-- ocserv reads the provider's endpoints from the issuer's `/.well-known/openid-configuration`, and names the user by the `preferred_username` claim unless **Claim that names the user**, `OIDC_USER_CLAIM`, names another.
-- With **Claim that lists the groups**, `OIDC_GROUPS_CLAIM`, the user's groups come from that claim and their settings files apply. No group menu is offered: a user picks a group by its address, the server's plus the group's name, which `GROUP_BY_URL` turns on.
-- The redirect URI defaults to the VPN's own address, `VPN_ADDRESS` or `SRV_CN` with `LISTEN_PORT`; with camouflage on, it includes the camouflage secret as its query. Set **Redirect URI**, `OIDC_REDIRECT_URI`, to register another.
-- The client's secret is written to a file only root reads, and the panel never shows it.
-- ocserv fetches the provider's keys when it starts, and stops when it cannot reach the provider. So the container checks the provider first: by default it starts without the browser login when the provider cannot be reached, and passwords keep working until the next start. **When the provider cannot be reached at start**, `OIDC_UNREACHABLE`, can make it wait for the provider or start ocserv anyway.
-- A provider whose certificate comes from a private CA, as a self-hosted one often does, needs that CA: put it in a file under `/config` and name the file in **Provider's CA certificate file**, `OIDC_CA_FILE`.
+```
+enable-auth = "oidc[config=/etc/ocserv/oidc.json,mode=browser]"
+```
+
+- Clients that ask for single sign-on, Cisco Secure Client and the OpenConnect client with an external browser, log in at the provider; other clients keep the password, or the certificate ocserv.conf asks for.
+- ocserv reads the provider's endpoints from `openid_configuration_url`, the issuer's address with `/.well-known/openid-configuration`, and names the user by the claim `user_name_claim` names. A public client leaves out `client_secret`.
+- With `"groups_claim": "groups"`, the user's groups come from that claim and their settings apply. No group menu is offered: a user picks a group by its address, the server's plus the group's name, which `select-group-by-url = true` in ocserv.conf turns on.
+- ocserv fetches the provider's keys when it starts, and does not start when it cannot reach the provider, so a provider that is down keeps ocserv down until it responds.
+- A provider whose certificate comes from a private CA needs that CA in the host's trust store: copy it into `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`.

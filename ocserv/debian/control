@@ -1,0 +1,63 @@
+Source: ocserv
+Section: net
+Priority: optional
+Maintainer: Variably Constant <admin@variablyconstant.com>
+Build-Depends: debhelper-compat (= 13),
+               dh-sequence-installsysusers,
+               gperf,
+               libbrotli-dev,
+               libcjose-dev,
+               libcrypt-dev,
+               libcurl4-gnutls-dev,
+               libev-dev,
+               libidn2-dev,
+               libjansson-dev,
+               libkrb5-dev,
+               libllhttp-dev,
+               liblz4-dev,
+               libmaxminddb-dev,
+               libnl-route-3-dev [linux-any],
+               liboath-dev,
+               libp11-kit-dev,
+               libpam0g-dev,
+               libprotobuf-c-dev,
+               libradcli-dev (>= 1.2.5),
+               libreadline-dev,
+               libseccomp-dev [linux-any],
+               libsystemd-dev,
+               libtalloc-dev,
+               libtasn1-6-dev,
+               libunistring-dev,
+               libzstd-dev,
+               meson,
+               nettle-dev,
+               ninja-build,
+               pkgconf,
+               protobuf-c-compiler,
+               ronn,
+               zlib1g-dev
+Standards-Version: 4.7.2
+Homepage: https://ocserv.openconnect-vpn.net/
+Rules-Requires-Root: no
+
+Package: ocserv
+Architecture: any
+Pre-Depends: init-system-helpers (>= 1.54~), ${misc:Pre-Depends}
+Depends: ssl-cert, ${misc:Depends}, ${shlibs:Depends}
+Recommends: ca-certificates,
+            dnsmasq,
+            iproute2,
+            iputils-ping | inetutils-ping
+Suggests: freeradius, haproxy
+Description: OpenConnect VPN server ${ocserv:With}
+ OpenConnect server (ocserv) is an SSL VPN server. Its purpose is to be a
+ secure, small, fast and configurable VPN server. It implements the OpenConnect
+ SSL VPN protocol, and has also (currently experimental) compatibility with
+ clients using the AnyConnect SSL VPN protocol. The OpenConnect VPN protocol
+ uses the standard IETF security protocols such as TLS 1.2, and Datagram TLS to
+ provide the secure VPN service.
+ .
+ This build has ocpanel's patches and links ocserv to a GnuTLS of its own
+ in /usr/lib/ocserv/gnutls, built with leancrypto for ML-KEM key exchange and
+ ML-DSA keys, with the certtool and gnutls-cli built with it. The system's
+ GnuTLS stays as it is.

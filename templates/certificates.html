@@ -1,27 +1,129 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Certificates</h1><p class="sub">Server, panel and VPN user certificates, and when each expires</p></div></div>
+<div class="page-h"><div><h1 class="h1">Keys and certificates</h1><p class="sub">Each key, how it stands against a quantum computer, and when its certificate expires</p></div></div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
+<div class="legend">{% for (pill, text) in legend %}<p>{% include "standing_pill.html" %} {{ text }}</p>{% endfor %}</div>
 {% for card in cards %}
 <section class="card" aria-labelledby="cert-{{ loop.index }}">
-<div class="card-h"><h2 class="card-t" id="cert-{{ loop.index }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>{{ card.role }}</h2>{% if let Some(left) = card.left %}<span class="pill {{ card.left_class }}">{{ left }}</span>{% endif %}</div>
+<div class="card-h"><h2 class="card-t" id="cert-{{ loop.index }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>{{ card.role }}</h2><span class="act-row">{% if let Some(left) = card.left %}<span class="pill {{ card.left_class }}">{{ left }}</span>{% endif %}{% if let Some(file) = card.download %}<a class="btn btn-sm btn-icon" href="data:{{ crate::kit::CaFile::MEDIA_TYPE }};base64,{{ file.base64() }}" download="{{ file.name }}" aria-label="Download {{ file.name }}" data-tip="Download {{ file.name }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DOWNLOAD_SIMPLE }}"></path></svg></a>{% endif %}{% for button in card.buttons %}<button class="btn btn-sm btn-icon" type="button" commandfor="{{ button.dialog }}" command="show-modal" aria-label="{{ button.label }}" data-tip="{{ button.tip }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ button.icon }}"></path></svg></button>{% endfor %}</span></div>
 {% if let Some(problem) = card.problem %}
 <p class="card-b empty">{{ problem }}</p>
 {% else %}
-<dl class="card-b kv">
+<div class="card-b stack">
+<dl class="kv">
 <dt>Issued to</dt><dd>{{ card.subject }}</dd>
 <dt>Issued by</dt><dd>{{ card.issuer }}</dd>
+{% if let Some(pill) = card.key %}<dt>Key</dt><dd>{{ pill.label }} {% include "standing_pill.html" %}</dd>{% endif %}
+{% if let Some((signature, signed)) = card.signature %}<dt>Signature</dt><dd>{{ signature }}{% if let Some(pill) = signed %} {% include "standing_pill.html" %}{% endif %}</dd>{% endif %}
+{% if !card.chain.is_empty() %}<dt>Chain</dt><dd>{% for (subject, pill) in card.chain %}<div>{{ subject }}: {{ pill.label }} {% include "standing_pill.html" %}</div>{% endfor %}</dd>{% endif %}
 {% if !card.names.is_empty() %}<dt>Valid for</dt><dd>{{ card.names }}</dd>{% endif %}
 {% if let Some(from) = card.from %}<dt>Valid from</dt><dd><time datetime="{{ from.iso }}" data-local-time="date">{{ from.text }} UTC</time></dd>{% endif %}
 {% if let Some(until) = card.until %}<dt>Valid until</dt><dd><time datetime="{{ until.iso }}" data-local-time="date">{{ until.text }} UTC</time></dd>{% endif %}
 {% if let Some(pin) = card.pin %}<dt>Key pin</dt><dd class="mono">{{ pin }}</dd>{% endif %}
 <dt>File</dt><dd class="mono">{{ card.path }}</dd>
 </dl>
+{% if let Some(advice) = card.advice %}<p class="hint">{{ advice }}</p>{% endif %}
+{% if let Some(moved) = card.moved %}<p class="hint">{{ moved }}</p>{% endif %}
+</div>
 {% endif %}
 </section>
 {% endfor %}
+{% if can_replace %}
+<dialog class="card modal" id="ca-replace-dialog" aria-labelledby="ca-replace-title">
+<form method="post" action="/certificates/ca/replace"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="ca-replace-title">Replace the VPN users' CA</h2></div>
+<div class="card-b stack"><p class="empty">Makes a new CA on {{ new_ca_key.label }} {% let pill = new_ca_key %}{% include "standing_pill.html" %}. New certificates come from it, and ocserv trusts both CAs until you retire the old one.</p><p class="hint"><span class="mono">CERT_KEY_TYPE</span> sets the kind of key.</p>{% if new_ca_key.label.starts_with("ML-DSA") %}{% let pq = "users" %}{% let pq_required = true %}{% include "pq_accept.html" %}{% endif %}</div>
+<div class="card-f"><button class="btn" type="button" commandfor="ca-replace-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Replace</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if can_retire %}
+<dialog class="card modal" id="ca-retire-dialog" aria-labelledby="ca-retire-title">
+<form method="post" action="/certificates/ca/retire"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="ca-retire-title">Retire the VPN users' old CA</h2></div>
+<div class="card-b stack"><p class="empty">The new CA takes its place. Certificates from the old CA stop signing in at once; sessions already connected stay connected.</p>{% if let Some(left) = ca_left %}<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ left }}</span></div>{% endif %}{% if client_ca_next_ml_dsa %}{% let pq = "users" %}{% let pq_required = true %}{% include "pq_accept.html" %}{% endif %}</div>
+<div class="card-f"><button class="btn" type="button" commandfor="ca-retire-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Retire</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if can_email_links %}
+<dialog class="card modal" id="ca-links-dialog" aria-labelledby="ca-links-title">
+<form method="post" action="/certificates/ca/links"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="ca-links-title">Email users a link to their new key file</h2></div>
+<div class="card-b stack">{% if let Some(left) = ca_left %}<p class="empty">{{ left }}</p>{% endif %}<p class="empty">Each one with an email address gets a link to the user portal. There they sign in with an authenticator app or a passkey and get a key file from the new CA.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="ca-links-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Email the link</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if let Some(server_key) = server_key %}
+<dialog class="card modal" id="server-key-prepare-dialog" aria-labelledby="server-key-prepare-title">
+<form method="post" action="/certificates/server/prepare"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="server-key-prepare-title">Make a new key for the VPN server</h2></div>
+<div class="card-b stack"><p class="empty">Makes a key on {{ server_key.label }} {% let pill = server_key %}{% include "standing_pill.html" %} and its certificate from the image's CA. Onboarding kits and the user portal give both keys' pins until you switch to it.</p><p class="hint"><span class="mono">CERT_KEY_TYPE</span> sets the kind of key.</p>{% if server_key.label.starts_with("ML-DSA") %}{% let pq = "server" %}{% let pq_required = true %}{% include "pq_accept.html" %}{% endif %}</div>
+<div class="card-f"><button class="btn" type="button" commandfor="server-key-prepare-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make the key</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if !image_ca_kinds.is_empty() %}
+<dialog class="card modal" id="image-ca-replace-dialog" aria-labelledby="image-ca-replace-title">
+<form method="post" action="/certificates/image-ca/replace"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="image-ca-replace-title">Replace the certificate authority</h2></div>
+<div class="card-b stack"><fieldset class="field choices"><legend class="label">Key</legend>
+{% for choice in image_ca_kinds %}<label class="choice"><input type="radio" name="kind" value="{{ choice.setting }}"{% if loop.first %} checked{% endif %}><span><span class="choice-t">{{ choice.grade.label }} {% let pill = choice.grade %}{% include "standing_pill.html" %}</span>{% if choice.ml_dsa %}<span class="hint">Chrome and Edge 158 on Windows 11 verify it, as does Chrome 158 on Debian 13; Firefox 161 and ESR 153 on Debian 13, Safari and Chrome on macOS 15.8, and Safari in the iOS 18.5 Simulator do not. Others were not checked. <a href="https://docs.ocpanel.app/docs/how-to/move-to-post-quantum-keys/#ml-dsa-in-browsers" target="_blank" rel="noopener">Browser support</a></span>{% else %}<span class="hint">Browsers need no ML-DSA to open the panel and the portal.</span>{% endif %}</span></label>
+{% endfor %}</fieldset>
+<div class="pq-when-chosen">{% let pq = "image" %}{% let pq_required = false %}{% include "pq_accept.html" %}</div>
+<p class="empty">Kits, the user portal and this page offer both CAs until you retire the old one.</p><p class="empty">Install the new CA wherever the old one is trusted: devices with Cisco Secure Client, and browsers that open the panel or the portal.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="image-ca-replace-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Replace</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if can_retire_image_ca %}
+<dialog class="card modal" id="image-ca-retire-dialog" aria-labelledby="image-ca-retire-title">
+<form method="post" action="/certificates/image-ca/retire"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="image-ca-retire-title">Retire the old certificate authority</h2></div>
+<div class="card-b stack"><p class="empty">The new CA takes its place. The VPN server's and the panel's certificates are issued again from it with their own keys, so pins still match.</p><div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>Devices and browsers that trust only the old CA then refuse the server or warn.</span></div>{% if let Some(left) = image_ca_left %}<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ left }}</span></div>{% endif %}<p class="hint">With <span class="mono">PANEL_REQUIRE_CLIENT_CERT</span>, browser certificates from the old CA no longer open the panel.</p>{% if image_ca_next_ml_dsa %}{% let pq = "image" %}{% let pq_required = true %}{% include "pq_accept.html" %}{% endif %}</div>
+<div class="card-f"><button class="btn" type="button" commandfor="image-ca-retire-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Retire</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if let Some(panel_key) = panel_key %}
+<dialog class="card modal" id="panel-key-dialog" aria-labelledby="panel-key-title">
+<form method="post" action="/certificates/panel/new-key"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="panel-key-title">Make a new key for the admin panel</h2></div>
+<div class="card-b stack"><p class="empty">Makes a key on {{ panel_key.label }} {% let pill = panel_key %}{% include "standing_pill.html" %} and its certificate from the image's CA. The panel serves it at once; browsers that trust the CA see no change.</p><p class="hint"><span class="mono">CERT_KEY_TYPE</span> sets the kind of key, with P-384 in place of ML-DSA.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="panel-key-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make the key</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if can_switch %}
+<dialog class="card modal" id="server-key-switch-dialog" aria-labelledby="server-key-switch-title">
+<form method="post" action="/certificates/server/switch"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="server-key-switch-title">Switch the VPN server to its new key</h2></div>
+<div class="card-b stack"><p class="empty">ocserv presents the new key at once. A client that pins only the old key stops connecting.</p>{% if server_next_ml_dsa %}{% let pq = "server" %}{% let pq_required = true %}{% include "pq_accept.html" %}{% endif %}</div>
+<div class="card-f"><button class="btn" type="button" commandfor="server-key-switch-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Switch</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if let Some(failover_key) = failover_key %}
+<dialog class="card modal" id="failover-ca-replace-dialog" aria-labelledby="failover-ca-replace-title">
+<form method="post" action="/certificates/failover/replace"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="failover-ca-replace-title">Replace the failover CA</h2></div>
+<div class="card-b stack"><p class="empty">Makes a new CA on {{ failover_key.label }} {% let pill = failover_key %}{% include "standing_pill.html" %}. Each member takes a certificate from it and switches to it, then the old CA is retired. Failover keeps working throughout.</p><p class="empty">Join tokens not used yet stop working, and no server joins until it is done.</p><p class="hint"><span class="mono">FAILOVER_KEY_TYPE</span> sets the kind of key.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="failover-ca-replace-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Replace</button></div>
+</form>
+</dialog>
+{% endif %}
+<section class="card" aria-labelledby="kx-title">
+<div class="card-h"><h2 class="card-t" id="kx-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ key_icon }}"></path></svg>Key exchange</h2></div>
+<dl class="card-b kv">
+{% for row in exchange %}
+<dt>{{ row.label }}</dt><dd>{% if let Some(problem) = row.problem %}{{ problem }}{% else %}{% if let Some(pill) = row.first %}<div>{{ pill.label }} {% include "standing_pill.html" %}</div>{% endif %}{% if !row.rest.is_empty() %}<div class="cell-sub">then {% for (name, after) in row.rest %}<span class="nowrap">{{ name }}</span>{{ after }}{% endfor %}</div>{% endif %}{% if let Some(advice) = row.advice %}<p class="hint">{{ advice }}</p>{% endif %}{% endif %}</dd>
+{% endfor %}
+<dt>VPN sessions now</dt><dd>{% match session_groups %}{% when Ok(groups) %}{% if groups.is_empty() %}No one is connected{% else %}{% for (count, pill) in groups %}<div>{{ count }} on {{ pill.label }} {% include "standing_pill.html" %}</div>{% endfor %}{% endif %}{% when Err(problem) %}{{ problem }}{% endmatch %}</dd>
+</dl>
+</section>
 <section class="card" aria-labelledby="clients-title">
 <div class="card-h"><h2 class="card-t" id="clients-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>VPN users' certificates</h2>{% if clients.is_empty() %}<span class="pill pill-mute">None</span>{% endif %}</div>
 {% if !ca_lines.is_empty() %}
@@ -46,6 +148,9 @@
 {% else if clients.is_empty() %}
 <p class="card-b empty">No VPN user has a certificate yet.</p>
 {% endif %}
+{% if !client_keys.is_empty() || !unreadable_keys.is_empty() %}
+<div class="card-b chips" aria-label="Keys of the certificates that sign in">{% for (count, key) in client_keys %}<span class="pill {{ key.class }}"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ key.icon }}"></path></svg>{{ count }} on {{ key.label }}<span class="sr-only">, {{ key.standing }}</span></span>{% endfor %}{% if !unreadable_keys.is_empty() %}<span class="pill pill-bad" title="{{ unreadable_keys|join("; ") }}">{{ unreadable_keys.len() }} could not be read</span>{% endif %}</div>
+{% endif %}
 {% if !clients.is_empty() %}
 <div class="table-wrap">
 <table class="t">
@@ -55,7 +160,7 @@
 <tr id="{{ crate::search::anchor("certificate", row.serial.as_str()) }}">
 <td><div>{{ row.user }}</div>{% if !row.groups.is_empty() %}<div class="cell-sub">{{ row.groups }}</div>{% endif %}</td>
 <td class="mono" title="{{ row.serial }}" data-label="Serial number">{{ row.serial_short }}</td>
-<td data-label="Key">{{ row.key }}</td>
+<td data-label="Key">{% match row.grade %}{% when Ok(pill) %}<div>{{ pill.label }} {% include "standing_pill.html" %}</div>{% when Err(problem) %}<div>{{ problem }}</div>{% endmatch %}<div class="cell-sub">{{ row.key }}</div></td>
 <td class="wrap" data-label="Valid until"><time datetime="{{ row.until.iso }}" data-local-time="date">{{ row.until.text }} UTC</time></td>
 <td><span class="pill {{ row.state_class }}">{{ row.state }}</span></td>
 {% if can_operate %}<td class="actions">{% if row.active %}<div class="act-row"><form method="post" action="/certificates/renew"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="serial" value="{{ row.serial }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Renew the certificate {{ row.serial_short }} of {{ row.user }}" data-tip="Renew"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button></form><form method="post" action="/certificates/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="serial" value="{{ row.serial }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Revoke the certificate {{ row.serial_short }} of {{ row.user }}" data-tip="Revoke"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::X_CIRCLE }}"></path></svg></button></form></div>{% endif %}</td>{% endif %}
@@ -71,4 +176,11 @@
 {% else %}
 <p class="hint">Clients check the server's key pin. It changes only when the server's key changes. The panel serves ocserv's certificate unless PANEL_CERT sets its own. VPN user certificates come from the CA in ocserv.conf's ca-cert line above. Renew keeps the old certificate valid until it expires. Revoke stops a certificate at once and ends its sessions. Times are in your browser's time zone.</p>
 {% endif %}
+{% for help in helps %}
+<dialog class="card modal" id="{{ help.id }}" aria-labelledby="{{ help.id }}-title">
+<div class="card-h"><h2 class="card-t" id="{{ help.id }}-title">{{ help.title }}</h2></div>
+<div class="card-b stack"><p class="empty">{{ help.text }}</p>{% if let Some((href, words)) = help.link %}<p class="empty"><a href="{{ href }}">{{ words }}</a></p>{% endif %}<p class="hint">Guide: <a href="{{ help.wiki }}" target="_blank" rel="noopener">{{ help.wiki_title }}</a></p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ help.id }}" command="close">Close</button>{% if let Some((dialog, words)) = help.action %}<button class="btn btn-primary" type="button" commandfor="{{ dialog }}" command="show-modal">{{ words }}</button>{% endif %}</div>
+</dialog>
+{% endfor %}
 {% endblock %}

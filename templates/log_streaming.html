@@ -1,0 +1,96 @@
+{% extends "shell.html" %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">Log streaming</h1><p class="sub">The audit log and VPN events, sent to a SIEM as they happen</p></div></div>
+{% if let Some(notice) = notice %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endif %}
+{% if let Some(why) = elsewhere %}<div class="callout"><span>{{ why }}</span></div>{% endif %}
+{% if let Some(why) = failure %}<div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>Events could not be queued: {{ why }}</span></div>{% endif %}
+<section class="card" id="destinations" aria-labelledby="destinations-title">
+<div class="card-h"><h2 class="card-t" id="destinations-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::UPLOAD_SIMPLE }}"></path></svg>Destinations</h2><span class="pill {% if rows.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if rows.is_empty() %}None{% else %}{{ rows.len() }}{% endif %}</span>{% if shell.accepts_changes() %}<span class="act-row">
+<button class="btn btn-sm btn-icon" type="button" commandfor="syslog-new-dialog" command="show-modal" aria-label="Add syslog over TLS" data-tip="Add syslog over TLS"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TERMINAL_WINDOW }}"></path></svg></button>
+<button class="btn btn-sm btn-icon" type="button" commandfor="splunk-new-dialog" command="show-modal" aria-label="Add Splunk HEC" data-tip="Add Splunk HEC"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DATABASE }}"></path></svg></button>
+<button class="btn btn-sm btn-icon" type="button" commandfor="datadog-new-dialog" command="show-modal" aria-label="Add Datadog" data-tip="Add Datadog"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHART_LINE }}"></path></svg></button>
+<button class="btn btn-sm btn-icon" type="button" commandfor="json-new-dialog" command="show-modal" aria-label="Add a JSON destination" data-tip="Add a JSON destination"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CODE }}"></path></svg></button>
+</span>{% endif %}</div>
+{% if rows.is_empty() %}
+<p class="card-b empty">None yet.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Destination</th><th scope="col">Events</th><th scope="col">Sending</th><th scope="col">Queue</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td><div>{{ row.summary }}{% if row.plain %} <span class="pill pill-warn">Unencrypted</span>{% endif %}</div><div class="cell-sub">Added by {{ row.by }} <time datetime="{{ row.added.iso }}" data-local-time="date">{{ row.added.text }} UTC</time></div></td>
+<td data-label="Events">{{ row.kind_names }}</td>
+<td data-label="Sending">{% match row.status %}{% when Status::Sending %}{% if let Some(at) = row.delivered %}<span class="pill pill-ok">Delivering</span><div class="cell-sub">Last sent <time datetime="{{ at.iso }}" data-local-time="date">{{ at.text }} UTC</time></div>{% else %}<span class="pill pill-mute">Nothing sent yet</span>{% endif %}{% when Status::Failing(at, why) %}<span class="pill pill-bad">Failing</span><div class="cell-sub">Last tried <time datetime="{{ at.iso }}" data-local-time="date">{{ at.text }} UTC</time>: {{ why }}</div>{% when Status::Stopped(at, why) %}<span class="pill pill-bad">Stopped</span><div class="cell-sub">Refused <time datetime="{{ at.iso }}" data-local-time="date">{{ at.text }} UTC</time>: {{ why }}</div><div class="cell-sub">Saving it starts sending again.</div>{% endmatch %}</td>
+<td data-label="Queue">{{ row.waiting }}</td>
+{% if shell.accepts_changes() %}<td class="actions"><div class="row-actions">
+<form method="post" action="/log-streaming/test"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Send a test event to {{ row.summary }}" data-tip="Send a test"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PAPER_PLANE_TILT }}"></path></svg></button></form>
+<button class="btn btn-sm btn-icon" type="button" commandfor="destination-{{ row.id }}-dialog" command="show-modal" aria-label="Edit {{ row.summary }}" data-tip="Edit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="destination-{{ row.id }}-remove-dialog" command="show-modal" aria-label="Remove {{ row.summary }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+{% if shell.accepts_changes() %}
+{% for dialog in dialogs %}
+<dialog class="card modal modal-wide" id="{{ dialog.dom }}-dialog" aria-labelledby="{{ dialog.dom }}-title">
+<form method="post" action="{% if dialog.adds() %}/log-streaming/add{% else %}/log-streaming/change{% endif %}">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="target" value="{{ dialog.target }}">{% if let Some(id) = dialog.id %}<input type="hidden" name="id" value="{{ id }}">{% endif %}
+<div class="card-h"><h2 class="card-t" id="{{ dialog.dom }}-title">{{ dialog.heading }}</h2></div>
+<div class="card-b form-grid">
+{% if dialog.target == "datadog" %}
+<div class="field"><label class="label" for="{{ dialog.dom }}-site">Site</label><select class="input" id="{{ dialog.dom }}-site" name="site">{% for site in dialog.sites %}<option value="{{ site.value }}"{% if site.chosen %} selected{% endif %}>{{ site.label }}</option>{% endfor %}</select></div>
+<div class="field field-wide"><label class="label" for="{{ dialog.dom }}-tags">Tags</label><input class="input mono" id="{{ dialog.dom }}-tags" name="tags" value="{% if let Some(tags) = dialog.tags %}{{ tags }}{% endif %}" placeholder="env:prod,team:security" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Added to each log's tags, comma-separated.</p></div>
+{% else %}
+<div class="field field-span"><label class="label" for="{{ dialog.dom }}-address">{{ dialog.address_label }}</label><input class="input mono" id="{{ dialog.dom }}-address" name="address" value="{% if let Some(address) = dialog.address %}{{ address }}{% endif %}" placeholder="{{ dialog.address_example }}" autocomplete="off" autocapitalize="none" spellcheck="false" required>{% if dialog.target == "syslog" %}<p class="hint">Port 6514 unless another is given.</p>{% else %}<p class="hint">An http:// URL sends the token and events unencrypted.</p>{% endif %}</div>
+{% endif %}
+{% if dialog.target == "syslog" %}
+<div class="field"><label class="label" for="{{ dialog.dom }}-facility">Facility</label><select class="input" id="{{ dialog.dom }}-facility" name="facility">{% for facility in dialog.facilities %}<option value="{{ facility.value }}"{% if facility.chosen %} selected{% endif %}>{{ facility.label }}</option>{% endfor %}</select></div>
+<div class="field"><label class="label" for="{{ dialog.dom }}-framing">Framing</label><select class="input" id="{{ dialog.dom }}-framing" name="framing">{% for framing in dialog.framings %}<option value="{{ framing.value }}"{% if framing.chosen %} selected{% endif %}>{{ framing.label }}</option>{% endfor %}</select></div>
+{% endif %}
+{% if dialog.target == "splunk" %}
+<div class="field"><label class="label" for="{{ dialog.dom }}-index">Index</label><input class="input mono" id="{{ dialog.dom }}-index" name="index" value="{% if let Some(index) = dialog.index %}{{ index }}{% endif %}" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Empty for the index the token sets.</p></div>
+{% endif %}
+{% if dialog.target == "json" %}
+<div class="field"><label class="label" for="{{ dialog.dom }}-header">Token header</label><input class="input mono" id="{{ dialog.dom }}-header" name="header" value="{{ dialog.header }}" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Authorization sends Bearer and the token. Another header sends the token alone.</p></div>
+{% endif %}
+{% if dialog.batches() %}
+<div class="field"><label class="label" for="{{ dialog.dom }}-batch">Events per request</label><input class="input" id="{{ dialog.dom }}-batch" name="batch" type="number" min="1" step="1" value="{{ dialog.batch }}" required></div>
+{% endif %}
+{% if dialog.takes_token() %}
+<div class="field field-wide"><label class="label" for="{{ dialog.dom }}-token">{{ dialog.token_label }}</label><input class="input mono" id="{{ dialog.dom }}-token" name="token" type="password" autocomplete="off" spellcheck="false"{% if let Some(hint) = dialog.token %} placeholder="Leave empty to keep {{ hint }}"{% endif %}{% if dialog.needs_token() %} required{% endif %}></div>
+{% endif %}
+<fieldset class="field field-span choices"><legend class="label">Events</legend>
+{% for kind in dialog.kinds %}<label class="choice"><input type="checkbox" name="kind" value="{{ kind.value }}"{% if kind.checked %} checked{% endif %}><span><span class="choice-t">{{ kind.label }}</span></span></label>
+{% endfor %}</fieldset>
+{% if dialog.takes_certificates() %}
+<div class="field field-span"><label class="label" for="{{ dialog.dom }}-ca">CA certificate</label><textarea class="input mono" id="{{ dialog.dom }}-ca" name="ca" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">{% if let Some(ca) = dialog.ca %}{{ ca }}{% endif %}</textarea><p class="hint">For a collector with a certificate from a private CA. Empty for the public CAs.</p></div>
+<div class="field field-span"><label class="label" for="{{ dialog.dom }}-certificate">Client certificate</label><textarea class="input mono" id="{{ dialog.dom }}-certificate" name="certificate" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">{% if let Some(certificate) = dialog.certificate %}{{ certificate }}{% endif %}</textarea><p class="hint">For a collector that asks for one.</p></div>
+<div class="field field-span"><label class="label" for="{{ dialog.dom }}-key">Client key</label><textarea class="input mono" id="{{ dialog.dom }}-key" name="key" rows="3" spellcheck="false" autocomplete="off" placeholder="{% if dialog.certificate.is_some() %}Leave empty to keep the saved key{% else %}-----BEGIN PRIVATE KEY-----{% endif %}"></textarea></div>
+{% endif %}
+{% if dialog.adds() %}
+<label class="choice field-span"><input type="checkbox" name="history"><span><span class="choice-t">Also send what the panel already holds</span><span class="hint">The audit log and the live events still kept.</span></span></label>
+{% endif %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ dialog.dom }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">{% if dialog.adds() %}Add{% else %}Save{% endif %}</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% for row in rows %}
+<dialog class="card modal" id="destination-{{ row.id }}-remove-dialog" aria-labelledby="destination-{{ row.id }}-remove-title">
+<form method="post" action="/log-streaming/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="destination-{{ row.id }}-remove-title">Remove {{ row.summary }}?</h2></div>
+<p class="card-b empty">The events waiting for it are dropped.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="destination-{{ row.id }}-remove-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% endif %}
+{% endblock %}

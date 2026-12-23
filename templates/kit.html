@@ -26,7 +26,8 @@
 <div class="card-b"><dl class="kv">
 <dt>Server</dt><dd class="mono">{{ address }}</dd>
 {% if let Some(url) = setup.secret_url %}<dt>Address with its secret</dt><dd class="mono wrap-any">{{ url }}</dd>
-{% endif %}<dt>Server key pin</dt><dd class="mono wrap-any">{{ pin }}</dd>
+{% endif %}<dt>Server key {% if pins.len() > 1 %}pins{% else %}pin{% endif %}</dt><dd class="wrap-any">{% for pin in pins %}<div class="mono">{{ pin }}</div>{% endfor %}{% if pins.len() > 1 %}<p class="hint">The server moves to the second key soon. A client given both connects before and after.</p>{% endif %}</dd>
+{% include "ca_files.html" %}
 <dt>User name</dt><dd class="mono">{{ user }}</dd>
 <dt>Password</dt><dd>{% if let Some(password) = password %}<span class="copy-row"><span class="mono" id="kit-password">{{ password }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="kit-password" aria-label="Copy the password" data-tip="Copy the password" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icons.copy }}"></path></svg></button></span>{% else %}Unchanged{% endif %}</dd>
 <dt>{{ groups_label }}</dt><dd>{{ groups }}</dd>

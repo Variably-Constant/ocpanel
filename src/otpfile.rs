@@ -1,9 +1,9 @@
 //! The VPN users' one-time password file, liboath's users file: one
 //! `HOTP/T30 user - hex-secret` line per user, which ocserv rewrites after
 //! each sign-in. A change follows liboath's protocol: create `<file>.lock`
-//! exclusively and hold a write lock on it, write `<file>.new`, rename that
+//! exclusively and take a write lock on it, write `<file>.new`, rename that
 //! over the file with the file's owner kept, and remove the lock. A lock file
-//! that no process holds for a whole wait was left by a writer that stopped,
+//! that no process locks for a whole wait was left by a writer that stopped,
 //! and is removed. liboath reads the file before it locks, so each change is
 //! checked after a pause and made again when a sign-in put the old file back.
 
@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::{clock, secret, totp};
 
-/// How long a change waits for a lock that a sign-in holds.
+/// How long a change waits for a lock that a sign-in has.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the lock is tested while a change waits.
@@ -46,7 +46,7 @@ pub fn set(path: &Path, name: &str, line: Option<&str>) -> Result<bool, String> 
         had.get_or_insert(found);
         thread::sleep(SETTLE);
         wait_unlocked(path)?;
-        if holds(path, name, line)? {
+        if has_change(path, name, line)? {
             return Ok(had == Some(true));
         }
     }
@@ -84,7 +84,7 @@ pub fn fixed_view(text: &str) -> String {
 
 /// Whether the file has the change: `name` has exactly `line`, give or
 /// take the counter and last code liboath appends, or has no line.
-fn holds(path: &Path, name: &str, line: Option<&str>) -> Result<bool, String> {
+fn has_change(path: &Path, name: &str, line: Option<&str>) -> Result<bool, String> {
     let text = read(path)?;
     let found: Vec<&str> = text
         .lines()
@@ -107,7 +107,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The refusal when a sign-in holds the lock for the whole wait.
+/// The refusal when a sign-in has the lock for the whole wait.
 fn locked(file: &Path) -> String {
     format!(
         "{} is locked by a sign-in in progress; try again",
@@ -151,18 +151,18 @@ type FileId = (u64, u64);
 enum Probe {
     /// There is no lock file.
     Gone,
-    /// A live process holds its write lock.
-    Held,
-    /// No process holds it.
-    Unheld(FileId),
+    /// A live process has its write lock.
+    Locked,
+    /// No process has it locked.
+    Unlocked(FileId),
 }
 
 /// What the tests of the lock file during one wait found.
 #[derive(Debug, Clone, Copy)]
 enum Seen {
     Nothing,
-    /// The same lock file, held by no process, at every test.
-    Unheld(FileId),
+    /// The same lock file, locked by no process, at every test.
+    Unlocked(FileId),
     /// A live writer, or lock files that came and went.
     Live,
 }
@@ -170,25 +170,25 @@ enum Seen {
 impl Seen {
     fn and(self, probe: &Probe) -> Seen {
         match (self, probe) {
-            (Seen::Nothing, Probe::Unheld(id)) => Seen::Unheld(*id),
-            (Seen::Unheld(seen), Probe::Unheld(id)) if seen == *id => Seen::Unheld(seen),
+            (Seen::Nothing, Probe::Unlocked(id)) => Seen::Unlocked(*id),
+            (Seen::Unlocked(seen), Probe::Unlocked(id)) if seen == *id => Seen::Unlocked(seen),
             (
-                Seen::Nothing | Seen::Unheld(_) | Seen::Live,
-                Probe::Gone | Probe::Held | Probe::Unheld(_),
+                Seen::Nothing | Seen::Unlocked(_) | Seen::Live,
+                Probe::Gone | Probe::Locked | Probe::Unlocked(_),
             ) => Seen::Live,
         }
     }
 }
 
-/// The lock on the file, held while its lock file is open.
+/// The lock on the file, kept while its lock file is open.
 struct Lock {
     path: PathBuf,
     file: Option<File>,
 }
 
 impl Lock {
-    /// Takes the lock on `file`, waiting while a live writer holds it, and
-    /// removing a lock file that no process held for the whole wait.
+    /// Takes the lock on `file`, waiting while a live writer has it, and
+    /// removing a lock file that no process locked for the whole wait.
     fn take(file: &Path) -> Result<Lock, String> {
         let path = with_suffix(file, ".lock");
         let mut started = Instant::now();
@@ -196,7 +196,7 @@ impl Lock {
         loop {
             match create_new(&path) {
                 Ok(lock_file) => {
-                    hold(&lock_file, &path)?;
+                    take_write_lock(&lock_file, &path)?;
                     return Ok(Lock {
                         path,
                         file: Some(lock_file),
@@ -212,7 +212,7 @@ impl Lock {
             }
             if started.elapsed() >= LOCK_WAIT {
                 match seen {
-                    Seen::Unheld(id) => {
+                    Seen::Unlocked(id) => {
                         remove_dead(&path, id)?;
                         started = Instant::now();
                         seen = Seen::Nothing;
@@ -236,7 +236,7 @@ impl Lock {
 }
 
 impl Drop for Lock {
-    /// Removes a lock that an error left held, since every sign-in with a
+    /// Removes a lock that an error left in place, since every sign-in with a
     /// code is refused while it exists.
     fn drop(&mut self) {
         if self.file.is_some()
@@ -250,15 +250,15 @@ impl Drop for Lock {
     }
 }
 
-/// Waits while a live writer holds the lock on `file`, so that its rename
+/// Waits while a live writer has the lock on `file`, so that its rename
 /// has landed when the file is read.
 fn wait_unlocked(file: &Path) -> Result<(), String> {
     let path = with_suffix(file, ".lock");
     let started = Instant::now();
     loop {
         match probe(&path)? {
-            Probe::Gone | Probe::Unheld(_) => return Ok(()),
-            Probe::Held => {}
+            Probe::Gone | Probe::Unlocked(_) => return Ok(()),
+            Probe::Locked => {}
         }
         if started.elapsed() >= LOCK_WAIT {
             return Err(locked(file));
@@ -288,17 +288,17 @@ mod kernel {
         }
     }
 
-    /// Whether a lock that a write lock on `file` would meet is held: one of
+    /// Whether a lock that a write lock on `file` would meet is taken: one of
     /// another open file description, or any process's traditional one.
-    pub fn is_held(file: &File) -> Result<bool, Errno> {
+    pub fn is_locked(file: &File) -> Result<bool, Errno> {
         let mut lock = write_lock();
         fcntl(file, FcntlArg::F_OFD_GETLK(&mut lock))?;
         Ok(lock.l_type != libc::F_UNLCK as libc::c_short)
     }
 
     /// Takes a write lock on `file` without waiting; false when another
-    /// holds one.
-    pub fn try_hold(file: &File) -> Result<bool, Errno> {
+    /// has one.
+    pub fn try_lock(file: &File) -> Result<bool, Errno> {
         match fcntl(file, FcntlArg::F_OFD_SETLK(&write_lock())) {
             Ok(_) => Ok(true),
             Err(Errno::EAGAIN | Errno::EACCES) => Ok(false),
@@ -307,11 +307,11 @@ mod kernel {
     }
 }
 
-/// Holds a write lock on the lock file just made, so that a test of it finds
+/// Takes a write lock on the lock file just made, so that a test of it finds
 /// a live writer.
 #[cfg(target_os = "linux")]
-fn hold(file: &File, path: &Path) -> Result<(), String> {
-    match kernel::try_hold(file) {
+fn take_write_lock(file: &File, path: &Path) -> Result<(), String> {
+    match kernel::try_lock(file) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!(
             "{}: another writer locked it as it was made",
@@ -325,7 +325,7 @@ fn hold(file: &File, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn hold(_file: &File, _path: &Path) -> Result<(), String> {
+fn take_write_lock(_file: &File, _path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -358,9 +358,9 @@ fn probe(path: &Path) -> Result<Probe, String> {
     let Some(file) = open_existing(path)? else {
         return Ok(Probe::Gone);
     };
-    match kernel::is_held(&file) {
-        Ok(true) => Ok(Probe::Held),
-        Ok(false) => Ok(Probe::Unheld(file_id(&file, path)?)),
+    match kernel::is_locked(&file) {
+        Ok(true) => Ok(Probe::Locked),
+        Ok(false) => Ok(Probe::Unlocked(file_id(&file, path)?)),
         Err(error) => Err(format!(
             "{}: its lock could not be tested: {error}",
             path.display()
@@ -368,17 +368,17 @@ fn probe(path: &Path) -> Result<Probe, String> {
     }
 }
 
-/// Elsewhere only the tests run, and a lock file counts as held.
+/// Elsewhere only the tests run, and a lock file counts as locked.
 #[cfg(not(target_os = "linux"))]
 fn probe(path: &Path) -> Result<Probe, String> {
     match fs::metadata(path) {
-        Ok(_) => Ok(Probe::Held),
+        Ok(_) => Ok(Probe::Locked),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Probe::Gone),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
 }
 
-/// Removes the lock file `id` at `path`, which no process held for a whole
+/// Removes the lock file `id` at `path`, which no process locked for a whole
 /// wait, after taking its lock so that no writer can take it meanwhile; it
 /// stays when it changed or a writer took it first.
 #[cfg(target_os = "linux")]
@@ -386,7 +386,7 @@ fn remove_dead(path: &Path, id: FileId) -> Result<(), String> {
     let Some(file) = open_existing(path)? else {
         return Ok(());
     };
-    let taken = kernel::try_hold(&file)
+    let taken = kernel::try_lock(&file)
         .map_err(|error| format!("{}: it could not be locked: {error}", path.display()))?;
     if !taken || file_id(&file, path)? != id {
         return Ok(());
@@ -401,7 +401,7 @@ fn remove_dead(path: &Path, id: FileId) -> Result<(), String> {
     }
     fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
     eprintln!(
-        "ocpanel: removed {}, a lock no process held, left by a writer that stopped",
+        "ocpanel: removed {}, a lock no process had, left by a writer that stopped",
         path.display()
     );
     Ok(())
@@ -617,7 +617,7 @@ fn line_of(path: &Path, name: &str) -> Result<Option<String>, String> {
         .map(str::to_owned))
 }
 
-/// Judges `code` against `name`'s line, held under the lock, and records an
+/// Judges `code` against `name`'s line, read under the lock, and records an
 /// accepted code; the step it matched comes back with it.
 fn judge_locked(
     path: &Path,
@@ -1006,11 +1006,11 @@ mod tests {
         path
     }
 
-    /// A lock file held the way a live writer holds it.
-    fn held_lock(dir: &TestDir) -> File {
+    /// A lock file locked the way a live writer locks it.
+    fn locked_file(dir: &TestDir) -> File {
         let lock = File::create(dir.path().join("users.oath.lock")).unwrap();
         #[cfg(target_os = "linux")]
-        assert!(kernel::try_hold(&lock).unwrap());
+        assert!(kernel::try_lock(&lock).unwrap());
         lock
     }
 
@@ -1049,22 +1049,22 @@ mod tests {
     }
 
     #[test]
-    fn a_held_lock_is_waited_for_and_then_refused() {
+    fn a_taken_lock_is_waited_for_and_then_refused() {
         let dir = TestDir::new();
         let path = file(&dir, "HOTP/T30 sam - 3334\n");
-        let holder = held_lock(&dir);
+        let writer = locked_file(&dir);
         let started = Instant::now();
         let error = set(&path, "sam", None).unwrap_err();
         assert!(error.contains("locked by a sign-in"), "{error}");
         assert!(started.elapsed() >= LOCK_WAIT);
         assert_eq!(fs::read_to_string(&path).unwrap(), "HOTP/T30 sam - 3334\n");
         assert!(dir.path().join("users.oath.lock").exists());
-        drop(holder);
+        drop(writer);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_lock_no_process_holds_is_removed_after_the_wait() {
+    fn a_lock_no_process_has_is_removed_after_the_wait() {
         let dir = TestDir::new();
         let path = file(&dir, "HOTP/T30 sam - 3334\n");
         File::create(dir.path().join("users.oath.lock")).unwrap();
@@ -1077,14 +1077,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_traditional_lock_like_liboaths_counts_as_held() {
+    fn a_traditional_lock_like_liboaths_counts_as_taken() {
         use nix::fcntl::{FcntlArg, fcntl};
         let dir = TestDir::new();
         let lock = dir.path().join("users.oath.lock");
-        let holder = File::create(&lock).unwrap();
-        fcntl(&holder, FcntlArg::F_SETLK(&kernel::write_lock())).unwrap();
-        assert!(matches!(probe(&lock).unwrap(), Probe::Held));
-        drop(holder);
-        assert!(matches!(probe(&lock).unwrap(), Probe::Unheld(_)));
+        let writer = File::create(&lock).unwrap();
+        fcntl(&writer, FcntlArg::F_SETLK(&kernel::write_lock())).unwrap();
+        assert!(matches!(probe(&lock).unwrap(), Probe::Locked));
+        drop(writer);
+        assert!(matches!(probe(&lock).unwrap(), Probe::Unlocked(_)));
     }
 }

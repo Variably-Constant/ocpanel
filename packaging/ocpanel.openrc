@@ -4,7 +4,7 @@
 # are in /etc/ocpanel/ocpanel.env, which install.sh writes from ocserv.conf,
 # and its log goes to syslog under the tag ocpanel.
 
-description="ocpanel, the web admin panel of ocserv"
+description="ocpanel, a web admin panel and user portal for an OpenConnect VPN server"
 command="/usr/bin/ocpanel"
 command_args="helper"
 supervisor="supervise-daemon"

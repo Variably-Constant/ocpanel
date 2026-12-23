@@ -1,0 +1,218 @@
+{% if let Some(made) = directories.made %}<section class="card" aria-labelledby="scim-token-title">
+<div class="card-h"><h2 class="card-t" id="scim-token-title">Token for {{ made.name }}</h2><span class="pill pill-warn">Shown only now</span></div>
+<div class="card-b stack"><p class="empty">Enter it in {{ made.name }} with the SCIM base URL. The panel cannot show it again.</p>
+<div class="copy-row"><pre class="code" id="scim-token">{{ made.token }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="scim-token" aria-label="Copy the token" data-tip="Copy the token" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></div></div>
+</section>{% endif %}
+<section class="card" id="directories" aria-labelledby="directories-title">
+<div class="card-h"><h2 class="card-t" id="directories-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TREE_STRUCTURE }}"></path></svg>Directories</h2><span class="pill {% if directories.rows.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if directories.rows.is_empty() %}None{% else %}{{ directories.rows.len() }}{% endif %}</span>{% if shell.accepts_changes() %}<span class="act-row">{% if !directories.google_providers.is_empty() %}<button class="btn btn-sm btn-icon" type="button" commandfor="pull-new-dialog" command="show-modal" aria-label="Pull from Google Workspace" data-tip="Pull from Google Workspace"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DOWNLOAD_SIMPLE }}"></path></svg></button>{% endif %}<button class="btn btn-sm btn-icon" type="button" commandfor="directory-new-dialog" command="show-modal" aria-label="Add a directory" data-tip="Add a directory"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></span>{% endif %}</div>
+<div class="card-b stack">
+{% if let Some(base) = directories.base_url %}
+<dl class="kv"><dt>SCIM base URL</dt><dd><div class="copy-row"><span class="mono" id="scim-base-url">{{ base }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="scim-base-url" aria-label="Copy the SCIM base URL" data-tip="Copy the address" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></div></dd></dl>
+{% else %}
+<div class="callout"><span>The user portal is off, so directories cannot reach the SCIM endpoint.</span></div>
+{% endif %}
+{% if directories.rows.is_empty() %}<p class="empty">None yet. Entra ID, Okta, OneLogin and JumpCloud push users and groups here.</p>{% endif %}
+{% if directories.has_pulls() %}{% match directories.pull_every %}{% when Ok(every) %}<p class="empty">Google Workspace pulls run {{ every }}.</p>{% when Err(why) %}<div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ why }}</span></div>{% endmatch %}{% endif %}
+</div>
+{% if !directories.rows.is_empty() %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Directory</th><th scope="col">Users</th><th scope="col">Groups</th><th scope="col">Mappings</th><th scope="col">Name clash</th><th class="actions" scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>
+{% for row in directories.rows %}
+<tr>
+{% if let Some(pull) = row.pull %}
+<td><div>{{ row.name }}</div><div class="cell-sub">Google Workspace pull of {{ pull.provider }}</div>{% if let Some(last) = pull.last %}<div class="cell-sub">Last pull <time datetime="{{ last.at.iso }}" data-local-time="date">{{ last.at.text }} UTC</time>: {% match last.outcome %}{% when Ok(found) %}{{ found }}{% when Err(why) %}<span class="pill pill-bad">Failed</span> {{ why }}{% endmatch %}</div>{% if let Some(why) = last.unchecked %}<div class="cell-sub"><span class="pill pill-warn">Suspensions not checked</span> {{ why }}</div>{% endif %}{% else %}<div class="cell-sub">No pull since the panel started.</div>{% endif %}</td>
+<td data-label="Users">{{ row.users.len() }}</td>
+<td data-label="Groups"><span title="{{ pull.groups }}">{{ pull.group_count }}</span></td>
+<td data-label="Mappings">From {{ pull.provider }}</td>
+<td data-label="Name clash">Not used</td>
+{% else %}
+<td><div>{{ row.name }}</div><div class="cell-sub">Added by {{ row.by }} <time datetime="{{ row.added.iso }}" data-local-time="date">{{ row.added.text }} UTC</time></div></td>
+<td data-label="Users">{{ row.users.len() }}</td>
+<td data-label="Groups">{{ row.groups.len() }}</td>
+<td data-label="Mappings">{{ row.mapped }}</td>
+<td data-label="Name clash">{{ row.clash_label }}</td>
+{% endif %}
+<td class="actions"><div class="row-actions">
+<button class="btn btn-sm btn-icon" type="button" commandfor="directory-{{ row.id }}-users-dialog" command="show-modal" aria-label="Users and groups from {{ row.name }}" data-tip="Users and groups"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS_THREE }}"></path></svg></button>
+{% if shell.accepts_changes() %}{% if row.pull.is_some() %}<form method="post" action="/identity-providers/directories/pull-now"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Pull {{ row.name }} now" data-tip="Pull now"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button></form>{% else %}<button class="btn btn-sm btn-icon" type="button" commandfor="directory-{{ row.id }}-dialog" command="show-modal" aria-label="Edit {{ row.name }}" data-tip="Edit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+<button class="btn btn-sm btn-icon" type="button" commandfor="directory-{{ row.id }}-token-dialog" command="show-modal" aria-label="New token for {{ row.name }}" data-tip="New token"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEY }}"></path></svg></button>{% endif %}
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="directory-{{ row.id }}-remove-dialog" command="show-modal" aria-label="Remove {{ row.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>{% endif %}
+</div></td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+{% if !directories.waiting.is_empty() %}
+<section class="card" aria-labelledby="takeovers-title">
+<div class="card-h"><h2 class="card-t" id="takeovers-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USER_GEAR }}"></path></svg>Waiting for approval</h2><span class="pill pill-warn">{{ directories.waiting.len() }}</span></div>
+<p class="card-b empty">These directories pushed users named like existing VPN users.</p>
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">VPN user</th><th scope="col">Directory</th><th scope="col">Pushed</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for waiting in directories.waiting %}
+<tr>
+<td><div>{{ waiting.user }}</div>{% if let Some(name) = waiting.display_name %}<div class="cell-sub">{{ name }}</div>{% endif %}{% if let Some(email) = waiting.email %}<div class="cell-sub">{{ email }}</div>{% endif %}</td>
+<td data-label="Directory">{{ waiting.directory }}</td>
+<td data-label="Pushed"><time datetime="{{ waiting.asked.iso }}" data-local-time="date">{{ waiting.asked.text }} UTC</time></td>
+{% if shell.accepts_changes() %}<td class="actions"><div class="row-actions">
+<button class="btn btn-sm btn-icon" type="button" commandfor="takeover-{{ waiting.key }}-approve-dialog" command="show-modal" aria-label="Approve {{ waiting.directory }} taking over {{ waiting.user }}" data-tip="Approve"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg></button>
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="takeover-{{ waiting.key }}-refuse-dialog" command="show-modal" aria-label="Refuse {{ waiting.directory }} taking over {{ waiting.user }}" data-tip="Refuse"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PROHIBIT }}"></path></svg></button>
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+</section>
+{% endif %}
+{% if !directories.refused.is_empty() %}
+<section class="card" aria-labelledby="refused-title">
+<div class="card-h"><h2 class="card-t" id="refused-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PROHIBIT }}"></path></svg>Refused takeovers</h2><span class="pill pill-mute">{{ directories.refused.len() }}</span></div>
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">VPN user</th><th scope="col">Directory</th><th scope="col">Refused</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for refused in directories.refused %}
+<tr>
+<td>{{ refused.user }}</td>
+<td data-label="Directory">{{ refused.directory }}</td>
+<td data-label="Refused"><div>{{ refused.by }}</div><div class="cell-sub"><time datetime="{{ refused.at.iso }}" data-local-time="date">{{ refused.at.text }} UTC</time></div></td>
+{% if shell.accepts_changes() %}<td class="actions"><div class="row-actions">
+<button class="btn btn-sm btn-icon" type="button" commandfor="refused-{{ refused.key }}-dialog" command="show-modal" aria-label="Let {{ refused.directory }} ask again for {{ refused.user }}" data-tip="Allow again"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button>
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+</section>
+{% endif %}
+{% for row in directories.rows %}
+<dialog class="card modal modal-wide" id="directory-{{ row.id }}-users-dialog" aria-labelledby="directory-{{ row.id }}-users-title">
+<div class="card-h"><h2 class="card-t" id="directory-{{ row.id }}-users-title">From {{ row.name }}</h2></div>
+{% if row.users.is_empty() %}<p class="card-b empty">No users yet.</p>{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">VPN user</th><th scope="col">Email</th><th scope="col">State</th><th scope="col">VPN groups</th><th scope="col">Changed</th></tr></thead>
+<tbody>
+{% for user in row.users %}
+<tr>
+<td><div>{{ user.name }}</div>{% if let Some(name) = user.display_name %}<div class="cell-sub">{{ name }}</div>{% endif %}</td>
+<td data-label="Email">{% if let Some(email) = user.email %}{{ email }}{% else %}<span class="cell-sub">None</span>{% endif %}</td>
+<td data-label="State">{% if user.active %}<span class="pill pill-ok">Active</span>{% else %}<span class="pill pill-mute">Inactive</span>{% endif %}</td>
+<td data-label="VPN groups">{% if user.vpn_groups.is_empty() %}<span class="cell-sub">None</span>{% else %}{{ user.vpn_groups }}{% endif %}</td>
+<td data-label="Changed"><time datetime="{{ user.modified.iso }}" data-local-time="date">{{ user.modified.text }} UTC</time></td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+{% if !row.groups.is_empty() %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Group</th><th scope="col">Members</th><th scope="col">VPN groups</th></tr></thead>
+<tbody>
+{% for group in row.groups %}
+<tr><td>{{ group.name }}</td><td data-label="Members">{{ group.members }}</td><td data-label="VPN groups">{% if group.vpn_groups.is_empty() %}<span class="cell-sub">Not mapped</span>{% else %}{{ group.vpn_groups }}{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+<div class="card-f"><button class="btn" type="button" commandfor="directory-{{ row.id }}-users-dialog" command="close">Close</button></div>
+</dialog>
+{% if shell.accepts_changes() %}
+{% if row.pull.is_none() %}
+<dialog class="card modal modal-wide" id="directory-{{ row.id }}-dialog" aria-labelledby="directory-{{ row.id }}-title">
+<form method="post" action="/identity-providers/directories/save">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="directory-{{ row.id }}-title">{{ row.name }}</h2></div>
+<div class="card-b form-grid">
+<div class="field field-span"><label class="label" for="directory-{{ row.id }}-clash">When a pushed user is named like an existing VPN user</label><select class="input" id="directory-{{ row.id }}-clash" name="clash"><option value="approve"{% if row.clash == "approve" %} selected{% endif %}>Wait for an owner's approval</option><option value="adopt"{% if row.clash == "adopt" %} selected{% endif %}>Take over the VPN user</option><option value="refuse"{% if row.clash == "refuse" %} selected{% endif %}>Refuse the push</option></select><p class="hint">A takeover gives the VPN user the directory's groups, email and lock state.</p></div>
+<fieldset class="field field-span"><legend class="label">Group mappings</legend>
+<div class="mapping-rows">
+{% for mapping in row.mappings %}<div class="mapping-row"><input class="input" name="map_group" value="{{ mapping.0 }}" placeholder="Directory group" aria-label="Directory group {{ loop.index }}" spellcheck="false"><input class="input" name="map_vpn" value="{{ mapping.1 }}" placeholder="VPN group" aria-label="VPN group for directory group {{ loop.index }}" list="scim-vpn-groups" spellcheck="false"></div>
+{% endfor %}
+</div>
+<p class="hint">By the group's display name. A pushed user gets the VPN group of each mapped group it is in. Save to add more rows.</p>
+</fieldset>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="directory-{{ row.id }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</dialog>
+<dialog class="card modal" id="directory-{{ row.id }}-token-dialog" aria-labelledby="directory-{{ row.id }}-token-title">
+<form method="post" action="/identity-providers/directories/token"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="directory-{{ row.id }}-token-title">Give {{ row.name }} a new token?</h2></div>
+<p class="card-b empty">The current token stops working at once. Enter the new one in {{ row.name }}.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="directory-{{ row.id }}-token-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">New token</button></div>
+</form>
+</dialog>
+{% endif %}
+<dialog class="card modal" id="directory-{{ row.id }}-remove-dialog" aria-labelledby="directory-{{ row.id }}-remove-title">
+<form method="post" action="/identity-providers/directories/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="directory-{{ row.id }}-remove-title">Remove {{ row.name }}?</h2></div>
+<div class="card-b stack"><p class="empty">Its token stops working at once.</p>
+{% if row.users.is_empty() %}<input type="hidden" name="users" value="keep">{% else %}
+<fieldset class="choices"><legend class="hint">Its {{ row.users.len() }} VPN users</legend>
+<label class="choice"><input type="radio" name="users" value="keep" required><span><span class="choice-t">Keep them</span><span class="hint">Admins manage them from now on.</span></span></label>
+<label class="choice"><input type="radio" name="users" value="lock" required><span><span class="choice-t">Lock them</span><span class="hint">Their sessions end. Admins can unlock them.</span></span></label>
+<label class="choice"><input type="radio" name="users" value="remove" required><span><span class="choice-t">Remove them</span><span class="hint">Their sessions end. This cannot be undone.</span></span></label>
+</fieldset>{% endif %}</div>
+<div class="card-f"><button class="btn" type="button" commandfor="directory-{{ row.id }}-remove-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove {{ row.name }}</button></div>
+</form>
+</dialog>
+{% endif %}
+{% endfor %}
+{% if shell.accepts_changes() %}
+<dialog class="card modal" id="directory-new-dialog" aria-labelledby="directory-new-title">
+<form method="post" action="/identity-providers/directories/add"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="directory-new-title">Add a directory</h2></div>
+<div class="card-b form-grid">
+<div class="field field-span"><label class="label" for="directory-new-name">Name</label><input class="input" id="directory-new-name" name="name" maxlength="64" placeholder="Entra ID" required><p class="hint">Its token shows once, after you add it.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="directory-new-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add directory</button></div>
+</form>
+</dialog>
+{% if !directories.google_providers.is_empty() %}<dialog class="card modal" id="pull-new-dialog" aria-labelledby="pull-new-title">
+<form method="post" action="/identity-providers/directories/pull"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="pull-new-title">Pull from Google Workspace</h2></div>
+<div class="card-b form-grid">
+<div class="field field-span"><label class="label" for="pull-new-provider">Identity provider</label><select class="input" id="pull-new-provider" name="provider">{% for provider in directories.google_providers %}<option value="{{ provider.0 }}">{{ provider.1 }}</option>{% endfor %}</select><p class="hint">Members of each Google group its mappings give a VPN group become VPN users in that group. A person who leaves every mapped group is locked.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="pull-new-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add pull</button></div>
+</form>
+</dialog>{% endif %}
+{% for waiting in directories.waiting %}
+<dialog class="card modal" id="takeover-{{ waiting.key }}-approve-dialog" aria-labelledby="takeover-{{ waiting.key }}-approve-title">
+<form method="post" action="/identity-providers/directories/decide"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="user" value="{{ waiting.user }}"><input type="hidden" name="decision" value="approve">
+<div class="card-h"><h2 class="card-t" id="takeover-{{ waiting.key }}-approve-title">Let {{ waiting.directory }} take over {{ waiting.user }}?</h2></div>
+<p class="card-b empty">The VPN user's groups, email and lock state then come from {{ waiting.directory }}.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="takeover-{{ waiting.key }}-approve-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Approve</button></div>
+</form>
+</dialog>
+<dialog class="card modal" id="takeover-{{ waiting.key }}-refuse-dialog" aria-labelledby="takeover-{{ waiting.key }}-refuse-title">
+<form method="post" action="/identity-providers/directories/decide"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="user" value="{{ waiting.user }}"><input type="hidden" name="decision" value="refuse">
+<div class="card-h"><h2 class="card-t" id="takeover-{{ waiting.key }}-refuse-title">Refuse {{ waiting.directory }} taking over {{ waiting.user }}?</h2></div>
+<p class="card-b empty">Its pushes for {{ waiting.user }} are refused until you allow them again.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="takeover-{{ waiting.key }}-refuse-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Refuse</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% for refused in directories.refused %}
+<dialog class="card modal" id="refused-{{ refused.key }}-dialog" aria-labelledby="refused-{{ refused.key }}-title">
+<form method="post" action="/identity-providers/directories/allow"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="directory" value="{{ refused.directory_id }}"><input type="hidden" name="user" value="{{ refused.user }}">
+<div class="card-h"><h2 class="card-t" id="refused-{{ refused.key }}-title">Let {{ refused.directory }} ask again for {{ refused.user }}?</h2></div>
+<p class="card-b empty">Its next push for {{ refused.user }} follows its name clash setting.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="refused-{{ refused.key }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Allow again</button></div>
+</form>
+</dialog>
+{% endfor %}
+<datalist id="scim-vpn-groups">{% for group in directories.vpn_groups %}<option value="{{ group }}"></option>{% endfor %}</datalist>
+{% endif %}

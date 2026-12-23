@@ -10,6 +10,7 @@ use crate::secret;
 const SALT_BYTES: usize = 16;
 
 /// Argon2id with the configured memory cost and passes, in one lane.
+#[derive(Clone)]
 pub struct Hasher {
     argon2: Argon2<'static>,
     /// A hash of a random password, checked instead of a real one when the
@@ -35,32 +36,34 @@ impl Hasher {
         hash_with(&self.argon2, password)
     }
 
-    /// Whether `password` matches the stored hash `phc`. A malformed stored
-    /// hash, one without its salt or digest, or one of another algorithm
-    /// than Argon2id is an error, never a mismatch.
-    pub fn verify(&self, password: &str, phc: &str) -> Result<bool, String> {
-        let parsed = PasswordHash::new(phc)
-            .map_err(|error| format!("a stored password hash is malformed: {error}"))?;
-        if parsed.algorithm.as_str() != "argon2id" {
-            return Err(format!(
-                "a stored password hash uses {}, not argon2id",
-                parsed.algorithm
-            ));
-        }
-        if parsed.salt.is_none() || parsed.hash.is_none() {
-            return Err("a stored password hash has no salt or no digest".to_owned());
-        }
-        match self.argon2.verify_password(password.as_bytes(), &parsed) {
-            Ok(()) => Ok(true),
-            Err(HashError::PasswordInvalid) => Ok(false),
-            Err(error) => Err(format!("a password could not be checked: {error}")),
-        }
+    /// The decoy hash, checked in place of a real one for a name that is no
+    /// admin's: the cost of a real check, and never a match.
+    pub fn decoy(&self) -> &str {
+        &self.decoy
     }
+}
 
-    /// Checks `password` against the decoy hash: the cost of a real check,
-    /// and always false.
-    pub fn verify_decoy(&self, password: &str) -> Result<bool, String> {
-        self.verify(password, &self.decoy)
+/// Whether `password` matches the stored hash `phc`, checked with the
+/// parameters the hash names, so no hasher is needed and the check can run
+/// where the service is not held. A malformed stored hash, one without its
+/// salt or digest, or one of another algorithm than Argon2id is an error,
+/// never a mismatch.
+pub fn verify(password: &str, phc: &str) -> Result<bool, String> {
+    let parsed = PasswordHash::new(phc)
+        .map_err(|error| format!("a stored password hash is malformed: {error}"))?;
+    if parsed.algorithm.as_str() != "argon2id" {
+        return Err(format!(
+            "a stored password hash uses {}, not argon2id",
+            parsed.algorithm
+        ));
+    }
+    if parsed.salt.is_none() || parsed.hash.is_none() {
+        return Err("a stored password hash has no salt or no digest".to_owned());
+    }
+    match Argon2::default().verify_password(password.as_bytes(), &parsed) {
+        Ok(()) => Ok(true),
+        Err(HashError::PasswordInvalid) => Ok(false),
+        Err(error) => Err(format!("a password could not be checked: {error}")),
     }
 }
 
@@ -86,12 +89,8 @@ mod tests {
         let hasher = hasher();
         let phc = hasher.hash("correct horse battery staple").unwrap();
         assert!(phc.starts_with("$argon2id$v=19$m=64,t=1,p=1$"), "{phc}");
-        assert!(hasher.verify("correct horse battery staple", &phc).unwrap());
-        assert!(
-            !hasher
-                .verify("correct horse battery stapler", &phc)
-                .unwrap()
-        );
+        assert!(verify("correct horse battery staple", &phc).unwrap());
+        assert!(!verify("correct horse battery stapler", &phc).unwrap());
     }
 
     #[test]
@@ -103,18 +102,18 @@ mod tests {
     #[test]
     fn verification_follows_the_stored_parameters() {
         let old = Hasher::new(128, 2).unwrap().hash("password one").unwrap();
-        assert!(hasher().verify("password one", &old).unwrap());
+        assert!(verify("password one", &old).unwrap());
     }
 
     #[test]
     fn a_malformed_hash_is_an_error() {
-        assert!(hasher().verify("anything", "not a hash").is_err());
-        assert!(hasher().verify("anything", "$argon2id$v=19$m=64").is_err());
+        assert!(verify("anything", "not a hash").is_err());
+        assert!(verify("anything", "$argon2id$v=19$m=64").is_err());
         let weaker = hasher()
             .hash("anything")
             .unwrap()
             .replacen("argon2id", "argon2i", 1);
-        assert!(hasher().verify("anything", &weaker).is_err());
+        assert!(verify("anything", &weaker).is_err());
     }
 
     /// The Argon2 reference implementation's test vector for "password"
@@ -125,14 +124,22 @@ mod tests {
     fn a_reference_argon2id_hash_verifies() {
         const REFERENCE: &str =
             "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
-        assert!(hasher().verify("password", REFERENCE).unwrap());
-        assert!(!hasher().verify("passwore", REFERENCE).unwrap());
+        assert!(verify("password", REFERENCE).unwrap());
+        assert!(!verify("passwore", REFERENCE).unwrap());
     }
 
     #[test]
     fn the_decoy_never_matches() {
-        assert!(!hasher().verify_decoy("").unwrap());
-        assert!(!hasher().verify_decoy("password").unwrap());
+        let hasher = hasher();
+        assert!(!verify("", hasher.decoy()).unwrap());
+        assert!(!verify("password", hasher.decoy()).unwrap());
+    }
+
+    #[test]
+    fn the_free_check_reads_the_parameters_the_hash_names() {
+        let phc = Hasher::new(256, 2).unwrap().hash("ocpanel").unwrap();
+        assert!(verify("ocpanel", &phc).unwrap());
+        assert!(!verify("ocpanel ", &phc).unwrap());
     }
 
     #[test]

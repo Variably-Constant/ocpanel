@@ -4,6 +4,11 @@
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
+{% if let Some(made) = made_token %}<section class="card" aria-labelledby="made-token-title">
+<div class="card-h"><h2 class="card-t" id="made-token-title">API token {{ made.name }}</h2><span class="pill pill-warn">Shown only now</span></div>
+<div class="card-b stack"><p class="empty">Copy it now. The panel cannot show it again.</p>
+<div class="copy-row"><pre class="code" id="made-token">{{ made.token }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="made-token" aria-label="Copy the token" data-tip="Copy the token" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></div></div>
+</section>{% endif %}
 <section class="card" aria-labelledby="account-title">
 <div class="card-h"><h2 class="card-t" id="account-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ id_icon }}"></path></svg>Account</h2></div>
 <dl class="card-b kv">
@@ -70,6 +75,56 @@
 {% endif %}
 {% endif %}
 </section>
+{% if !linked.is_empty() || !link_options.is_empty() || !link_directories.is_empty() || access_link.is_some() %}
+<section class="card" aria-labelledby="linked-title">
+<div class="card-h"><h2 class="card-t" id="linked-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ID_CARD }}"></path></svg>Linked sign-ins</h2><span class="pill {% if linked.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if linked.is_empty() %}None{% else %}{{ linked.len() }}{% endif %}</span></div>
+<p class="card-b empty">{% if link_directories.is_empty() %}A linked account signs you in through its provider, without this panel's second factor.{% else %}A linked provider account signs you in without this panel's second factor. A linked directory account still asks for it.{% endif %}</p>
+{% if !linked.is_empty() %}
+<ul class="channel-list key-list">
+{% for row in linked %}
+<li class="channel-item">
+<div class="channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ID_CARD }}"></path></svg><div class="channel-text"><div class="channel-kind">{{ row.provider }}{% if let Some(label) = row.label %}: {{ label }}{% endif %}</div><div class="channel-status"><span class="cell-sub">Linked <time datetime="{{ row.linked.iso }}" data-local-time="date">{{ row.linked.text }} UTC</time></span><span class="cell-sub">{% if let Some(used) = row.last_used %}Last used <time datetime="{{ used.iso }}" data-local-time="date">{{ used.text }} UTC</time>{% else %}Not used yet{% endif %}</span></div></div></div>
+{% if shell.accepts_changes() %}<div class="act-row"><button class="btn btn-sm btn-icon" type="button" commandfor="unlink-{{ loop.index }}-dialog" command="show-modal" aria-label="Unlink {{ row.provider }}" data-tip="Unlink"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="unlink-{{ loop.index }}-dialog" aria-labelledby="unlink-{{ loop.index }}-title">
+<form method="post" action="/account/identities/unlink"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="issuer" value="{{ row.issuer }}"><input type="hidden" name="subject" value="{{ row.subject }}">
+<div class="card-h"><h2 class="card-t" id="unlink-{{ loop.index }}-title">Unlink {{ row.provider }}?</h2></div>
+<p class="card-b empty">Its button stops signing you in. Without a password of your own, ask an owner for a one-time password.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="unlink-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Unlink</button></div>
+</form>
+</dialog></div>{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if shell.accepts_changes() && (!link_options.is_empty() || !link_directories.is_empty() || access_link.is_some()) %}
+<div class="card-b link-options">
+{% for option in link_options %}<form method="post" action="/account/identities/link"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="provider" value="{{ option.id }}"><button class="btn btn-icon" type="submit" aria-label="Link {{ option.name }}" data-tip="Link {{ option.name }}">{{ crate::brands::mark(option.preset)|safe }}</button></form>
+{% endfor %}
+{% for directory in link_directories %}<button class="btn btn-icon" type="button" commandfor="link-ldap-{{ loop.index }}-dialog" command="show-modal" aria-label="Link {{ directory.name }}" data-tip="Link {{ directory.name }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TREE_STRUCTURE }}"></path></svg></button>
+<dialog class="card modal" id="link-ldap-{{ loop.index }}-dialog" aria-labelledby="link-ldap-{{ loop.index }}-title">
+<form method="post" action="/account/identities/directory"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="directory" value="{{ directory.id }}">
+<div class="card-h"><h2 class="card-t" id="link-ldap-{{ loop.index }}-title">Link {{ directory.name }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="link-ldap-{{ loop.index }}-name">User name</label><input class="input" id="link-ldap-{{ loop.index }}-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="link-ldap-{{ loop.index }}-password">Password</label><input class="input" id="link-ldap-{{ loop.index }}-password" name="password" type="password" autocomplete="off" required></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="link-ldap-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Link</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% if let Some(email) = access_link %}<button class="btn btn-icon" type="button" commandfor="link-access-dialog" command="show-modal" aria-label="Link Cloudflare Access" data-tip="Link Cloudflare Access">{{ crate::brands::mark(&crate::identities::Preset::CloudflareAccess)|safe }}</button>
+<dialog class="card modal" id="link-access-dialog" aria-labelledby="link-access-title">
+<form method="post" action="/account/identities/access"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="link-access-title">Link Cloudflare Access?</h2></div>
+<p class="card-b empty">{% if email.is_empty() %}Your Cloudflare Access sign-in{% else %}Signing in to Cloudflare Access as {{ email }}{% endif %} then signs you in here.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="link-access-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Link</button></div>
+</form>
+</dialog>
+{% endif %}
+</div>
+{% endif %}
+</section>
+{% endif %}
 {% if locations_on %}
 <section class="card" aria-labelledby="vacation-title">
 <div class="card-h"><h2 class="card-t" id="vacation-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ location_icon }}"></path></svg>Vacation</h2>{% if let Some(until) = vacation %}<span class="pill pill-info">Through {{ until }}</span>{% else %}<span class="pill pill-mute">Off</span>{% endif %}</div>
@@ -86,6 +141,42 @@
 </div>
 </section>
 {% endif %}
+<section class="card" aria-labelledby="api-tokens-title">
+<div class="card-h"><h2 class="card-t" id="api-tokens-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CODE }}"></path></svg>API tokens</h2><span class="pill {% if api_tokens.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if api_tokens.is_empty() %}None{% else %}{{ api_tokens.len() }}{% endif %}</span></div>
+<p class="card-b empty">A token acts as you, with your role, in the <a href="/api">REST API</a>. Making one needs a recent sign-in.</p>
+{% if !api_tokens.is_empty() %}<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Token</th><th scope="col">Made</th><th scope="col">Last day</th><th scope="col">Last used</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for token in api_tokens %}<tr>
+<td>{{ token.name }}</td>
+<td data-label="Made"><time datetime="{{ token.created.iso }}" data-local-time="date">{{ token.created.text }} UTC</time></td>
+<td data-label="Last day">{% if let Some(day) = token.last_day %}{{ day }}{% else %}<span class="cell-sub">None</span>{% endif %}</td>
+<td data-label="Last used">{% if let Some(used) = token.last_used %}<time datetime="{{ used.iso }}" data-local-time="">{{ used.text }} UTC</time>{% else %}<span class="cell-sub">Not since the panel started</span>{% endif %}</td>
+{% if shell.accepts_changes() %}<td class="actions"><button class="btn btn-sm btn-icon" type="button" commandfor="remove-api-token-{{ token.id }}-dialog" command="show-modal" aria-label="Remove {{ token.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="remove-api-token-{{ token.id }}-dialog" aria-labelledby="remove-api-token-{{ token.id }}-title">
+<form method="post" action="/account/api-tokens/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ token.id }}">
+<div class="card-h"><h2 class="card-t" id="remove-api-token-{{ token.id }}-title">Remove {{ token.name }}?</h2></div>
+<p class="card-b empty">Requests with it are refused from now on.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-api-token-{{ token.id }}-dialog" command="close">Keep it</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog></td>{% endif %}
+</tr>{% endfor %}
+</tbody>
+</table>
+</div>{% endif %}
+{% if shell.accepts_changes() %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="make-api-token-dialog" command="show-modal" aria-label="Make an API token" data-tip="Make an API token"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>
+<dialog class="card modal" id="make-api-token-dialog" aria-labelledby="make-api-token-title">
+<form method="post" action="/account/api-tokens"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="make-api-token-title">Make an API token</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="api-token-name">Name</label><input class="input" id="api-token-name" name="name" required autocomplete="off" spellcheck="false"><p class="hint">What uses it. The token is shown once.</p></div>
+<div class="field"><label class="label" for="api-token-last-day">Last day</label><input class="input" id="api-token-last-day" name="last_day" type="date" min="{{ token_first_day }}"><p class="hint">In UTC. Empty for no end.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="make-api-token-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make token</button></div>
+</form>
+</dialog></div>{% endif %}
+</section>
 <section class="card" aria-labelledby="sessions-title">
 <div class="card-h"><h2 class="card-t" id="sessions-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ laptop_icon }}"></path></svg>Where you are signed in</h2></div>
 <div class="card-b stack">

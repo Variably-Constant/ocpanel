@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block body %}
+<main class="signin">
+<section class="card signin-card" aria-labelledby="signout-title">
+<div class="signin-head">
+<img class="logo-lg" src="{{ page.logo }}" alt="">
+<h1 id="signout-title">OpenConnect VPN</h1>
+<p>{{ host }}</p>
+</div>
+{% if let Some(error) = error %}
+<div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ error }}</span></div>
+<a class="btn btn-block" href="/" aria-label="Go to the portal" data-tip="Go to the portal"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a>
+{% else %}
+{% if let Some(question) = ask %}
+<p class="signin-ask">{{ question }}</p>
+<form class="stack" method="post" action="/oidc/logout/continue">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button class="btn btn-primary btn-block" type="submit" aria-label="Sign out" data-tip="Sign out"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_OUT }}"></path></svg></button>
+</form>
+<a class="btn btn-block" href="/" aria-label="Stay signed in" data-tip="Stay signed in"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a>
+{% else %}
+<div class="callout callout-ok" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg><span>You are signed out of the portal.</span></div>
+<a class="btn btn-primary btn-block" href="/login"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg>Sign in</a>
+{% endif %}
+{% endif %}
+</section>
+</main>
+{% endblock %}

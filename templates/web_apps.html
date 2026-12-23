@@ -1,0 +1,317 @@
+{% extends "shell.html" %}
+{% import "look_fields.html" as look_fields %}
+{% import "access_lines.html" as access %}
+{% macro tile_icon(icon) %}<span class="app-icon">{% match icon %}{% when TileIcon::Glyph(path) %}<svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ path }}"></path></svg>{% when TileIcon::Image(url) %}<img src="{{ url }}" alt="">{% endmatch %}</span>{% endmacro %}
+{% macro badge() %}<span class="app-badge" role="img" aria-label="Needs attention under Access"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg></span>{% endmacro %}
+{% macro section_add(section, can_operate) %}{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="{{ section.add }}" command="show-modal" aria-label="{{ section.add_label }}" data-tip="{{ section.add_label }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}{% endmacro %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">Apps</h1><p class="sub">Web apps, remote apps, SSH hosts and desktops the user portal opens, for the users and groups you choose, and the apps that sign in with it</p></div>
+<div class="page-tools"><form class="view-switch" method="post" action="/web-apps/view" aria-label="View"><input type="hidden" name="csrf" value="{{ csrf }}">{% for option in views %}<button class="btn btn-sm btn-icon{% if *option == view %} on{% endif %}" type="submit" name="view" value="{{ option.name() }}" aria-label="{{ option.label() }}" aria-pressed="{% if *option == view %}true{% else %}false{% endif %}" data-tip="{{ option.label() }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ option.icon() }}"></path></svg></button>{% endfor %}</form>
+{% if can_operate %}<button class="btn btn-primary btn-icon add-menu-btn" type="button" popovertarget="add-menu" aria-label="Add an app" data-tip="Add"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>
+<div class="add-menu" id="add-menu" popover aria-label="Add an app">
+<button type="button" commandfor="add-app-dialog" command="show-modal" class="menu-item"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::APP_WINDOW }}"></path></svg>Web app</button>
+<button type="button" commandfor="remote-add-dialog" command="show-modal" class="menu-item"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::APP_WINDOW }}"></path></svg>Remote app</button>
+<button type="button" commandfor="ssh-add-dialog" command="show-modal" class="menu-item"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TERMINAL_WINDOW }}"></path></svg>SSH host</button>
+<button type="button" commandfor="vnc-add-dialog" command="show-modal" class="menu-item"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MONITOR }}"></path></svg>VNC desktop</button>
+<button type="button" commandfor="rdp-add-dialog" command="show-modal" class="menu-item"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DESKTOP }}"></path></svg>RDP desktop</button>
+{% if sso_issuer.is_some() %}<button type="button" commandfor="sso-add-dialog" command="show-modal" class="menu-item"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg>Single sign-on app</button>{% endif %}
+</div>{% endif %}</div></div>
+{% if let Some(notice) = notice %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endif %}
+{% if let Some(shown) = secret %}<section class="card" aria-labelledby="sso-secret-title">
+<div class="card-h"><h2 class="card-t" id="sso-secret-title">Client secret for {{ shown.title }}</h2><span class="pill pill-warn">Shown only now</span></div>
+<div class="card-b stack"><p class="empty">Give it to the app now. The panel cannot show it again.</p>
+<div class="copy-row"><pre class="code" id="sso-secret">{{ shown.secret }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="sso-secret" aria-label="Copy the secret" data-tip="Copy the secret" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></div></div>
+</section>{% endif %}
+{% if !portal %}
+<div class="callout"><span>The user portal is off, so no one opens these until it is on.</span></div>
+{% endif %}
+{% if let Some(origin) = apps_origin %}
+<div class="callout"><span>Apps open at <span class="mono">{{ origin }}/apps/&lt;name&gt;/</span>. Apps that link to absolute paths may break.</span></div>
+{% endif %}
+{% if !changes.is_empty() && can_operate %}
+<div class="callout callout-warn"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>The firewall draft has unapplied changes.</span><div class="act-row"><a class="btn btn-sm btn-icon" href="/firewall" aria-label="Review the firewall draft" data-tip="Review"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::EYE }}"></path></svg></a><button class="btn btn-sm btn-icon btn-primary" type="button" commandfor="apply-dialog" command="show-modal" aria-label="Apply the firewall draft" data-tip="Apply"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg></button></div></div>
+<dialog class="card modal" id="apply-dialog" aria-labelledby="apply-title">
+<form method="post" action="/firewall/apply"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tab" value="rules">
+<div class="card-h"><h2 class="card-t" id="apply-title">Apply the draft</h2></div>
+<div class="card-b stack"><ul class="stack">{% for change in changes %}<li>{{ change }}</li>{% endfor %}</ul></div>
+<div class="card-f"><button class="btn" type="button" commandfor="apply-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Apply</button></div>
+</form></dialog>
+{% endif %}
+{% if !warned.is_empty() %}
+<section class="card" aria-labelledby="access-title">
+<div class="card-h"><h2 class="card-t" id="access-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg>Access</h2></div>
+<div class="card-b stack">{% for warned_app in warned %}<div class="access-app"><p class="access-app-t"><strong>{{ warned_app.title }}</strong> <span class="cell-sub">{{ warned_app.kind }}</span> <span class="cell-sub mono">{{ warned_app.path }}</span></p>
+{% if let Some(why) = warned_app.unresolved %}<div class="callout callout-warn"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span><span class="pill pill-warn">Unresolved</span> <span class="cell-sub">{{ why }}</span></span></div>{% endif %}
+{% call access::lines(&warned_app.lines, warned_app.prefix, warned_app.name, warned_app.title, csrf, can_operate) %}{% endcall %}</div>{% endfor %}</div>
+</section>
+{% endif %}
+{% if sections.is_empty() %}
+<section class="card"><p class="card-b empty">No apps yet.</p></section>
+{% else %}
+{% match view %}
+{% when crate::applook::View::Details %}
+<section class="card" aria-label="Apps"><div class="table-wrap"><table class="t app-details">
+<thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Description</th><th scope="col">Where it opens</th><th scope="col">Access</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for section in sections %}{% for tile in section.tiles %}<tr class="{{ tile.accent }}"><td><span class="app-name">{% call tile_icon(&tile.icon) %}{% endcall %}<span class="app-text"><span>{{ tile.title }}</span><span class="cell-sub mono">{{ tile.path }}</span></span>{% if tile.warned %}{% call badge() %}{% endcall %}{% endif %}</span></td><td data-label="Kind">{{ tile.kind }}</td><td data-label="Description">{{ tile.description }}</td><td data-label="Where it opens"><div class="mono">{{ tile.place }}</div>{% if !tile.note.is_empty() %}<div class="cell-sub">{{ tile.note }}</div>{% endif %}</td><td data-label="Access">{% if tile.access.is_empty() %}<span class="cell-sub">No one yet</span>{% else %}{{ tile.access }}{% endif %}</td>
+{% if can_operate %}<td class="actions"><div class="act-row"><button class="btn btn-sm btn-icon" type="button" commandfor="{{ tile.change }}" command="show-modal" aria-label="Change {{ tile.title }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button><button class="btn btn-sm btn-icon" type="button" commandfor="{{ tile.remove }}" command="show-modal" aria-label="Remove {{ tile.title }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button></div></td>{% endif %}</tr>
+{% endfor %}{% endfor %}
+</tbody></table></div></section>
+{% when crate::applook::View::List %}
+{% for section in sections %}<section class="card" aria-labelledby="kind-{{ loop.index }}">
+<div class="card-h"><h2 class="card-t" id="kind-{{ loop.index }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ section.icon }}"></path></svg>{{ section.title }}</h2>{% call section_add(section, can_operate) %}{% endcall %}</div>
+<ul class="app-list">{% for tile in section.tiles %}<li class="{{ tile.accent }}">{% if can_operate %}<button type="button" commandfor="{{ tile.change }}" command="show-modal" aria-haspopup="dialog" class="app-tile">{% else %}<div>{% endif %}{% call tile_icon(&tile.icon) %}{% endcall %}<span class="app-text"><span class="app-title">{{ tile.title }}</span>{% if !tile.description.is_empty() %}<span class="hint">{{ tile.description }}</span>{% endif %}</span>{% if tile.warned %}{% call badge() %}{% endcall %}{% endif %}{% if can_operate %}</button>{% else %}</div>{% endif %}</li>{% endfor %}</ul>
+</section>{% endfor %}
+{% when crate::applook::View::Panels %}
+{% for section in sections %}<section class="app-section" aria-labelledby="kind-{{ loop.index }}"><div class="app-section-h"><h2 class="app-section-t" id="kind-{{ loop.index }}">{{ section.title }}</h2>{% call section_add(section, can_operate) %}{% endcall %}</div>
+<ul class="app-panels">{% for tile in section.tiles %}<li class="{{ tile.accent }}">{% if can_operate %}<button type="button" commandfor="{{ tile.change }}" command="show-modal" aria-haspopup="dialog" class="app-tile">{% else %}<div>{% endif %}<span class="app-preview">{% if let Some(preview) = tile.preview %}<img src="{{ preview }}" alt="">{% else %}{% call tile_icon(&tile.icon) %}{% endcall %}{% endif %}</span><span class="app-text"><span class="app-title">{{ tile.title }}</span>{% if !tile.description.is_empty() %}<span class="hint">{{ tile.description }}</span>{% endif %}</span>{% if tile.warned %}{% call badge() %}{% endcall %}{% endif %}{% if can_operate %}</button>{% else %}</div>{% endif %}</li>{% endfor %}</ul>
+</section>{% endfor %}
+{% when crate::applook::View::Icons %}
+{% for section in sections %}<section class="app-section" aria-labelledby="kind-{{ loop.index }}"><div class="app-section-h"><h2 class="app-section-t" id="kind-{{ loop.index }}">{{ section.title }}</h2>{% call section_add(section, can_operate) %}{% endcall %}</div>
+<ul class="app-icons">{% for tile in section.tiles %}<li class="{{ tile.accent }}">{% if can_operate %}<button type="button" commandfor="{{ tile.change }}" command="show-modal" aria-haspopup="dialog" class="app-tile">{% else %}<div>{% endif %}{% call tile_icon(&tile.icon) %}{% endcall %}<span class="app-title">{{ tile.title }}</span>{% if tile.warned %}{% call badge() %}{% endcall %}{% endif %}{% if can_operate %}</button>{% else %}</div>{% endif %}</li>{% endfor %}</ul>
+</section>{% endfor %}
+{% endmatch %}
+{% endif %}
+<section class="card" aria-labelledby="sso-title">
+<div class="card-h"><h2 class="card-t" id="sso-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg>Single sign-on apps</h2>{% if can_operate && sso_issuer.is_some() %}<button class="btn btn-sm btn-icon" type="button" commandfor="sso-add-dialog" command="show-modal" aria-label="Add single sign-on app" data-tip="Add single sign-on app"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</div>
+{% if let Some(issuer) = sso_issuer %}
+<dl class="card-b kv">
+<dt>Issuer</dt><dd><span class="copy-row"><span class="mono" id="sso-issuer">{{ issuer }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="sso-issuer" aria-label="Copy the issuer" data-tip="Copy the issuer" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></span></dd>
+<dt>Discovery</dt><dd><span class="copy-row"><span class="mono" id="sso-discovery">{{ issuer }}/.well-known/openid-configuration</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="sso-discovery" aria-label="Copy the discovery address" data-tip="Copy the discovery address" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></span></dd>
+<dt>Signing key</dt><dd>{% if let Some(key) = sso_key %}<span class="copy-row"><span class="mono">{{ key.id }}</span>{% if can_rotate %}<button class="btn btn-ghost btn-sm btn-icon" type="button" commandfor="sso-key-dialog" command="show-modal" aria-label="Replace the signing key" data-tip="Replace now"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button>{% endif %}</span><div class="cell-sub">Made <time datetime="{{ key.made.iso }}" data-local-time="date">{{ key.made.text }} UTC</time>; replaced <time datetime="{{ key.replaced.iso }}" data-local-time="date">{{ key.replaced.text }} UTC</time></div>{% else %}<span class="cell-sub">Made at the first sign-in</span>{% endif %}</dd>
+</dl>
+{% if sso_apps.is_empty() %}<p class="card-b empty">No single sign-on apps yet.</p>{% else %}
+<div class="table-wrap"><table class="t">
+<thead><tr><th scope="col">App</th><th scope="col">Redirect URIs</th><th scope="col">Access</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for sso_app in sso_apps %}
+<tr><td><div>{{ sso_app.title }}</div><div class="cell-sub">Client ID <span class="mono">{{ sso_app.name }}</span></div></td><td class="mono" data-label="Redirect URIs">{% for uri in sso_app.redirect_uris %}<div>{{ uri }}</div>{% endfor %}</td><td data-label="Access">{% if sso_app.users.is_empty() && sso_app.groups.is_empty() %}<span class="cell-sub">No one yet</span>{% else %}{% if !sso_app.users.is_empty() %}Users: {{ sso_app.users.join(", ") }}{% endif %}{% if !sso_app.users.is_empty() && !sso_app.groups.is_empty() %}; {% endif %}{% if !sso_app.groups.is_empty() %}groups: {{ sso_app.groups.join(", ") }}{% endif %}{% endif %}</td>
+{% if can_operate %}<td class="actions"><div class="act-row"><button class="btn btn-sm btn-icon" type="button" commandfor="sso-edit-{{ loop.index }}-dialog" command="show-modal" aria-label="Change {{ sso_app.title }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button><button class="btn btn-sm btn-icon" type="button" commandfor="sso-secret-{{ loop.index }}-dialog" command="show-modal" aria-label="New secret for {{ sso_app.title }}" data-tip="New secret"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEY }}"></path></svg></button><button class="btn btn-sm btn-icon" type="button" commandfor="sso-remove-{{ loop.index }}-dialog" command="show-modal" aria-label="Remove {{ sso_app.title }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button></div>
+<dialog class="card modal" id="sso-edit-{{ loop.index }}-dialog" aria-labelledby="sso-edit-{{ loop.index }}-title">
+<form method="post" action="/web-apps/sso"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="was" value="{{ sso_app.name }}">
+<div class="card-h"><h2 class="card-t" id="sso-edit-{{ loop.index }}-title">Change {{ sso_app.title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="sso-edit-{{ loop.index }}-name">Client ID</label><input class="input" id="sso-edit-{{ loop.index }}-name" name="name" value="{{ sso_app.name }}" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="sso-edit-{{ loop.index }}-title-field">Title</label><input class="input" id="sso-edit-{{ loop.index }}-title-field" name="title" value="{{ sso_app.title }}" required></div>
+<div class="field"><label class="label" for="sso-edit-{{ loop.index }}-redirects">Redirect URIs</label><textarea class="input mono" id="sso-edit-{{ loop.index }}-redirects" name="redirect_uris" rows="3" autocapitalize="none" spellcheck="false" required>{{ sso_app.redirect_uris.join("\n") }}</textarea></div>
+<div class="field"><label class="label" for="sso-edit-{{ loop.index }}-logouts">Post-logout redirect URIs</label><textarea class="input mono" id="sso-edit-{{ loop.index }}-logouts" name="post_logout_redirect_uris" rows="2" autocapitalize="none" spellcheck="false">{{ sso_app.post_logout_redirect_uris.join("\n") }}</textarea></div>
+<div class="field"><label class="label" for="sso-edit-{{ loop.index }}-backchannel">Back-channel logout URI</label><input class="input mono" id="sso-edit-{{ loop.index }}-backchannel" name="backchannel_logout_uri" value="{% if let Some(uri) = sso_app.backchannel_logout_uri %}{{ uri }}{% endif %}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label class="label" for="sso-edit-{{ loop.index }}-users">Users</label><input class="input" id="sso-edit-{{ loop.index }}-users" name="users" value="{{ sso_app.users.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label class="label" for="sso-edit-{{ loop.index }}-groups">Groups</label><input class="input" id="sso-edit-{{ loop.index }}-groups" name="groups" value="{{ sso_app.groups.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="sso-edit-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form></dialog>
+<dialog class="card modal" id="sso-secret-{{ loop.index }}-dialog" aria-labelledby="sso-secret-{{ loop.index }}-title">
+<form method="post" action="/web-apps/sso/secret"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ sso_app.name }}"><input type="hidden" name="title" value="{{ sso_app.title }}">
+<div class="card-h"><h2 class="card-t" id="sso-secret-{{ loop.index }}-title">Give {{ sso_app.title }} a new secret?</h2></div>
+<div class="card-b"><p class="empty">The old secret and the app's tokens stop working at once.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="sso-secret-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">New secret</button></div>
+</form></dialog>
+<dialog class="card modal" id="sso-remove-{{ loop.index }}-dialog" aria-labelledby="sso-remove-{{ loop.index }}-title">
+<form method="post" action="/web-apps/sso/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ sso_app.name }}">
+<div class="card-h"><h2 class="card-t" id="sso-remove-{{ loop.index }}-title">Remove {{ sso_app.title }}?</h2></div>
+<div class="card-b"><p class="empty">It can no longer sign anyone in, and its tokens stop working.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="sso-remove-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form></dialog></td>{% endif %}</tr>
+{% endfor %}
+</tbody></table></div>{% endif %}
+{% else %}
+<p class="card-b empty">Single sign-on needs the user portal.</p>
+{% endif %}
+</section>
+{% if can_operate %}
+{% for app in apps %}
+<dialog class="card modal" id="edit-{{ loop.index }}-dialog" aria-labelledby="edit-{{ loop.index }}-title">
+<form method="post" action="/web-apps" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="was" value="{{ app.name }}">
+<div class="card-h"><h2 class="card-t" id="edit-{{ loop.index }}-title">Change {{ app.title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="edit-{{ loop.index }}-name">Name</label><input class="input" id="edit-{{ loop.index }}-name" name="name" value="{{ app.name }}" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /apps/&lt;name&gt;/</p></div>
+<div class="field"><label class="label" for="edit-{{ loop.index }}-title-field">Title</label><input class="input" id="edit-{{ loop.index }}-title-field" name="title" value="{{ app.title }}" required></div>
+<div class="field"><label class="label" for="edit-{{ loop.index }}-target">Address</label><input class="input" id="edit-{{ loop.index }}-target" name="target" value="{{ app.target }}" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="edit-{{ loop.index }}-users">Users</label><input class="input" id="edit-{{ loop.index }}-users" name="users" value="{{ app.users.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label class="label" for="edit-{{ loop.index }}-groups">Groups</label><input class="input" id="edit-{{ loop.index }}-groups" name="groups" value="{{ app.groups.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+{% call look_fields::fields("app-edit", loop.index, app.look, crate::icons::APP_WINDOW) %}{% endcall %}
+{% if let Some(pin) = app.pin %}<input type="hidden" name="pin" value="{{ pin }}">{% endif %}
+</div>
+<div class="card-f"><button class="btn btn-danger btn-icon btn-aside" type="button" commandfor="remove-{{ loop.index }}-dialog" command="show-modal" aria-label="Remove {{ app.title }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button><button class="btn" type="button" commandfor="edit-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form></dialog>
+<dialog class="card modal" id="remove-{{ loop.index }}-dialog" aria-labelledby="remove-{{ loop.index }}-title">
+<form method="post" action="/web-apps/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ app.name }}">
+<div class="card-h"><h2 class="card-t" id="remove-{{ loop.index }}-title">Remove {{ app.title }}?</h2></div>
+<div class="card-b"><p class="empty">Its users stop seeing it on the portal.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form></dialog>
+{% endfor %}
+{% for host in ssh_hosts %}
+<dialog class="card modal" id="ssh-edit-{{ loop.index }}-dialog" aria-labelledby="ssh-edit-{{ loop.index }}-title">
+<form method="post" action="/web-apps/ssh" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="was" value="{{ host.name }}">
+<div class="card-h"><h2 class="card-t" id="ssh-edit-{{ loop.index }}-title">Change {{ host.title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="ssh-edit-{{ loop.index }}-name">Name</label><input class="input" id="ssh-edit-{{ loop.index }}-name" name="name" value="{{ host.name }}" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /ssh/&lt;name&gt;/</p></div>
+<div class="field"><label class="label" for="ssh-edit-{{ loop.index }}-title-field">Title</label><input class="input" id="ssh-edit-{{ loop.index }}-title-field" name="title" value="{{ host.title }}" required></div>
+<div class="field"><label class="label" for="ssh-edit-{{ loop.index }}-host">Host</label><input class="input" id="ssh-edit-{{ loop.index }}-host" name="host" value="{{ host.host }}" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="ssh-edit-{{ loop.index }}-port">Port</label><input class="input" id="ssh-edit-{{ loop.index }}-port" name="port" value="{{ host.port }}" inputmode="numeric" autocomplete="off"></div>
+<div class="field"><label class="label" for="ssh-edit-{{ loop.index }}-users">Users</label><input class="input" id="ssh-edit-{{ loop.index }}-users" name="users" value="{{ host.users.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label class="label" for="ssh-edit-{{ loop.index }}-groups">Groups</label><input class="input" id="ssh-edit-{{ loop.index }}-groups" name="groups" value="{{ host.groups.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+{% call look_fields::fields("ssh-edit", loop.index, host.look, crate::icons::TERMINAL_WINDOW) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn btn-danger btn-icon btn-aside" type="button" commandfor="ssh-remove-{{ loop.index }}-dialog" command="show-modal" aria-label="Remove {{ host.title }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button><button class="btn" type="button" commandfor="ssh-edit-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form></dialog>
+<dialog class="card modal" id="ssh-remove-{{ loop.index }}-dialog" aria-labelledby="ssh-remove-{{ loop.index }}-title">
+<form method="post" action="/web-apps/ssh/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ host.name }}">
+<div class="card-h"><h2 class="card-t" id="ssh-remove-{{ loop.index }}-title">Remove {{ host.title }}?</h2></div>
+<div class="card-b"><p class="empty">Its users stop seeing it on the portal, and the host keys they accepted are forgotten.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="ssh-remove-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form></dialog>
+{% endfor %}
+{% for desktop in vnc_desktops %}
+<dialog class="card modal" id="vnc-edit-{{ loop.index }}-dialog" aria-labelledby="vnc-edit-{{ loop.index }}-title">
+<form method="post" action="/web-apps/vnc" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="was" value="{{ desktop.name }}">
+<div class="card-h"><h2 class="card-t" id="vnc-edit-{{ loop.index }}-title">Change {{ desktop.title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="vnc-edit-{{ loop.index }}-name">Name</label><input class="input" id="vnc-edit-{{ loop.index }}-name" name="name" value="{{ desktop.name }}" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /vnc/&lt;name&gt;/</p></div>
+<div class="field"><label class="label" for="vnc-edit-{{ loop.index }}-title-field">Title</label><input class="input" id="vnc-edit-{{ loop.index }}-title-field" name="title" value="{{ desktop.title }}" required></div>
+<div class="field"><label class="label" for="vnc-edit-{{ loop.index }}-host">Host</label><input class="input" id="vnc-edit-{{ loop.index }}-host" name="host" value="{{ desktop.host }}" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="vnc-edit-{{ loop.index }}-port">Port</label><input class="input" id="vnc-edit-{{ loop.index }}-port" name="port" value="{{ desktop.port }}" inputmode="numeric" autocomplete="off"></div>
+<div class="field"><label class="label" for="vnc-edit-{{ loop.index }}-users">Users</label><input class="input" id="vnc-edit-{{ loop.index }}-users" name="users" value="{{ desktop.users.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label class="label" for="vnc-edit-{{ loop.index }}-groups">Groups</label><input class="input" id="vnc-edit-{{ loop.index }}-groups" name="groups" value="{{ desktop.groups.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+{% call look_fields::fields("vnc-edit", loop.index, desktop.look, crate::icons::MONITOR) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn btn-danger btn-icon btn-aside" type="button" commandfor="vnc-remove-{{ loop.index }}-dialog" command="show-modal" aria-label="Remove {{ desktop.title }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button><button class="btn" type="button" commandfor="vnc-edit-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form></dialog>
+<dialog class="card modal" id="vnc-remove-{{ loop.index }}-dialog" aria-labelledby="vnc-remove-{{ loop.index }}-title">
+<form method="post" action="/web-apps/vnc/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ desktop.name }}">
+<div class="card-h"><h2 class="card-t" id="vnc-remove-{{ loop.index }}-title">Remove {{ desktop.title }}?</h2></div>
+<div class="card-b"><p class="empty">Its users stop seeing it on the portal.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="vnc-remove-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form></dialog>
+{% endfor %}
+{% for desktop in rdp_desktops %}
+<dialog class="card modal" id="rdp-edit-{{ loop.index }}-dialog" aria-labelledby="rdp-edit-{{ loop.index }}-title">
+<form method="post" action="/web-apps/rdp" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="was" value="{{ desktop.name }}">
+<div class="card-h"><h2 class="card-t" id="rdp-edit-{{ loop.index }}-title">Change {{ desktop.title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="rdp-edit-{{ loop.index }}-name">Name</label><input class="input" id="rdp-edit-{{ loop.index }}-name" name="name" value="{{ desktop.name }}" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /rdp/&lt;name&gt;/</p></div>
+<div class="field"><label class="label" for="rdp-edit-{{ loop.index }}-title-field">Title</label><input class="input" id="rdp-edit-{{ loop.index }}-title-field" name="title" value="{{ desktop.title }}" required></div>
+<div class="field"><label class="label" for="rdp-edit-{{ loop.index }}-host">Host</label><input class="input" id="rdp-edit-{{ loop.index }}-host" name="host" value="{{ desktop.host }}" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="rdp-edit-{{ loop.index }}-port">Port</label><input class="input" id="rdp-edit-{{ loop.index }}-port" name="port" value="{{ desktop.port }}" inputmode="numeric" autocomplete="off"></div>
+<div class="field"><label class="label" for="rdp-edit-{{ loop.index }}-program">Program</label><input class="input mono" id="rdp-edit-{{ loop.index }}-program" name="program" value="{{ desktop.program }}" maxlength="260" autocomplete="off" spellcheck="false"><p class="hint">Opens just this program, such as ||notepad. Empty for the whole desktop.</p></div>
+<div class="field"><label class="label" for="rdp-edit-{{ loop.index }}-users">Users</label><input class="input" id="rdp-edit-{{ loop.index }}-users" name="users" value="{{ desktop.users.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label class="label" for="rdp-edit-{{ loop.index }}-groups">Groups</label><input class="input" id="rdp-edit-{{ loop.index }}-groups" name="groups" value="{{ desktop.groups.join(", ") }}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+{% if desktop.program.is_empty() %}{% call look_fields::fields("rdp-edit", loop.index, desktop.look, crate::icons::MONITOR) %}{% endcall %}{% else %}{% call look_fields::fields("rdp-edit", loop.index, desktop.look, crate::icons::APP_WINDOW) %}{% endcall %}{% endif %}
+</div>
+<div class="card-f"><button class="btn btn-danger btn-icon btn-aside" type="button" commandfor="rdp-remove-{{ loop.index }}-dialog" command="show-modal" aria-label="Remove {{ desktop.title }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button><button class="btn" type="button" commandfor="rdp-edit-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form></dialog>
+<dialog class="card modal" id="rdp-remove-{{ loop.index }}-dialog" aria-labelledby="rdp-remove-{{ loop.index }}-title">
+<form method="post" action="/web-apps/rdp/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ desktop.name }}">
+<div class="card-h"><h2 class="card-t" id="rdp-remove-{{ loop.index }}-title">Remove {{ desktop.title }}?</h2></div>
+<div class="card-b"><p class="empty">Its users stop seeing it on the portal.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="rdp-remove-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form></dialog>
+{% endfor %}
+<dialog class="card modal" id="add-app-dialog" aria-labelledby="add-app-title">
+<form method="post" action="/web-apps" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="add-app-title">Add web app</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="add-name">Name</label><input class="input" id="add-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /apps/&lt;name&gt;/. Lower-case letters, digits and hyphens.</p></div>
+<div class="field"><label class="label" for="add-title">Title</label><input class="input" id="add-title" name="title" required></div>
+<div class="field"><label class="label" for="add-target">Address</label><input class="input" id="add-target" name="target" placeholder="http://10.0.0.5:8080/" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Where this server reaches it. The firewall policy determines who reaches it.</p></div>
+<div class="field"><label class="label" for="add-users">Users</label><input class="input" id="add-users" name="users" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !users.is_empty() %} Users: {{ users }}{% endif %}</p></div>
+<div class="field"><label class="label" for="add-groups">Groups</label><input class="input" id="add-groups" name="groups" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !groups.is_empty() %} Groups: {{ groups }}{% endif %}</p></div>
+{% call look_fields::fields("app-add", 0, &crate::applook::PLAIN,crate::icons::APP_WINDOW) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="add-app-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add</button></div>
+</form></dialog>
+<dialog class="card modal" id="remote-add-dialog" aria-labelledby="remote-add-title">
+<form method="post" action="/web-apps/rdp" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="remote-add-title">Add remote app</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="remote-add-name">Name</label><input class="input" id="remote-add-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /rdp/&lt;name&gt;/. Lower-case letters, digits and hyphens.</p></div>
+<div class="field"><label class="label" for="remote-add-title-field">Title</label><input class="input" id="remote-add-title-field" name="title" required></div>
+<div class="field"><label class="label" for="remote-add-host">Host</label><input class="input" id="remote-add-host" name="host" placeholder="10.0.0.8" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">The RDP host that runs it. The firewall policy determines who reaches it.</p></div>
+<div class="field"><label class="label" for="remote-add-port">Port</label><input class="input" id="remote-add-port" name="port" placeholder="3389" inputmode="numeric" autocomplete="off"></div>
+<div class="field"><label class="label" for="remote-add-program">Program</label><input class="input mono" id="remote-add-program" name="program" maxlength="260" autocomplete="off" spellcheck="false" required><p class="hint">The program it opens, such as ||notepad.</p></div>
+<div class="field"><label class="label" for="remote-add-users">Users</label><input class="input" id="remote-add-users" name="users" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !users.is_empty() %} Users: {{ users }}{% endif %}</p></div>
+<div class="field"><label class="label" for="remote-add-groups">Groups</label><input class="input" id="remote-add-groups" name="groups" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !groups.is_empty() %} Groups: {{ groups }}{% endif %}</p></div>
+{% call look_fields::fields("remote-add", 0, &crate::applook::PLAIN,crate::icons::APP_WINDOW) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="remote-add-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add</button></div>
+</form></dialog>
+<dialog class="card modal" id="ssh-add-dialog" aria-labelledby="ssh-add-title">
+<form method="post" action="/web-apps/ssh" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="ssh-add-title">Add SSH host</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="ssh-add-name">Name</label><input class="input" id="ssh-add-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /ssh/&lt;name&gt;/. Lower-case letters, digits and hyphens.</p></div>
+<div class="field"><label class="label" for="ssh-add-title-field">Title</label><input class="input" id="ssh-add-title-field" name="title" required></div>
+<div class="field"><label class="label" for="ssh-add-host">Host</label><input class="input" id="ssh-add-host" name="host" placeholder="10.0.0.5" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Where this server connects. The firewall policy determines who reaches it.</p></div>
+<div class="field"><label class="label" for="ssh-add-port">Port</label><input class="input" id="ssh-add-port" name="port" placeholder="22" inputmode="numeric" autocomplete="off"></div>
+<div class="field"><label class="label" for="ssh-add-users">Users</label><input class="input" id="ssh-add-users" name="users" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !users.is_empty() %} Users: {{ users }}{% endif %}</p></div>
+<div class="field"><label class="label" for="ssh-add-groups">Groups</label><input class="input" id="ssh-add-groups" name="groups" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !groups.is_empty() %} Groups: {{ groups }}{% endif %}</p></div>
+{% call look_fields::fields("ssh-add", 0, &crate::applook::PLAIN,crate::icons::TERMINAL_WINDOW) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="ssh-add-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add</button></div>
+</form></dialog>
+<dialog class="card modal" id="vnc-add-dialog" aria-labelledby="vnc-add-title">
+<form method="post" action="/web-apps/vnc" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="vnc-add-title">Add VNC desktop</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="vnc-add-name">Name</label><input class="input" id="vnc-add-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /vnc/&lt;name&gt;/. Lower-case letters, digits and hyphens.</p></div>
+<div class="field"><label class="label" for="vnc-add-title-field">Title</label><input class="input" id="vnc-add-title-field" name="title" required></div>
+<div class="field"><label class="label" for="vnc-add-host">Host</label><input class="input" id="vnc-add-host" name="host" placeholder="10.0.0.7" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Where this server connects. The firewall policy determines who reaches it.</p></div>
+<div class="field"><label class="label" for="vnc-add-port">Port</label><input class="input" id="vnc-add-port" name="port" placeholder="5900" inputmode="numeric" autocomplete="off"></div>
+<div class="field"><label class="label" for="vnc-add-users">Users</label><input class="input" id="vnc-add-users" name="users" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !users.is_empty() %} Users: {{ users }}{% endif %}</p></div>
+<div class="field"><label class="label" for="vnc-add-groups">Groups</label><input class="input" id="vnc-add-groups" name="groups" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !groups.is_empty() %} Groups: {{ groups }}{% endif %}</p></div>
+{% call look_fields::fields("vnc-add", 0, &crate::applook::PLAIN,crate::icons::MONITOR) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="vnc-add-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add</button></div>
+</form></dialog>
+<dialog class="card modal" id="rdp-add-dialog" aria-labelledby="rdp-add-title">
+<form method="post" action="/web-apps/rdp" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="rdp-add-title">Add RDP desktop</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="rdp-add-name">Name</label><input class="input" id="rdp-add-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Its path: /rdp/&lt;name&gt;/. Lower-case letters, digits and hyphens.</p></div>
+<div class="field"><label class="label" for="rdp-add-title-field">Title</label><input class="input" id="rdp-add-title-field" name="title" required></div>
+<div class="field"><label class="label" for="rdp-add-host">Host</label><input class="input" id="rdp-add-host" name="host" placeholder="10.0.0.8" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Where this server connects. The firewall policy determines who reaches it.</p></div>
+<div class="field"><label class="label" for="rdp-add-port">Port</label><input class="input" id="rdp-add-port" name="port" placeholder="3389" inputmode="numeric" autocomplete="off"></div>
+<div class="field"><label class="label" for="rdp-add-users">Users</label><input class="input" id="rdp-add-users" name="users" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !users.is_empty() %} Users: {{ users }}{% endif %}</p></div>
+<div class="field"><label class="label" for="rdp-add-groups">Groups</label><input class="input" id="rdp-add-groups" name="groups" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !groups.is_empty() %} Groups: {{ groups }}{% endif %}</p></div>
+{% call look_fields::fields("rdp-add", 0, &crate::applook::PLAIN,crate::icons::MONITOR) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="rdp-add-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add</button></div>
+</form></dialog>
+{% endif %}
+{% if can_operate && sso_issuer.is_some() %}
+<dialog class="card modal" id="sso-add-dialog" aria-labelledby="sso-add-title">
+<form method="post" action="/web-apps/sso"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="sso-add-title">Add single sign-on app</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="sso-add-name">Client ID</label><input class="input" id="sso-add-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">The client_id the app sends. Lower-case letters, digits and hyphens.</p></div>
+<div class="field"><label class="label" for="sso-add-title-field">Title</label><input class="input" id="sso-add-title-field" name="title" required></div>
+<div class="field"><label class="label" for="sso-add-redirects">Redirect URIs</label><textarea class="input mono" id="sso-add-redirects" name="redirect_uris" rows="3" placeholder="https://grafana.example.com/login/generic_oauth" autocapitalize="none" spellcheck="false" required></textarea><p class="hint">One per line, exactly as the app sends them. https, or http only to localhost.</p></div>
+<div class="field"><label class="label" for="sso-add-logouts">Post-logout redirect URIs</label><textarea class="input mono" id="sso-add-logouts" name="post_logout_redirect_uris" rows="2" autocapitalize="none" spellcheck="false"></textarea><p class="hint">Optional. One per line: where the app may send users after they sign out.</p></div>
+<div class="field"><label class="label" for="sso-add-backchannel">Back-channel logout URI</label><input class="input mono" id="sso-add-backchannel" name="backchannel_logout_uri" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Optional. The portal posts here when a user's portal session ends. https needs a certificate a public CA vouches for.</p></div>
+<div class="field"><label class="label" for="sso-add-users">Users</label><input class="input" id="sso-add-users" name="users" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !users.is_empty() %} Users: {{ users }}{% endif %}</p></div>
+<div class="field"><label class="label" for="sso-add-groups">Groups</label><input class="input" id="sso-add-groups" name="groups" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Comma-separated.{% if !groups.is_empty() %} Groups: {{ groups }}{% endif %}</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="sso-add-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add</button></div>
+</form></dialog>
+{% endif %}
+{% if can_rotate && sso_key.is_some() %}
+<dialog class="card modal" id="sso-key-dialog" aria-labelledby="sso-key-title">
+<form method="post" action="/web-apps/sso/key"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="sso-key-title">Replace the signing key?</h2></div>
+<div class="card-b"><p class="empty">A new key signs from now on. Apps keep accepting tokens signed with the old one for 7 days.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="sso-key-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Replace</button></div>
+</form></dialog>
+{% endif %}
+{% if let Some(confirm) = confirm %}
+<dialog class="card modal" id="pin-dialog" data-open-on-load aria-labelledby="pin-title">
+<form method="post" action="/web-apps"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="was" value="{{ confirm.was }}"><input type="hidden" name="description" value="{{ confirm.form.look.description }}"><input type="hidden" name="icon" value="{{ confirm.form.look.icon }}"><input type="hidden" name="accent" value="{{ confirm.form.look.accent }}"><input type="hidden" name="preview" value="{{ confirm.form.look.preview }}"><input type="hidden" name="name" value="{{ confirm.name }}"><input type="hidden" name="title" value="{{ confirm.form.title }}"><input type="hidden" name="target" value="{{ confirm.form.target }}"><input type="hidden" name="users" value="{{ confirm.form.users }}"><input type="hidden" name="groups" value="{{ confirm.form.groups }}"><input type="hidden" name="pin" value="{{ confirm.sha256 }}">
+<div class="card-h"><h2 class="card-t" id="pin-title">Trust this certificate?</h2></div>
+<div class="card-b stack"><p class="empty">No public CA vouches for it: {{ confirm.why }}. Trusting pins it; a new certificate needs this again.</p><p class="cell-sub">{{ confirm.subject }}</p><p class="cell-sub">SHA-256 {{ confirm.sha256 }}</p></div>
+<div class="card-f"><a class="btn" href="/web-apps">Cancel</a><button class="btn btn-primary" type="submit">Trust and save</button></div>
+</form></dialog>
+{% endif %}
+{% endblock %}

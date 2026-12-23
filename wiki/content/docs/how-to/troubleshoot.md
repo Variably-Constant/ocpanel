@@ -36,15 +36,19 @@ ocpanel checks its settings and ocserv.conf when it starts, and stops with a mes
 
 **A LAN host is unreachable.** With `restrict-user-to-routes = true` in ocserv.conf, a client reaches only the networks of its `route` lines; add the host's network as a route. The firewall policy can drop it too: see [Control What VPN Clients Reach](../control-what-vpn-clients-reach/).
 
-**A Cisco client fails on a camouflaged server.** Turn off captive portal detection in its profile.
+**A Cisco client on a computer fails on a camouflaged server.** Put the server's AnyConnect profile in its profile folder before it connects; see [Hide The Server With Camouflage](../hide-the-server-with-camouflage/#cisco-clients).
 
 ## Watch the server
 
 ### In the admin panel
 
-The **Dashboard** shows whether the VPN server runs, the connected sessions, the failed sign-ins and the banned addresses, with charts of sessions and traffic over the last `PANEL_HISTORY_HOURS`. **Live events** lists connections, disconnections, failed sign-ins and bans as they happen, newest first, kept as long. A failed sign-in appears once ocserv refuses it, and a ban only while ocserv's **Log level** on the **Settings** page is **Default**, **Information** or one after it.
+The **Dashboard** shows whether the VPN server runs, the connected sessions, the failed sign-ins and the banned addresses, with charts of sessions and traffic over the last `PANEL_HISTORY_HOURS`. The **VPN server** card turns amber while saved settings wait for a restart.
 
-![The Live events page: refused sign-ins with the reason and address, connections with the client and VPN addresses, a disconnection with its traffic, and a ban](/images/panel/events.png)
+While something needs an admin, the dashboard opens with a **Needs attention** card, one line per problem with a link to the page that fixes it: a certificate that ends within 30 days or has ended, VPN users' certificates that do, CrowdSec that cannot block, run or pull, an alert channel of yours that could not send, VPN users without an authenticator key, sign-ins the location checks refused that wait for review, and keys under post-quantum advisory. Owners also see failover problems, admins without a second factor and saved settings that wait for a restart.
+
+**Live events** lists connections, disconnections, failed sign-ins and bans as they happen, newest first, kept as long. A failed sign-in appears once ocserv refuses it, and a ban only while ocserv's **Log level** on the **Settings** page is **Default**, **Information** or one after it.
+
+![The Live events page with its filter tabs: a failed sign-in, sign-ins the location checks refused or flagged with their reasons, a check that failed, a connection with the client and VPN addresses, a disconnection with its traffic, and an intrusion alert](/images/panel/events.png)
 
 ### From the command line
 
@@ -80,9 +84,9 @@ sudo occtl unban ip 203.0.113.250
 
 ### In the admin panel
 
-Owners read **Audit log**: every sign-in, refusal and change in the panel and the user portal, newest first, 100 entries to a page, each with who acted, from where, and what came of it.
+Owners read **Audit log**: every sign-in, refusal and change in the panel and the user portal, newest first, 100 entries to a page, each with who acted, from where, and what came of it. Above the table, a search over the entries' words, a **Pattern** that reads their fields ([Search The Audit Log With A Pattern](../search-the-audit-log-with-a-pattern/)), the **Who**, **Action** and **Result** menus and a date range in UTC narrow it, with a count of the entries that match. The filters stay in the page's address, so a filtered view can be bookmarked or shared, and **Export as CSV** downloads every matching entry; a field that would start a spreadsheet formula begins with an apostrophe.
 
-![The Audit log page: each entry's time, admin, address, action, result and detail](/images/panel/audit.png)
+![The Audit log page: the search form, with a field for a pattern, above each entry's time, who acted, the address, the action, the result and the detail](/images/panel/audit.png)
 
 ### From the command line
 

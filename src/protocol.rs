@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use zeroize::Zeroize;
 
-use crate::alerts::{Security, Status as ChannelStatus, Topic};
+use crate::alerts::{Events, Security, Status as ChannelStatus, Topic};
+use crate::applook::{Look, View};
 use crate::audit::Record;
 use crate::blocklist::{AutoBlock, Block};
 use crate::clientcerts::{Cipher, Method, Revocation};
+use crate::config::KeyType;
+use crate::events::Live;
 use crate::events::Logged;
 use crate::failover::Kind;
 use crate::history::Sample;
@@ -24,6 +27,7 @@ use crate::location::{Device, Edition, Kind as AccountKind};
 use crate::neighbors::Neighbor;
 use crate::occtl::{Ban, BanPoints, Session as VpnSession, Status};
 use crate::overrides::{Form as OverridesForm, Overrides, Owner, Section};
+use crate::pki::Graded;
 use crate::policy::{
     Action, Address, AddressGroup, Device as PolicyDevice, NetworkObject, Policy, Schedule,
     Service, ServiceGroup, ServiceObject,
@@ -119,8 +123,187 @@ pub enum Request {
     /// Completes the sign-in with the browser's response, as JSON. A refused
     /// response ends the pending sign-in and counts toward the lockout.
     PasskeySignIn { pending: String, credential: String },
+    /// The identity providers admins may sign in through, for the buttons on
+    /// the sign-in page, and who may still use the password form. Changes
+    /// nothing.
+    SignInProviders,
+    /// Starts a sign-in through the identity provider `provider` for
+    /// `purpose`; `from` is the address the browser connected from. Its
+    /// response is `ProviderRedirect`.
+    ProviderSignInBegin {
+        provider: String,
+        from: String,
+        purpose: ProviderPurpose,
+    },
+    /// Finishes the sign-in started with `state`, with the `code` the
+    /// provider sent back or the `error` it named, from the browser whose
+    /// cookie has `binding`; `iss` is the issuer the provider's reply named,
+    /// when it names one (RFC 9207). The provider is reached with the
+    /// helper's lock released.
+    ProviderSignInFinish {
+        state: String,
+        code: Option<String>,
+        error: Option<String>,
+        iss: Option<String>,
+        binding: String,
+        from: String,
+    },
+    /// The identity providers, the password-form setting and the address
+    /// providers send people back to, for the Identity providers page.
+    /// Needs an owner.
+    IdentityProviders { session: String },
+    /// Adds an identity provider when `adding`, refused when one has its
+    /// ID; otherwise replaces the one with its ID, where an empty client
+    /// secret or service account key keeps the one saved. Needs an owner.
+    PutIdentityProvider {
+        session: String,
+        csrf: String,
+        provider: Box<crate::identities::Provider>,
+        adding: bool,
+    },
+    /// Removes the identity provider `id`. Needs an owner.
+    RemoveIdentityProvider {
+        session: String,
+        csrf: String,
+        id: String,
+    },
+    /// Sets who may use the password form. Needs an owner.
+    SetPasswordForm {
+        session: String,
+        csrf: String,
+        form: crate::identities::PasswordForm,
+    },
+    /// Reads the identity provider `id`'s discovery document and keys now,
+    /// to show that its settings work. Needs an owner; changes nothing.
+    TestIdentityProvider {
+        session: String,
+        csrf: String,
+        id: String,
+    },
+    /// Signs in through the LDAP directory `directory` with the person's
+    /// directory `name` and `password`, for `purpose`; `from` is the address
+    /// the browser connected from. The directory is reached with the
+    /// helper's lock released, and an admin's second factor follows as
+    /// after a password.
+    DirectorySignIn {
+        directory: String,
+        name: String,
+        password: String,
+        from: String,
+        purpose: ProviderPurpose,
+    },
+    /// Adds an LDAP directory when `adding`, refused when a provider or a
+    /// directory has its ID; otherwise replaces the one with its ID, where
+    /// an empty service account password keeps the one saved. Needs an
+    /// owner.
+    PutDirectory {
+        session: String,
+        csrf: String,
+        directory: Box<crate::ldapdirs::Directory>,
+        adding: bool,
+    },
+    /// Removes the LDAP directory `id`. Needs an owner.
+    RemoveDirectory {
+        session: String,
+        csrf: String,
+        id: String,
+    },
+    /// Looks the person `name` up at the LDAP directory `id` now, and checks
+    /// `password` when one is given, to show what a sign-in would read.
+    /// Needs an owner; changes nothing.
+    TestDirectory {
+        session: String,
+        csrf: String,
+        id: String,
+        name: String,
+        password: Option<String>,
+    },
+    /// Unlinks the provider account with `issuer` and `subject` from the
+    /// admin `admin`: the session's own, or anyone's for an owner.
+    UnlinkIdentity {
+        session: String,
+        csrf: String,
+        admin: String,
+        issuer: String,
+        subject: String,
+    },
+    /// A one-time address the admin `admin` opens to link their provider
+    /// account, valid for 24 hours. Needs an owner.
+    MakeLinkInvitation {
+        session: String,
+        csrf: String,
+        admin: String,
+        /// The address the request came in on, such as
+        /// `https://vpn.example.com:8443`: the link's address when
+        /// PANEL_PUBLIC_URL is unset. It must name the panel's host.
+        origin: String,
+    },
+    /// Unlinks the provider account with `issuer` and `subject` from the
+    /// VPN user `user`. Needs an owner or an operator.
+    UnlinkVpnIdentity {
+        session: String,
+        csrf: String,
+        user: String,
+        issuer: String,
+        subject: String,
+    },
+    /// A one-time address on the user portal that the VPN user `user` opens
+    /// to link their provider account, valid for 24 hours. Needs an owner
+    /// or an operator.
+    MakeVpnLinkInvitation {
+        session: String,
+        csrf: String,
+        user: String,
+    },
+    /// Sets who may use the user portal's password form. Needs an owner.
+    SetPortalPasswordForm {
+        session: String,
+        csrf: String,
+        form: crate::identities::PortalPasswordForm,
+    },
+    /// Checks a request to `place` from the address `from`, with the
+    /// Cloudflare Access token it had, if any. The reply says whether the
+    /// request goes on to the normal sign-in, as the account the token's
+    /// user ID is linked to, as an identity linked to no account, or as a
+    /// service token where `service_tokens` lets one pass. Otherwise it says
+    /// why the request is refused. Changes nothing.
+    AccessCheck {
+        token: Option<String>,
+        place: AccessPlace,
+        from: String,
+        service_tokens: bool,
+    },
+    /// Uses the Cloudflare Access token, sent from the address `from`, for
+    /// `purpose`. It signs in the admin linked to the token's user ID, as a
+    /// provider sign-in does. Or it links the user ID to the admin of a
+    /// session or of a link invitation.
+    AccessSignIn {
+        token: String,
+        purpose: ProviderPurpose,
+        from: String,
+    },
     /// The VPN server's state. Needs a session with full access.
     ServerStatus { session: String },
+    /// What needs the session admin's attention. Needs a session with full
+    /// access.
+    Attention { session: String },
+    /// The session admin's notifications numbered after `after`, or all of
+    /// them. Needs a session with full access.
+    Notifications { session: String, after: Option<u64> },
+    /// Records that the session admin has seen their notifications through
+    /// number `through`. Needs a session with full access.
+    SeeNotifications {
+        session: String,
+        csrf: String,
+        through: u64,
+    },
+    /// Archives the session admin's notifications numbered in `numbers`.
+    /// Needs a session with full access.
+    ArchiveNotifications {
+        session: String,
+        csrf: String,
+        numbers: Vec<u64>,
+    },
     /// The connected VPN sessions. Needs a session with full access.
     ListSessions { session: String },
     /// Ends a VPN session and invalidates its cookie, so the client must sign
@@ -197,6 +380,14 @@ pub enum Request {
         csrf: String,
         change: UserChange,
     },
+    /// Makes `change` to each VPN user in `names`, each as ChangeVpnUser
+    /// would and audited apiece. Needs an owner or operator.
+    ChangeVpnUsers {
+        session: String,
+        csrf: String,
+        names: Vec<String>,
+        change: BulkChange,
+    },
     /// Emails a VPN user a one-time link to the user portal, where they set
     /// their own password: a user added now when `groups` is some, the
     /// comma-separated list typed in the form, or else an existing user,
@@ -211,7 +402,7 @@ pub enum Request {
     },
     /// Emails the VPN user `name` their onboarding kit at `email`, while the
     /// user portal is off and ONBOARDING_EMAIL_KIT is on: the kit the page
-    /// showed, which held `password` and `key`, with the password when
+    /// showed, with `password` and `key` in it, with the password when
     /// `with_password` and the key when `with_key`. Needs an owner or
     /// operator.
     EmailKit {
@@ -233,6 +424,11 @@ pub enum Request {
     ListAudit {
         session: String,
         before: Option<u64>,
+        /// The lines the page shows.
+        filter: crate::audit::Filter,
+        /// Whether to count the lines the filter matches and list the log's
+        /// actors and actions too, which reads the whole log.
+        survey: bool,
     },
     /// The session admin's own account. Needs full access.
     Account { session: String },
@@ -245,6 +441,25 @@ pub enum Request {
     /// The VPN users' client certificates the panel issued, and how long a
     /// new one is valid. Needs a session with full access.
     ClientCertificates { session: String },
+    /// Makes the CA that replaces the panel's own client CA, which ocserv
+    /// trusts beside it until it is retired. Needs an owner, and `accept`
+    /// when the new CA is ML-DSA.
+    ReplaceClientCa {
+        session: String,
+        csrf: String,
+        accept: bool,
+    },
+    /// Emails each VPN user who has no certificate from the CA that replaces
+    /// the VPN users' CA, and has an email address, a link to the portal's
+    /// page that gives them one.
+    EmailKeyFileLinks { session: String, csrf: String },
+    /// Retires the client CA a replacement waits for. Needs an owner, and
+    /// `accept` when the CA that waits is ML-DSA.
+    RetireClientCa {
+        session: String,
+        csrf: String,
+        accept: bool,
+    },
     /// Issues a client certificate for a VPN user. Needs an owner or
     /// operator.
     IssueClientCertificate {
@@ -378,11 +593,23 @@ pub enum Request {
         csrf: String,
         topics: Vec<Topic>,
     },
-    /// Adds a channel for the session's admin. Needs full access.
+    /// Adds a channel for the session's admin, taking the live events and
+    /// audit actions `events` names. Needs full access, and an owner for
+    /// audit actions.
     AddAlertChannel {
         session: String,
         csrf: String,
         channel: ChannelEntry,
+        events: EventsEntry,
+    },
+    /// Replaces the live events and audit actions the session's admin's
+    /// channel `id` takes. Needs full access, and an owner for audit
+    /// actions.
+    SetChannelEvents {
+        session: String,
+        csrf: String,
+        id: u32,
+        events: EventsEntry,
     },
     /// Removes the session's admin's channel `id`. Needs full access.
     RemoveAlertChannel {
@@ -480,7 +707,7 @@ pub enum Request {
         settings: ScanSettings,
     },
     /// Puts hosts the last scan found into the firewall policy's draft, as
-    /// devices and an address group holding them. Needs an owner or
+    /// devices and an address group containing them. Needs an owner or
     /// operator.
     AddFound {
         session: String,
@@ -525,6 +752,46 @@ pub enum Request {
     },
     /// Promotes this server, a replica, to primary. Needs an owner.
     Promote { session: String, csrf: String },
+    /// Makes a new key for the image's VPN server, with its certificate from
+    /// the image's CA, to wait beside the server's own. Needs an owner, and
+    /// `accept` when the key is ML-DSA.
+    PrepareServerKey {
+        session: String,
+        csrf: String,
+        accept: bool,
+    },
+    /// Makes the CA that replaces the image's, which clients are offered
+    /// beside it until it is retired, on `kind`, one of the kinds the
+    /// certificates page offers for it, or on the classical one when none.
+    /// Needs an owner, and `accept` when the kind is ML-DSA.
+    ReplaceImageCa {
+        session: String,
+        csrf: String,
+        kind: Option<KeyType>,
+        accept: bool,
+    },
+    /// Retires the image's CA for the one that waits: the VPN server's and
+    /// the panel's certificates are issued again from it. Needs an owner, and
+    /// `accept` when the CA that waits is ML-DSA.
+    RetireImageCa {
+        session: String,
+        csrf: String,
+        accept: bool,
+    },
+    /// Moves the image's panel certificate to a new key, with a certificate
+    /// for it from the image's CA. Needs an owner.
+    NewPanelKey { session: String, csrf: String },
+    /// Moves the image's VPN server to the new key that waits. Needs an
+    /// owner, and `accept` when that key is ML-DSA.
+    SwitchServerKey {
+        session: String,
+        csrf: String,
+        accept: bool,
+    },
+    /// Starts replacing the cluster's CA, on the primary: every member takes
+    /// a certificate from a new CA and switches to it, and the old CA is
+    /// retired. Needs an owner.
+    ReplaceFailoverCa { session: String, csrf: String },
     /// Removes the member `name` from the cluster. Needs an owner.
     RemoveMember {
         session: String,
@@ -553,8 +820,297 @@ pub enum Request {
         csrf: String,
         id: u64,
     },
+    /// The web apps and SSH hosts the user portal opens, with the VPN users
+    /// and groups each can name.
+    WebApps { session: String },
+    /// Keeps `view` as the one the session's admin chose for the Apps page,
+    /// on this server alone.
+    SetAppsView {
+        session: String,
+        csrf: String,
+        view: String,
+    },
+    /// Adds the web app `name`, or puts it in place of the one called `was`.
+    /// An https app whose certificate no trusted CA signed is saved only
+    /// with that certificate's pin. Needs an owner or operator.
+    PutWebApp {
+        session: String,
+        csrf: String,
+        was: Option<String>,
+        name: String,
+        form: WebAppForm,
+    },
+    /// Takes the web app `name` out. Needs an owner or operator.
+    RemoveWebApp {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Adds the SSH host `name`, or puts it in place of the one called
+    /// `was`. Needs an owner or operator.
+    PutSshHost {
+        session: String,
+        csrf: String,
+        was: Option<String>,
+        name: String,
+        form: SshHostForm,
+    },
+    /// Takes the SSH host `name` out. Needs an owner or operator.
+    RemoveSshHost {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Adds the VNC desktop `name`, or puts it in place of the one called
+    /// `was`. Needs an owner or operator.
+    PutVncDesktop {
+        session: String,
+        csrf: String,
+        was: Option<String>,
+        name: String,
+        form: VncDesktopForm,
+    },
+    /// Takes the VNC desktop `name` out. Needs an owner or operator.
+    RemoveVncDesktop {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Adds the RDP desktop `name`, or puts it in place of the one called
+    /// `was`. Needs an owner or operator.
+    PutRdpDesktop {
+        session: String,
+        csrf: String,
+        was: Option<String>,
+        name: String,
+        form: RdpDesktopForm,
+    },
+    /// Takes the RDP desktop `name` out. Needs an owner or operator.
+    RemoveRdpDesktop {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Starts receiving an image of `size` bytes an admin uploads as an
+    /// app's `role`, `icon` or `preview`. Needs an owner or operator.
+    BeginAppImage {
+        session: String,
+        csrf: String,
+        role: String,
+        size: u64,
+    },
+    /// The next piece, in base64, of the image the upload `id` receives.
+    AppImagePart {
+        session: String,
+        id: String,
+        bytes: String,
+    },
+    /// Checks the image the upload `id` received, whole, and keeps it for the
+    /// app's form to name. Needs an owner or operator.
+    KeepAppImage {
+        session: String,
+        csrf: String,
+        id: String,
+    },
+    /// The piece of the uploaded app image `file` that starts at `offset`,
+    /// for a signed-in admin.
+    AppImage {
+        session: String,
+        file: String,
+        offset: u64,
+    },
+    /// Registers the app `name` as an OpenID Connect client, or puts it in
+    /// place of the one called `was`. A new app gets a secret, shown
+    /// once. Needs an owner or operator.
+    PutOidcClient {
+        session: String,
+        csrf: String,
+        was: Option<String>,
+        name: String,
+        form: OidcClientForm,
+    },
+    /// Gives the app `name` a new client secret, shown once, and ends
+    /// what the old one was issued. Needs an owner or operator.
+    NewOidcSecret {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Takes the app `name` out and ends what it was issued. Needs an owner
+    /// or operator.
+    RemoveOidcClient {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Replaces the portal's signing key now; the old one stays published
+    /// for seven days. Needs an owner.
+    RotateOidcKey { session: String, csrf: String },
+    /// Who of the users and groups each web app names cannot open it now,
+    /// and the changes to the firewall draft that would let them; `resolved`
+    /// has the addresses the web process found for the apps' host names.
+    WebAppsAccess {
+        session: String,
+        resolved: Vec<Resolved>,
+    },
+    /// Makes the change `choice` to the firewall draft, one of those
+    /// WebAppsAccess offers to let `who` open the web app `app`. Needs an
+    /// owner or operator.
+    FixWebAppAccess {
+        session: String,
+        csrf: String,
+        app: String,
+        who: Principal,
+        choice: FixChoice,
+        resolved: Vec<Resolved>,
+    },
     /// What the Settings page's Intrusion detection tab shows.
     Intrusions { session: String },
+    /// What the Settings page's Dynamic DNS tab shows.
+    DynamicDns { session: String },
+    /// The SCIM directories, what each pushed, and the adoptions waiting for
+    /// an owner, for the Identity providers page. Needs an owner.
+    ScimDirectories { session: String },
+    /// Adds a SCIM directory named `name`; its token is shown once. Needs an
+    /// owner.
+    AddScimDirectory {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Gives the SCIM directory `id` a new token, shown once; its old one
+    /// stops working. Needs an owner.
+    NewScimToken {
+        session: String,
+        csrf: String,
+        id: u64,
+    },
+    /// Removes the SCIM directory `id`, doing `users` to the VPN users it
+    /// provided. Needs an owner.
+    RemoveScimDirectory {
+        session: String,
+        csrf: String,
+        id: u64,
+        users: crate::scimdirs::AfterRemoval,
+    },
+    /// Sets the directory `id`'s group mappings, each a pushed group's
+    /// displayName and the VPN group it gives, and what a name clash does.
+    /// Needs an owner.
+    SetScimDirectory {
+        session: String,
+        csrf: String,
+        id: u64,
+        mappings: Vec<(String, String)>,
+        clash: crate::scimdirs::Clash,
+    },
+    /// Approves or refuses linking the VPN user `user` to the directory
+    /// that pushed a user of that name. Needs an owner.
+    DecideScimAdoption {
+        session: String,
+        csrf: String,
+        user: String,
+        approve: bool,
+    },
+    /// Adds a directory that pulls the members of the Google groups the
+    /// identity provider `provider` maps to VPN groups. Needs an owner.
+    AddGooglePull {
+        session: String,
+        csrf: String,
+        provider: String,
+    },
+    /// Starts a pull of the pull directory `id` now. Needs an owner.
+    PullNow {
+        session: String,
+        csrf: String,
+        id: u64,
+    },
+    /// Lets the directory `directory` ask again to take over the VPN user
+    /// `user`, which an owner refused. Needs an owner.
+    AllowScimAdoption {
+        session: String,
+        csrf: String,
+        directory: u64,
+        user: String,
+    },
+    /// The Log streaming page's destinations. Needs an owner.
+    LogStreaming { session: String },
+    /// Adds the log streaming destination `form` describes, first sending it
+    /// what the panel already holds when `history`. Needs an owner.
+    AddLogDestination {
+        session: String,
+        csrf: String,
+        form: crate::siemdests::Form,
+        history: bool,
+    },
+    /// Changes the log streaming destination `id` to what `form` describes.
+    /// Needs an owner.
+    ChangeLogDestination {
+        session: String,
+        csrf: String,
+        id: u32,
+        form: crate::siemdests::Form,
+    },
+    /// Removes the log streaming destination `id` and the events it has
+    /// waiting. Needs an owner.
+    RemoveLogDestination {
+        session: String,
+        csrf: String,
+        id: u32,
+    },
+    /// Sends the log streaming destination `id` a test event. Needs an
+    /// owner.
+    TestLogDestination {
+        session: String,
+        csrf: String,
+        id: u32,
+    },
+    /// The admin's own REST API tokens, and for an owner the service
+    /// tokens.
+    ApiTokens { session: String },
+    /// Makes a REST API token named `name`, ending at `expires` when one is
+    /// given: the admin's own, or with `role` a service token, which needs
+    /// an owner. The token is shown once.
+    AddApiToken {
+        session: String,
+        csrf: String,
+        name: String,
+        role: Option<crate::store::Role>,
+        expires: Option<u64>,
+    },
+    /// Removes the REST API token `id`: one of the admin's own, or a
+    /// service token, which needs an owner.
+    RemoveApiToken {
+        session: String,
+        csrf: String,
+        id: u64,
+    },
+    /// A REST API request to the panel's /api/v1: the bearer token, the
+    /// address the client connected from, the method, the path after
+    /// /api/v1, the query's parameters decoded, and the body. The helper
+    /// runs it as the page it matches would, through a session that lasts
+    /// for this request alone, and answers with `Response::Api`.
+    Api {
+        token: String,
+        from: String,
+        method: String,
+        path: String,
+        params: Vec<(String, String)>,
+        body: String,
+    },
+    /// Whether `token` is the bearer token of a directory that pushes users
+    /// and groups over SCIM; asked before the portal reads a body.
+    ScimToken { token: String },
+    /// A SCIM request a directory sent to the portal's /scim/v2: the
+    /// method, the path after /scim/v2, the query's parameters decoded, and
+    /// the body. The helper checks the token again and answers in SCIM's
+    /// own terms, refusing a change itself on a server that takes none.
+    Scim {
+        token: String,
+        method: String,
+        path: String,
+        params: Vec<(String, String)>,
+        body: String,
+    },
     /// Mutes the signature `sid`, which an alert on Live events names. Needs
     /// an owner.
     MuteSignature {
@@ -613,6 +1169,44 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether the request may wait on something outside the helper: a mail
+    /// server, an identity provider, Cloudflare Access's signing keys, a
+    /// directory, a log destination, a homeserver or a backup's files; or
+    /// reads the whole audit log, as a search with a pattern does. The
+    /// helper runs that part with its service released (service/slow.rs),
+    /// and the web process sends the request over a helper connection of its
+    /// own (client.rs), so no other request waits behind it.
+    pub fn is_slow(&self) -> bool {
+        if let Request::ListAudit { filter, .. } = self {
+            return filter.has_pattern();
+        }
+        matches!(
+            self,
+            Request::MakeBackup { .. }
+                | Request::CheckRestore { .. }
+                | Request::EmailSetupLink { .. }
+                | Request::EmailKit { .. }
+                | Request::EmailKeyFileLinks { .. }
+                | Request::ProviderSignInBegin { .. }
+                | Request::ProviderSignInFinish { .. }
+                | Request::TestIdentityProvider { .. }
+                | Request::DirectorySignIn { .. }
+                | Request::TestDirectory { .. }
+                | Request::AccessCheck { .. }
+                | Request::Scim { .. }
+                | Request::SetScimDirectory { .. }
+                | Request::DecideScimAdoption { .. }
+                | Request::TestLogDestination { .. }
+                | Request::AddAlertChannel { .. }
+                | Request::TestAlertChannel { .. }
+                | Request::Portal {
+                    request: PortalRequest::ProviderSignInBegin { .. }
+                        | PortalRequest::ProviderSignInFinish { .. }
+                        | PortalRequest::DirectorySignIn { .. }
+                }
+        )
+    }
+
     /// Whether the request changes what every server of a cluster shares.
     /// Only a primary that accepts changes may do that. Signing in, ending
     /// sessions on this server and reading are not changes, and a replica
@@ -620,6 +1214,9 @@ impl Request {
     pub fn changes(&self) -> bool {
         match self {
             Request::ChangePassword { .. }
+            | Request::ReplaceClientCa { .. }
+            | Request::EmailKeyFileLinks { .. }
+            | Request::RetireClientCa { .. }
             | Request::TotpBegin { .. }
             | Request::TotpConfirm { .. }
             | Request::PasskeyBegin { .. }
@@ -632,6 +1229,7 @@ impl Request {
             | Request::RemovePortalPasskey { .. }
             | Request::SetVacation { .. }
             | Request::ChangeVpnUser { .. }
+            | Request::ChangeVpnUsers { .. }
             | Request::EmailSetupLink { .. }
             | Request::EmailKit { .. }
             | Request::IssueClientCertificate { .. }
@@ -641,6 +1239,24 @@ impl Request {
             | Request::RestartOcserv { .. }
             | Request::SetSignInGroup { .. }
             | Request::ChangeAdmin { .. }
+            | Request::PutIdentityProvider { .. }
+            | Request::RemoveIdentityProvider { .. }
+            | Request::PutDirectory { .. }
+            | Request::RemoveDirectory { .. }
+            | Request::SetPasswordForm { .. }
+            | Request::UnlinkIdentity { .. }
+            | Request::MakeLinkInvitation { .. }
+            | Request::UnlinkVpnIdentity { .. }
+            | Request::MakeVpnLinkInvitation { .. }
+            | Request::SetPortalPasswordForm { .. }
+            | Request::AddScimDirectory { .. }
+            | Request::NewScimToken { .. }
+            | Request::RemoveScimDirectory { .. }
+            | Request::SetScimDirectory { .. }
+            | Request::DecideScimAdoption { .. }
+            | Request::AllowScimAdoption { .. }
+            | Request::AddGooglePull { .. }
+            | Request::PullNow { .. }
             | Request::Block { .. }
             | Request::Unblock { .. }
             | Request::KeepBlock { .. }
@@ -649,6 +1265,7 @@ impl Request {
             | Request::RemoveMaxmindKey { .. }
             | Request::SetAlertTopics { .. }
             | Request::AddAlertChannel { .. }
+            | Request::SetChannelEvents { .. }
             | Request::RemoveAlertChannel { .. }
             | Request::SetMailServer { .. }
             | Request::RemoveMailServer { .. }
@@ -665,14 +1282,42 @@ impl Request {
             | Request::MakeJoinToken { .. }
             | Request::CancelJoinToken { .. }
             | Request::RemoveMember { .. }
+            | Request::ReplaceFailoverCa { .. }
+            | Request::PrepareServerKey { .. }
+            | Request::ReplaceImageCa { .. }
+            | Request::RetireImageCa { .. }
+            | Request::NewPanelKey { .. }
+            | Request::SwitchServerKey { .. }
             | Request::AddMetricsToken { .. }
             | Request::RemoveMetricsToken { .. }
+            | Request::PutWebApp { .. }
+            | Request::RemoveWebApp { .. }
+            | Request::PutSshHost { .. }
+            | Request::RemoveSshHost { .. }
+            | Request::PutVncDesktop { .. }
+            | Request::RemoveVncDesktop { .. }
+            | Request::PutRdpDesktop { .. }
+            | Request::RemoveRdpDesktop { .. }
+            | Request::BeginAppImage { .. }
+            | Request::AppImagePart { .. }
+            | Request::KeepAppImage { .. }
+            | Request::PutOidcClient { .. }
+            | Request::NewOidcSecret { .. }
+            | Request::RemoveOidcClient { .. }
+            | Request::RotateOidcKey { .. }
+            | Request::FixWebAppAccess { .. }
             | Request::MuteSignature { .. }
             | Request::UnmuteSignature { .. }
             | Request::BeginRestore { .. }
             | Request::RestorePart { .. }
             | Request::CheckRestore { .. }
-            | Request::CancelRestore { .. } => true,
+            | Request::CancelRestore { .. }
+            | Request::AddLogDestination { .. }
+            | Request::ChangeLogDestination { .. }
+            | Request::RemoveLogDestination { .. }
+            | Request::TestLogDestination { .. }
+            | Request::AddApiToken { .. }
+            | Request::RemoveApiToken { .. } => true,
             #[cfg(unix)]
             Request::Launch => false,
             Request::Ping
@@ -684,7 +1329,21 @@ impl Request {
             | Request::SecondFactorOptions { .. }
             | Request::PasskeySignInBegin { .. }
             | Request::PasskeySignIn { .. }
+            | Request::SignInProviders
+            | Request::ProviderSignInBegin { .. }
+            | Request::ProviderSignInFinish { .. }
+            | Request::IdentityProviders { .. }
+            | Request::ScimDirectories { .. }
+            | Request::TestIdentityProvider { .. }
+            | Request::DirectorySignIn { .. }
+            | Request::TestDirectory { .. }
+            | Request::AccessCheck { .. }
+            | Request::AccessSignIn { .. }
             | Request::ServerStatus { .. }
+            | Request::Attention { .. }
+            | Request::Notifications { .. }
+            | Request::SeeNotifications { .. }
+            | Request::ArchiveNotifications { .. }
             | Request::ListSessions { .. }
             | Request::EndSession { .. }
             | Request::ListVpnUsers { .. }
@@ -719,12 +1378,60 @@ impl Request {
             | Request::Metrics { .. }
             | Request::MetricsPlain
             | Request::MetricsTokens { .. }
+            | Request::WebApps { .. }
+            | Request::SetAppsView { .. }
+            | Request::AppImage { .. }
+            | Request::WebAppsAccess { .. }
             | Request::Intrusions { .. }
+            | Request::DynamicDns { .. }
+            | Request::ScimToken { .. }
+            | Request::Scim { .. }
             | Request::Backups { .. }
             | Request::MakeBackup { .. }
             | Request::ReadBackup { .. }
-            | Request::DropBackup { .. } => false,
+            | Request::DropBackup { .. }
+            | Request::LogStreaming { .. }
+            | Request::ApiTokens { .. }
+            | Request::Api { .. } => false,
             Request::Portal { request } => request.changes(),
+        }
+    }
+
+    /// Wipes the passwords, codes, keys and tokens the request carries, as
+    /// the helper wipes them once it has answered the request.
+    pub fn wipe(&mut self) {
+        match self {
+            Request::Login { password, .. } => password.zeroize(),
+            Request::ChangePassword { current, new, .. } => {
+                current.zeroize();
+                new.zeroize();
+            }
+            Request::SecondFactor { code, .. } | Request::TotpConfirm { code, .. } => {
+                code.zeroize();
+            }
+            Request::ChangeVpnUser { change, .. } => change.wipe(),
+            Request::EmailKit { password, key, .. } => {
+                password.zeroize();
+                key.zeroize();
+            }
+            Request::SetMaxmindKey { license, .. } => license.zeroize(),
+            Request::SetCrowdsec { form, .. } => {
+                form.key.zeroize();
+                form.password.zeroize();
+            }
+            Request::AddAlertChannel { channel, .. } => channel.wipe(),
+            Request::SetMailServer { server, .. } => server.wipe(),
+            Request::Metrics { token } => token.zeroize(),
+            Request::Api { token, body, .. } => {
+                token.zeroize();
+                body.zeroize();
+            }
+            Request::MakeBackup { passphrase, .. } | Request::CheckRestore { passphrase, .. } => {
+                passphrase.zeroize();
+            }
+            Request::RestorePart { bytes, .. } => bytes.zeroize(),
+            Request::Portal { request } => request.wipe(),
+            _other => {}
         }
     }
 }
@@ -757,9 +1464,10 @@ pub enum PortalRequest {
     /// The session's user's account: their VPN sessions, their key, and
     /// whether they signed in recently enough to change the password.
     Account { session: String },
-    /// Replaces the session's user's password, which must be `current`, and
-    /// ends their other sessions: every VPN session but the one the
-    /// browser signed in through, and every other portal session.
+    /// Replaces the session's user's password, which must be `current`
+    /// unless the session signed in through a provider, and ends their
+    /// other sessions: every VPN session but the one the browser signed in
+    /// through, and every other portal session.
     ChangePassword {
         session: String,
         csrf: String,
@@ -783,6 +1491,34 @@ pub enum PortalRequest {
     /// the server and set up a client, as the onboarding kit gives it
     /// without a password or a key.
     Home { session: String },
+    /// The web apps, terminals and desktops the session's user may open,
+    /// for the portal's Apps tab; none for a session that may only set up a
+    /// password or a key.
+    Apps { session: String },
+    /// The piece of the uploaded app image `file` that starts at `offset`,
+    /// for a session of the full portal.
+    AppImage {
+        session: String,
+        file: String,
+        offset: u64,
+    },
+    /// The AnyConnect profile ocserv sends Cisco clients, for a session of
+    /// the full portal.
+    AnyConnectProfile { session: String },
+    /// Keeps `view` as the Apps page's view for the session's user.
+    AppsView {
+        session: String,
+        csrf: String,
+        view: String,
+    },
+    /// Pins the app `app`, as `kind/name`, to the top of its section on the
+    /// session's user's Apps page, or unpins it.
+    PinApp {
+        session: String,
+        csrf: String,
+        app: String,
+        pinned: bool,
+    },
     /// Ends a portal session when `csrf` is its token.
     Logout { session: String, csrf: String },
     /// The user the setup link `token` is for and when it stops working,
@@ -827,6 +1563,204 @@ pub enum PortalRequest {
         csrf: String,
         name: String,
     },
+    /// Issues the session's user a key file, encrypted with `cipher`, while
+    /// the portal offers one: from the CA that replaces the VPN users' CA,
+    /// or a first one for a user who signed in through a provider.
+    NewKeyFile {
+        session: String,
+        csrf: String,
+        cipher: Cipher,
+    },
+    /// The identity providers VPN users may sign in to the portal through,
+    /// for the buttons on its sign-in page, and whether the portal still
+    /// takes VPN passwords. Changes nothing.
+    SignInProviders,
+    /// Starts a sign-in to the portal through the identity provider
+    /// `provider` for `purpose`; `from` is the address the browser
+    /// connected from. Its response is `ProviderRedirect`.
+    ProviderSignInBegin {
+        provider: String,
+        from: String,
+        purpose: ProviderPurpose,
+    },
+    /// Finishes the portal sign-in started with `state`, as
+    /// [`Request::ProviderSignInFinish`] finishes the panel's.
+    ProviderSignInFinish {
+        state: String,
+        code: Option<String>,
+        error: Option<String>,
+        iss: Option<String>,
+        binding: String,
+        from: String,
+    },
+    /// Signs in to the portal through the LDAP directory `directory`, as
+    /// [`Request::DirectorySignIn`] signs in to the panel; the VPN's code
+    /// follows as after a VPN password.
+    DirectorySignIn {
+        directory: String,
+        name: String,
+        password: String,
+        from: String,
+        purpose: ProviderPurpose,
+    },
+    /// Unlinks the provider account with `issuer` and `subject` from the
+    /// session's user.
+    UnlinkIdentity {
+        session: String,
+        csrf: String,
+        issuer: String,
+        subject: String,
+    },
+    /// Does for the portal what [`Request::AccessSignIn`] does for the
+    /// panel.
+    AccessSignIn {
+        token: String,
+        purpose: ProviderPurpose,
+        from: String,
+    },
+    /// Where the portal's proxy sends the session's user's requests for the
+    /// web app `name`, when the user may open it: the first of `addresses`
+    /// the firewall policy lets the user reach. With no addresses, for an
+    /// app whose host is a name, the reply names the host for the web
+    /// process to resolve, and the request comes again with its addresses.
+    App {
+        session: String,
+        name: String,
+        addresses: Vec<std::net::IpAddr>,
+    },
+    /// Where the portal's terminal connects for the SSH host `name`, when
+    /// the session's user may open it: the first of `addresses` the
+    /// firewall policy lets the user reach, with the host key the user
+    /// accepted for it. With no addresses, for a host that is a name, the
+    /// reply names the host for the web process to resolve, and the request
+    /// comes again with its addresses. The session's idle timer restarts
+    /// when `active`, the user having given the terminal keyboard or pointer
+    /// input since the last request, or when PORTAL_CONNECTIONS_KEEP_ALIVE
+    /// is on.
+    Ssh {
+        session: String,
+        name: String,
+        addresses: Vec<std::net::IpAddr>,
+        active: bool,
+    },
+    /// Keeps `key`, as OpenSSH writes it, as the host key the session's user
+    /// accepted for the SSH host `name`.
+    SshTrust {
+        session: String,
+        name: String,
+        key: String,
+    },
+    /// Records in the audit log that the session's user signed in to the SSH
+    /// host `name` as `ssh_user`, at `address`; the reply numbers the
+    /// terminal for its end.
+    SshStarted {
+        session: String,
+        name: String,
+        ssh_user: String,
+        address: std::net::IpAddr,
+    },
+    /// Records in the audit log that the terminal numbered `terminal` ended,
+    /// for `reason`. It needs no session, since the end of the portal
+    /// session is one of the reasons a terminal ends.
+    SshEnded { terminal: u64, reason: String },
+    /// Where the portal's relay connects for the VNC desktop `name`, when
+    /// the session's user may open it: the first of `addresses` the
+    /// firewall policy lets the user reach. With no addresses, for a desktop
+    /// whose host is a name, the reply names the host for the web process to
+    /// resolve, and the request comes again with its addresses. The
+    /// session's idle timer restarts as for [`PortalRequest::Ssh`].
+    Vnc {
+        session: String,
+        name: String,
+        addresses: Vec<std::net::IpAddr>,
+        active: bool,
+    },
+    /// Keeps `key`, `rsa` and the RA2 public key in base64, as the server key
+    /// the session's user accepted for the VNC desktop `name`.
+    VncTrust {
+        session: String,
+        name: String,
+        key: String,
+    },
+    /// Records in the audit log that the relay connected the session's user
+    /// to the VNC desktop `name` at `address`; the reply numbers the viewer
+    /// for its end.
+    VncStarted {
+        session: String,
+        name: String,
+        address: std::net::IpAddr,
+    },
+    /// Records in the audit log that the viewer numbered `viewer` ended, for
+    /// `reason`. It needs no session, since the end of the portal session is
+    /// one of the reasons a viewer ends.
+    VncEnded { viewer: u64, reason: String },
+    /// Where the portal's gateway connects for the RDP desktop `name`, as
+    /// [`PortalRequest::Vnc`] returns for a VNC desktop, with the
+    /// certificate the session's user accepted for it. The session's idle
+    /// timer restarts as for [`PortalRequest::Ssh`].
+    Rdp {
+        session: String,
+        name: String,
+        addresses: Vec<std::net::IpAddr>,
+        active: bool,
+    },
+    /// Keeps `certificate`, `sha256` and the SHA-256 of the desktop's TLS
+    /// certificate in base64, as the one the session's user accepted for the
+    /// RDP desktop `name`.
+    RdpTrust {
+        session: String,
+        name: String,
+        certificate: String,
+    },
+    /// Records in the audit log that the gateway connected the session's
+    /// user to the RDP desktop `name` at `address`; the reply numbers the
+    /// viewer for its end.
+    RdpStarted {
+        session: String,
+        name: String,
+        address: std::net::IpAddr,
+    },
+    /// Records in the audit log that the RDP viewer numbered `viewer` ended,
+    /// for `reason`. It needs no session, as for [`PortalRequest::VncEnded`].
+    RdpEnded { viewer: u64, reason: String },
+    /// An app's authorization request as its parameters reached the portal:
+    /// `session` is the browser's portal session when it has one, and
+    /// `since` when the request first reached the portal, which a sign-in
+    /// after it satisfies for prompt=login and max_age.
+    OidcAuthorize {
+        session: Option<String>,
+        parameters: BTreeMap<String, String>,
+        since: u64,
+    },
+    /// The token endpoint's request: the client's ID and secret when it sent
+    /// them by HTTP Basic, and the form.
+    OidcToken {
+        basic: Option<(String, String)>,
+        form: BTreeMap<String, String>,
+    },
+    /// The UserInfo endpoint's request with its bearer access token.
+    OidcUserInfo { access_token: String },
+    /// The provider's discovery document and JWK Set.
+    OidcPublic,
+    /// An app's request to end the browser's portal session: `parameters`
+    /// as they reached the end-session endpoint, and `confirmed` with the
+    /// session's CSRF token when the user said yes on the portal's page.
+    OidcLogout {
+        session: Option<String>,
+        parameters: BTreeMap<String, String>,
+        confirmed: Option<String>,
+    },
+    /// The logout tokens for the apps that portal sessions which ended since
+    /// the last ask had signed in to.
+    OidcLogouts,
+    /// Records in the audit log that the app `client` was not told of a
+    /// sign-out in `tries` tries, the last failing for `reason`. It needs no
+    /// session.
+    OidcLogoutUndelivered {
+        client: String,
+        tries: u32,
+        reason: String,
+    },
 }
 
 impl PortalRequest {
@@ -842,19 +1776,471 @@ impl PortalRequest {
             | PortalRequest::SetupPassword { .. }
             | PortalRequest::PasskeyAddBegin { .. }
             | PortalRequest::PasskeyAdd { .. }
-            | PortalRequest::PasskeyRemove { .. } => true,
+            | PortalRequest::PasskeyRemove { .. }
+            | PortalRequest::NewKeyFile { .. }
+            | PortalRequest::UnlinkIdentity { .. }
+            | PortalRequest::SshTrust { .. }
+            | PortalRequest::VncTrust { .. }
+            | PortalRequest::RdpTrust { .. }
+            | PortalRequest::AppsView { .. }
+            | PortalRequest::PinApp { .. } => true,
             PortalRequest::Login { .. }
             | PortalRequest::Code { .. }
             | PortalRequest::Whoami { .. }
             | PortalRequest::Account { .. }
             | PortalRequest::EndSession { .. }
             | PortalRequest::Home { .. }
+            | PortalRequest::Apps { .. }
+            | PortalRequest::AppImage { .. }
+            | PortalRequest::AnyConnectProfile { .. }
             | PortalRequest::Logout { .. }
             | PortalRequest::SetupLink { .. }
             | PortalRequest::PasskeyBegin { .. }
-            | PortalRequest::PasskeySignIn { .. } => false,
+            | PortalRequest::PasskeySignIn { .. }
+            | PortalRequest::SignInProviders
+            | PortalRequest::ProviderSignInBegin { .. }
+            | PortalRequest::ProviderSignInFinish { .. }
+            | PortalRequest::DirectorySignIn { .. }
+            | PortalRequest::AccessSignIn { .. }
+            | PortalRequest::App { .. }
+            | PortalRequest::Ssh { .. }
+            | PortalRequest::SshStarted { .. }
+            | PortalRequest::SshEnded { .. }
+            | PortalRequest::Vnc { .. }
+            | PortalRequest::VncStarted { .. }
+            | PortalRequest::VncEnded { .. }
+            | PortalRequest::Rdp { .. }
+            | PortalRequest::RdpStarted { .. }
+            | PortalRequest::RdpEnded { .. }
+            | PortalRequest::OidcAuthorize { .. }
+            | PortalRequest::OidcToken { .. }
+            | PortalRequest::OidcUserInfo { .. }
+            | PortalRequest::OidcPublic
+            | PortalRequest::OidcLogout { .. }
+            | PortalRequest::OidcLogouts
+            | PortalRequest::OidcLogoutUndelivered { .. } => false,
         }
     }
+
+    /// Wipes the passwords, codes and tokens the request carries, as
+    /// [`Request::wipe`] does.
+    pub fn wipe(&mut self) {
+        match self {
+            PortalRequest::Login { password, code, .. } => {
+                password.zeroize();
+                code.zeroize();
+            }
+            PortalRequest::Code { code, .. } | PortalRequest::KeyConfirm { code, .. } => {
+                code.zeroize();
+            }
+            PortalRequest::KeyBegin { old_code, .. } => old_code.zeroize(),
+            PortalRequest::ChangePassword { current, new, .. } => {
+                current.zeroize();
+                new.zeroize();
+            }
+            PortalRequest::SetupPassword { new, .. } => new.zeroize(),
+            PortalRequest::SetupLink { token } | PortalRequest::SetupBegin { token, .. } => {
+                token.zeroize();
+            }
+            _other => {}
+        }
+    }
+}
+
+/// A logout token for one app's back-channel logout address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogoutNotice {
+    /// The app's client ID.
+    pub client: String,
+    pub uri: String,
+    pub token: String,
+    /// When the token ends, in Unix seconds; nothing is sent after it.
+    pub expires: u64,
+}
+
+/// What an app's form says about how the portal's Apps page shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookForm {
+    pub description: String,
+    /// `kind`, `builtin:<name>`, or `image:<file>` for an uploaded image the
+    /// helper kept.
+    pub icon: String,
+    /// An accent's name; empty for none.
+    pub accent: String,
+    /// The file of an uploaded preview image the helper kept; empty for
+    /// none.
+    pub preview: String,
+}
+
+/// A web app as the form on the panel's Apps page sends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAppForm {
+    pub title: String,
+    /// The address the server reaches it at.
+    pub target: String,
+    /// The VPN users and the groups that may open it, comma-separated.
+    pub users: String,
+    pub groups: String,
+    /// The SHA-256 of the certificate the admin confirmed, for an https app
+    /// whose certificate no trusted CA signed; empty otherwise.
+    pub pin: String,
+    #[serde(default)]
+    pub look: LookForm,
+}
+
+/// A web app as the panel's Apps page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAppView {
+    pub name: String,
+    pub title: String,
+    pub target: String,
+    /// The pinned certificate's SHA-256, for an app trusted by its pin.
+    pub pin: Option<String>,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+    pub look: Look,
+}
+
+/// A web app, terminal, desktop or remote app the portal lists for its
+/// user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalApp {
+    pub name: String,
+    pub title: String,
+    pub look: Look,
+    /// Where it opens, as the Details view shows it: a web app's address,
+    /// or a host and port.
+    pub place: String,
+    /// When the user last opened it, in Unix seconds.
+    pub opened: Option<u64>,
+    /// Whether the user pinned it to the top of its section.
+    pub pinned: bool,
+}
+
+/// Where the portal's proxy connects for a web app: the address the
+/// firewall policy lets the user reach, the host name the app is asked for
+/// by, and how its certificate is trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenApp {
+    pub title: String,
+    /// http or https.
+    pub scheme: String,
+    /// The app's host as the address names it, sent as its Host and, for
+    /// https, the name its certificate is checked against.
+    pub host: String,
+    pub address: std::net::IpAddr,
+    pub port: u16,
+    /// The path the app's pages start at, ending with a slash.
+    pub base: String,
+    pub pin: Option<String>,
+}
+
+/// An SSH host as the form on the panel's Apps page sends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshHostForm {
+    pub title: String,
+    /// The host name or address the server connects to.
+    pub host: String,
+    /// The port, empty for 22.
+    pub port: String,
+    /// The VPN users and the groups that may open it, comma-separated.
+    pub users: String,
+    pub groups: String,
+    #[serde(default)]
+    pub look: LookForm,
+}
+
+/// An SSH host as the panel's Apps page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshHostView {
+    pub name: String,
+    pub title: String,
+    /// The host as the form takes it, and the port.
+    pub host: String,
+    pub port: u16,
+    /// The host and port as the page shows them, the port left out when
+    /// it is 22.
+    pub place: String,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+    pub look: Look,
+}
+
+/// Where the portal's terminal connects for an SSH host: the address the
+/// firewall policy lets the user reach, and the host key the user accepted
+/// for it, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenSsh {
+    pub title: String,
+    /// The host and port as the panel shows them.
+    pub place: String,
+    pub address: std::net::IpAddr,
+    pub port: u16,
+    /// The accepted key, as OpenSSH writes it.
+    pub known_key: Option<String>,
+}
+
+/// A VNC desktop as the form on the panel's Apps page sends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VncDesktopForm {
+    pub title: String,
+    /// The host name or address of its VNC server.
+    pub host: String,
+    /// The port, empty for 5900.
+    pub port: String,
+    /// The VPN users and the groups that may open it, comma-separated.
+    pub users: String,
+    pub groups: String,
+    #[serde(default)]
+    pub look: LookForm,
+}
+
+/// A VNC desktop as the panel's Apps page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VncDesktopView {
+    pub name: String,
+    pub title: String,
+    /// The host as the form takes it, and the port.
+    pub host: String,
+    pub port: u16,
+    /// The host and port as the page shows them, the port left out when
+    /// it is 5900.
+    pub place: String,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+    pub look: Look,
+}
+
+/// Where the portal's relay connects for a VNC desktop: the address the
+/// firewall policy lets the user reach, and the server key the user
+/// accepted for it, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenVnc {
+    pub title: String,
+    /// The host and port as the panel shows them.
+    pub place: String,
+    pub address: std::net::IpAddr,
+    pub port: u16,
+    /// The accepted key, `rsa` and the RA2 public key in base64.
+    pub known_key: Option<String>,
+}
+
+/// An app registered for single sign-on, as the form on the panel's Apps page
+/// sends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcClientForm {
+    pub title: String,
+    /// The redirect URIs, one per line.
+    pub redirect_uris: String,
+    /// The post-logout redirect URIs, one per line.
+    pub post_logout_redirect_uris: String,
+    /// The back-channel logout URI, empty for none.
+    pub backchannel_logout_uri: String,
+    /// The VPN users and the groups that may sign in, comma-separated.
+    pub users: String,
+    pub groups: String,
+}
+
+/// An RDP desktop as the form on the panel's Apps page sends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RdpDesktopForm {
+    pub title: String,
+    /// The host name or address of its RDP server.
+    pub host: String,
+    /// The port, empty for 3389.
+    pub port: String,
+    /// The VPN users and the groups that may open it, comma-separated.
+    pub users: String,
+    pub groups: String,
+    #[serde(default)]
+    pub look: LookForm,
+    /// The program to run as a RemoteApp, empty for the whole desktop.
+    #[serde(default)]
+    pub program: String,
+}
+
+/// An RDP desktop as the panel's Apps page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RdpDesktopView {
+    pub name: String,
+    pub title: String,
+    /// The host as the form takes it, and the port.
+    pub host: String,
+    pub port: u16,
+    /// The host and port as the page shows them, the port left out when
+    /// it is 3389.
+    pub place: String,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+    pub look: Look,
+    /// The program it runs as a RemoteApp, empty for the whole desktop.
+    #[serde(default)]
+    pub program: String,
+}
+
+/// A single sign-on app as the panel's Apps page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcClientView {
+    /// Its client ID.
+    pub name: String,
+    pub title: String,
+    pub redirect_uris: Vec<String>,
+    pub post_logout_redirect_uris: Vec<String>,
+    pub backchannel_logout_uri: Option<String>,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+}
+
+/// The portal's single sign-on provider as the panel's Apps page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcProviderView {
+    /// The issuer, the portal's own origin; none while the portal is off.
+    pub issuer: Option<String>,
+    /// The signing key; none before the first sign-in makes one.
+    pub key: Option<OidcKeyView>,
+}
+
+/// The portal's signing key as the panel's Apps page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcKeyView {
+    /// The key's ID, its RFC 7638 thumbprint.
+    pub id: String,
+    /// When it was made, and when a new key replaces it, in Unix seconds.
+    pub created: u64,
+    pub replaced: u64,
+}
+
+/// Where the portal's gateway connects for an RDP desktop: the address the
+/// firewall policy lets the user reach, and the certificate the user
+/// accepted for it, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRdp {
+    pub title: String,
+    /// The host and port as the panel shows them.
+    pub place: String,
+    pub address: std::net::IpAddr,
+    pub port: u16,
+    /// The accepted certificate, `sha256` and its SHA-256 in base64.
+    pub known_certificate: Option<String>,
+    /// The program the portal opens as a RemoteApp; empty for the whole
+    /// desktop.
+    pub program: String,
+}
+
+/// A VPN user, or the members of a group, as an access advisory names them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum Principal {
+    User(String),
+    Group(String),
+}
+
+/// A host name, and the addresses the web process resolved it to for the
+/// helper, which does no network I/O for web apps; why it found none, when
+/// it found none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolved {
+    pub host: String,
+    pub addresses: Vec<std::net::IpAddr>,
+    pub problem: Option<String>,
+}
+
+/// What an RDP desktop's or remote app's access goes by, before its name, in
+/// [`AppAccess`] and in the fix an admin chooses; a web app's goes by its
+/// name alone.
+pub const RDP_ACCESS: &str = "rdp/";
+
+/// Who of the users and groups a web app, RDP desktop or remote app names
+/// cannot open it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppAccess {
+    /// A web app's name, or [`RDP_ACCESS`] and an RDP entry's.
+    pub name: String,
+    /// Why the app's host has no address to judge, when it has none.
+    pub unresolved: Option<String>,
+    pub advisories: Vec<AccessAdvisory>,
+}
+
+/// A user or group a web app names who cannot open it now, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessAdvisory {
+    pub who: Principal,
+    /// Why the applied firewall policy refuses them.
+    pub reason: String,
+    /// Whether the firewall draft, once applied, lets them open it.
+    pub draft_allows: bool,
+    pub fixes: Vec<AccessFix>,
+}
+
+/// A change to the firewall draft that lets a user or group open a web app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AccessFix {
+    /// Adds them to the address group `group`, which the allow rule `rule`
+    /// lets reach the app; `widens` names the other rules and groups that
+    /// name the address group, which the change widens too.
+    JoinGroup {
+        group: String,
+        rule: u64,
+        widens: Vec<String>,
+    },
+    /// A new allow rule from them to the app's addresses on its TCP port,
+    /// first in the list.
+    NewRule {
+        addresses: Vec<std::net::IpAddr>,
+        port: u16,
+    },
+}
+
+/// Which of the offered fixes an admin chose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FixChoice {
+    JoinGroup { group: String },
+    NewRule,
+}
+
+/// The key file the portal offers a VPN user: one from the CA that replaces
+/// the VPN users' CA, or a first one after a sign-in through a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyFileOffer {
+    /// Nothing: no replacement waits, or the user has no certificate that
+    /// signs in from the old CA.
+    Nothing,
+    /// A key file from the new CA, which this session may take.
+    Ready,
+    /// A key file from the new CA, once the user signs in with an
+    /// authenticator code or a passkey.
+    NeedsSecondFactor,
+    /// Nothing more: the user has a certificate from the new CA.
+    Moved,
+    /// A first key file for the VPN, which this session may take: the user
+    /// signed in through a provider, certificate sign-in is on, and they
+    /// have no certificate that signs in.
+    First,
 }
 
 /// The helper's response to the portal.
@@ -867,6 +2253,33 @@ pub enum PortalResponse {
         user: String,
         scope: PortalScope,
         expires: u64,
+        /// Whether the sign-in created the user, so the portal shows how
+        /// to get onto the VPN first.
+        created: bool,
+    },
+    /// Send the browser to `url` at the identity provider; `binding` goes
+    /// in the browser's cookie until it comes back.
+    ProviderRedirect {
+        url: String,
+        binding: String,
+    },
+    /// The identity providers and LDAP directories whose buttons the
+    /// portal's sign-in page shows, and whether it shows the password form.
+    SignInProviders {
+        providers: Vec<ProviderButton>,
+        directories: Vec<DirectoryButton>,
+        password_form: bool,
+    },
+    /// A sign-in through an identity provider was refused; `message` is for
+    /// the person.
+    ProviderRefused {
+        message: String,
+    },
+    /// The provider account was linked to the VPN user `user`; `already`
+    /// when it was linked before.
+    IdentityLinked {
+        user: String,
+        already: bool,
     },
     /// The password was right and the VPN asks for a code, which completes
     /// the sign-in through `PortalRequest::Code` with `pending`.
@@ -891,6 +2304,101 @@ pub enum PortalResponse {
         /// The user's data allowances and last day; none when neither
         /// applies.
         usage: Option<Box<UsageView>>,
+        /// The key file the portal offers the user.
+        key_file: KeyFileOffer,
+        /// The name of the identity provider the session signed in through;
+        /// none for a sign-in here.
+        provider: Option<String>,
+        /// Whether the page offers a VPN password without the current one:
+        /// the session signed in through a provider, and no RADIUS server
+        /// checks the VPN passwords.
+        vpn_password: bool,
+        /// The web apps the user may open, in name order.
+        apps: Vec<PortalApp>,
+        /// The SSH hosts the user may open a terminal to, in name order.
+        ssh_hosts: Vec<PortalApp>,
+        /// The VNC desktops the user may open, in name order.
+        vnc_desktops: Vec<PortalApp>,
+        /// The RDP desktops the user may open, in name order.
+        rdp_desktops: Vec<PortalApp>,
+        /// The programs the user may open as RemoteApps, in name order.
+        remote_apps: Vec<PortalApp>,
+    },
+    /// What the user may open from the portal, each list in name order, and
+    /// how the Apps page lays them out.
+    Apps {
+        user: String,
+        csrf: String,
+        apps: Vec<PortalApp>,
+        ssh_hosts: Vec<PortalApp>,
+        vnc_desktops: Vec<PortalApp>,
+        rdp_desktops: Vec<PortalApp>,
+        remote_apps: Vec<PortalApp>,
+        /// The user's view, else the one the page opens in.
+        view: View,
+        /// The views the page offers, in the order of its switch.
+        views: Vec<View>,
+    },
+    /// A piece of an uploaded app image, base64-encoded, with the image's
+    /// Content-Type and its whole size in bytes.
+    Image {
+        media_type: String,
+        size: u64,
+        bytes: String,
+    },
+    /// The AnyConnect profile: its file name, under which clients keep it,
+    /// and its XML.
+    AnyConnectProfile {
+        name: String,
+        xml: String,
+    },
+    /// The host of the web app, SSH host or desktop the session's user
+    /// opens, a name the web process resolves before it asks again with the
+    /// addresses.
+    AppHost {
+        host: String,
+        port: u16,
+    },
+    /// Where the proxy connects for the web app the session's user opens.
+    App {
+        app: Box<OpenApp>,
+    },
+    /// Where the terminal connects for the SSH host the session's user
+    /// opens.
+    Ssh {
+        ssh: Box<OpenSsh>,
+    },
+    /// The number the audit log gave a terminal that started.
+    Terminal {
+        terminal: u64,
+    },
+    /// Where the relay connects for the VNC desktop the session's user
+    /// opens.
+    Vnc {
+        vnc: Box<OpenVnc>,
+    },
+    /// The number the audit log gave a viewer that started.
+    Viewer {
+        viewer: u64,
+    },
+    /// Where the gateway connects for the RDP desktop the session's user
+    /// opens.
+    Rdp {
+        rdp: Box<OpenRdp>,
+    },
+    /// The user may open the web app, SSH host or desktop, but the firewall
+    /// policy does not let them reach its address, for `reason`.
+    Unreachable {
+        reason: String,
+    },
+    /// A key file the portal issued the session's user, shown once, and the
+    /// session's form token; `first` for a first key file after a sign-in
+    /// through a provider, or else one from the CA that replaces the VPN
+    /// users' CA.
+    KeyFileIssued {
+        issued: Box<IssuedCertificate>,
+        csrf: String,
+        first: bool,
     },
     /// A new authenticator key waiting for its first code; `wrong` when the
     /// code given for it did not match.
@@ -915,6 +2423,14 @@ pub enum PortalResponse {
         /// Why the portal cannot offer passkeys, in its words, when it
         /// cannot.
         passkeys_unavailable: Option<String>,
+        /// The name of the identity provider the session signed in through,
+        /// as for `Home`.
+        provider: Option<String>,
+        /// The user's linked provider and directory accounts, and the
+        /// providers and LDAP directories they may link an account of.
+        linked: Vec<crate::identities::LinkedIdentity>,
+        link_options: Vec<ProviderButton>,
+        link_directories: Vec<DirectoryButton>,
     },
     /// The setup link names `user`, and works until `expires`.
     SetupLink {
@@ -928,9 +2444,49 @@ pub enum PortalResponse {
         pending: Option<String>,
     },
     Done,
+    /// Send the browser to `location`: an app's redirect URI with a code or
+    /// an error.
+    OidcRedirect {
+        location: String,
+    },
+    /// Tell the user `message` on the portal's own page: the app or the
+    /// address to return to cannot be trusted with a response.
+    OidcProblem {
+        message: String,
+    },
+    /// Sign the user in at the portal first, then send the request again.
+    OidcSignIn,
+    /// A JSON response with its HTTP status, and the WWW-Authenticate
+    /// challenge that goes with a refused bearer token.
+    OidcJson {
+        http_status: u16,
+        body: String,
+        challenge: Option<String>,
+    },
+    /// The provider's discovery document and JWK Set, as JSON.
+    OidcPublic {
+        discovery: String,
+        jwks: String,
+    },
+    /// Ask the user whether to sign out of the portal, for the app named
+    /// `app` when the request named one; `csrf` goes back with a yes.
+    OidcConfirmLogout {
+        app: Option<String>,
+        csrf: String,
+    },
+    /// The portal session ended, or there was none, and there is no
+    /// registered address to send the browser back to.
+    OidcSignedOut,
+    /// Logout tokens to post to apps' back-channel logout addresses.
+    OidcLogouts {
+        notices: Vec<LogoutNotice>,
+    },
     /// Refused: a wrong password or code, an unknown or locked user, a
     /// session that ended. The page says no more than that.
     Denied,
+    /// The portal session of an open terminal or desktop ended, idle for too
+    /// long or past its lifetime.
+    Expired,
     Locked {
         retry_after: u64,
     },
@@ -1030,12 +2586,14 @@ pub struct SignInOffer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UserChange {
-    /// Adds a user; `groups` is the comma-separated list typed in the form.
-    /// When the VPN asks for codes, the user also gets an authenticator key.
+    /// Adds a user; `groups` is the comma-separated list typed in the form,
+    /// and `email`, when not empty, becomes their email. When the VPN asks
+    /// for codes, the user also gets an authenticator key.
     Add {
         name: String,
         groups: String,
         password: Option<String>,
+        email: String,
     },
     SetPassword {
         name: String,
@@ -1080,6 +2638,43 @@ pub enum UserChange {
         name: String,
         email: String,
     },
+}
+
+/// A change the VPN users page makes to several users at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BulkChange {
+    Lock,
+    Unlock,
+    Remove,
+    ResetUsage,
+    /// Sets each user's groups to `groups`, the comma-separated list typed
+    /// in the form.
+    SetGroups {
+        groups: String,
+    },
+}
+
+impl BulkChange {
+    /// The same change to the user `name`.
+    pub fn for_user(&self, name: &str) -> UserChange {
+        let name = name.to_owned();
+        match self {
+            BulkChange::Lock => UserChange::Lock { name },
+            BulkChange::Unlock => UserChange::Unlock { name },
+            BulkChange::Remove => UserChange::Remove { name },
+            BulkChange::ResetUsage => UserChange::ResetUsage { name },
+            BulkChange::SetGroups { groups } => UserChange::SetGroups {
+                name,
+                groups: groups.clone(),
+            },
+        }
+    }
+
+    /// What the audit log calls the change.
+    pub fn action(&self) -> &'static str {
+        self.for_user("").action()
+    }
 }
 
 impl UserChange {
@@ -1192,17 +2787,95 @@ impl AdminChange {
     }
 }
 
-/// A certificate the server or the panel uses, as the Certificates page
-/// shows it.
+/// What a certificate the Keys and certificates page lists is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slot {
+    /// The VPN server's, which ocserv.conf's server-cert names.
+    VpnServer,
+    /// The image's certificate for a new VPN server key, waiting to take the
+    /// server certificate's place.
+    VpnServerNext,
+    /// The image's CA, which issues the VPN server's and the panel's.
+    ImageCa,
+    /// The CA that replaces the image's, waiting to be offered beside it
+    /// until the image's is retired.
+    ImageCaNext,
+    /// The admin panel's.
+    Panel,
+    /// The user portal's, when it has its own.
+    Portal,
+    /// The CA that issues VPN users' certificates.
+    ClientCa,
+    /// The CA that replaces it, trusted beside it until it is retired.
+    ClientCaNext,
+    /// The failover cluster's CA.
+    FailoverCa,
+    /// This server's certificate in its failover cluster.
+    FailoverMember,
+}
+
+impl Slot {
+    /// What uses it, in words.
+    pub fn label(self) -> &'static str {
+        match self {
+            Slot::VpnServer => "VPN server",
+            Slot::VpnServerNext => "VPN server's new key",
+            Slot::ImageCa => "Certificate authority",
+            Slot::ImageCaNext => "New certificate authority",
+            Slot::Panel => "Admin panel",
+            Slot::Portal => "User portal",
+            Slot::ClientCa => "VPN users' CA",
+            Slot::ClientCaNext => "VPN users' new CA",
+            Slot::FailoverCa => "Failover CA",
+            Slot::FailoverMember => "Failover certificate",
+        }
+    }
+}
+
+/// A certificate the server or the panel uses, as the Keys and certificates
+/// page shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CertificateEntry {
-    /// What uses it, in words.
-    pub role: String,
+    pub slot: Slot,
     pub path: String,
     pub facts: Option<Facts>,
     /// Why its facts could not be read.
     pub problem: Option<String>,
+    /// Whether the admin brought it, through a setting, ocserv.conf or a
+    /// file put in place by hand, so that only they can replace it.
+    pub brought: bool,
+    /// The file clients install it from, for a CA they trust the server by.
+    pub download: Option<crate::kit::CaFile>,
+}
+
+/// The key exchange of the TLS connections the server and the panel take,
+/// as the Keys and certificates page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyExchange {
+    /// The groups ocpanel's own TLS offers, preferred first: the panel's,
+    /// the user portal's and the failover port's.
+    pub panel: Vec<Graded>,
+    /// The groups ocserv's TLS priorities enable, preferred first, as this
+    /// host's GnuTLS lists them; or why they could not be listed.
+    pub server: Result<Vec<Graded>, String>,
+    /// The groups the connected VPN sessions' TLS uses, each with how many
+    /// sessions use it, the most used first; or why the sessions could not
+    /// be listed.
+    pub sessions: Result<Vec<(Graded, u64)>, String>,
+}
+
+/// While a replacement of the VPN users' CA waits, the VPN users with a
+/// certificate that signs in, by name: those with one the new CA issued,
+/// and the others, whose certificates stop signing in once the old CA
+/// retires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaMove {
+    pub moved: Vec<String>,
+    pub left: Vec<String>,
 }
 
 /// When the values a save on the Settings page stored take effect, which
@@ -1243,6 +2916,8 @@ pub struct ClientCertificate {
     pub issued: u64,
     pub not_after: u64,
     pub revoked: Option<Revocation>,
+    /// Its public key, graded; or why its certificate cannot be read.
+    pub key: Result<Graded, String>,
 }
 
 /// A certificate just issued, on its way to the page that offers it
@@ -1254,10 +2929,10 @@ pub struct IssuedCertificate {
     pub user: String,
     pub serial: String,
     pub not_after: u64,
-    /// The URL a client opens and the server key's pin, for the
-    /// instructions that come with the certificate.
+    /// The URL a client opens and every pin of the server's key it accepts
+    /// now, for the instructions that come with the certificate.
     pub url: String,
-    pub pin: String,
+    pub pins: Vec<String>,
     /// The certificate in PEM.
     pub certificate: String,
     pub key_file: Option<KeyFileDownload>,
@@ -1298,8 +2973,8 @@ impl fmt::Debug for OneTimePassword {
     }
 }
 
-/// A new metrics token on its way to the tab that shows it once. Its
-/// `Debug` leaves the token out.
+/// A new metrics token or client secret on its way to the page that shows
+/// it once. Its `Debug` leaves the value out.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ShownToken(pub String);
@@ -1320,6 +2995,35 @@ pub struct MetricsToken {
     pub by: String,
     pub created: u64,
     /// When a scraper last presented it since the helper started.
+    pub last_used: Option<u64>,
+}
+
+/// The REST API tokens a page lists, none with the token itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiTokensView {
+    /// The session admin's own tokens, oldest first.
+    pub personal: Vec<ApiTokenView>,
+    /// The service tokens, for an owner; none for another admin.
+    pub service: Option<Vec<ApiTokenView>>,
+}
+
+/// A REST API token as the pages list it, without the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiTokenView {
+    pub id: u64,
+    pub name: String,
+    /// A service token's role; none for a personal token, which acts with
+    /// its admin's.
+    pub role: Option<Role>,
+    /// The admin who made it, and when, in Unix seconds.
+    pub by: String,
+    pub created: u64,
+    /// When it stops working, in Unix seconds; none while it lasts until
+    /// removed.
+    pub expires: Option<u64>,
+    /// When a client last presented it since the helper started.
     pub last_used: Option<u64>,
 }
 
@@ -1355,6 +3059,9 @@ pub struct WaitingRestore {
     pub keep_replaced: bool,
     /// The files and links it contains.
     pub files: u64,
+    /// Whether it contains ocserv's files from outside CONFIG_DIR, as a plain
+    /// host's backup does.
+    pub ocserv_files: bool,
 }
 
 /// A channel as an admin enters it on the Alerts page, before the helper
@@ -1372,8 +3079,34 @@ pub enum ChannelEntry {
         token: String,
         chat: String,
     },
+    /// A webhook; an empty bearer token or signing secret is none.
     Webhook {
         url: String,
+        token: String,
+        signing: String,
+    },
+    /// The URL of a Microsoft Teams Workflows webhook.
+    Teams {
+        url: String,
+    },
+    /// A Gotify server and application token; an empty priority is the
+    /// application's default.
+    Gotify {
+        server: String,
+        token: String,
+        priority: String,
+    },
+    /// A Pushover user or group key, application token and priority.
+    Pushover {
+        user: String,
+        token: String,
+        priority: String,
+    },
+    /// A Matrix homeserver, room ID or alias, and access token.
+    Matrix {
+        server: String,
+        room: String,
+        token: String,
     },
     Email {
         address: String,
@@ -1389,10 +3122,34 @@ impl ChannelEntry {
                 token.zeroize();
             }
             ChannelEntry::Telegram { token, .. } => token.zeroize(),
-            ChannelEntry::Webhook { url } => url.zeroize(),
+            ChannelEntry::Webhook {
+                url,
+                token,
+                signing,
+            } => {
+                url.zeroize();
+                token.zeroize();
+                signing.zeroize();
+            }
+            ChannelEntry::Teams { url } => url.zeroize(),
+            ChannelEntry::Gotify { token, .. } | ChannelEntry::Matrix { token, .. } => {
+                token.zeroize();
+            }
+            ChannelEntry::Pushover { user, token, .. } => {
+                user.zeroize();
+                token.zeroize();
+            }
             ChannelEntry::Email { .. } => {}
         }
     }
+}
+
+/// The live events and audit actions ticked in a channel's dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsEntry {
+    pub live: Vec<Live>,
+    pub actions: Vec<String>,
 }
 
 /// The mail server as an owner enters it on the Alerts page: the port as
@@ -1433,6 +3190,11 @@ pub struct AdminSummary {
     pub last_login: Option<u64>,
     /// Unix time the admin's vacation ends, while it lasts.
     pub vacation_until: Option<u64>,
+    /// The provider accounts linked to the admin.
+    pub identities: Vec<crate::identities::LinkedIdentity>,
+    /// The ID of the provider whose groups set the admin's role, while they
+    /// do.
+    pub role_from: Option<String>,
 }
 
 /// A passkey as an Account page or a VPN user's settings page lists it,
@@ -1443,6 +3205,161 @@ pub struct PasskeyView {
     pub name: String,
     pub created: u64,
     pub last_used: Option<u64>,
+}
+
+/// Which Cloudflare Access application a request came through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessPlace {
+    Panel,
+    Portal,
+}
+
+/// The reply to a check of a request to a place behind Cloudflare Access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AccessVerdict {
+    /// The request has no token and came from the LAN, not through a tunnel
+    /// connector. It takes the normal sign-in.
+    Open,
+    /// The token is valid and its user ID is linked to the account `name`:
+    /// an admin's on the panel, a VPN user's on the portal.
+    Linked { name: String },
+    /// The token is valid, but its user ID `sub` is linked to no account.
+    /// `email` is the email address the token names.
+    Unlinked { sub: String, email: Option<String> },
+    /// The token is a valid service token, which names no user, and the
+    /// request lets one pass.
+    Service,
+    /// The request is refused. It needs a valid token and has none, or its
+    /// token fails a check, or names no user where one is needed.
+    Refused { reason: String },
+}
+
+/// Why a sign-in through an identity provider starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProviderPurpose {
+    /// To sign in.
+    SignIn,
+    /// To link a provider account to the account of `session`: an admin's
+    /// on the panel, a VPN user's on the portal.
+    Link { session: String, csrf: String },
+    /// To link a provider account to the account a link invitation names.
+    Invitation { token: String },
+}
+
+/// An identity provider's button on the sign-in page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderButton {
+    pub id: String,
+    pub name: String,
+    /// The kind of provider, whose mark the button shows.
+    pub preset: crate::identities::Preset,
+}
+
+/// An LDAP directory's button on a sign-in page, which opens its form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryButton {
+    pub id: String,
+    pub name: String,
+}
+
+/// An identity provider as the Identity providers page shows it, its
+/// secrets as their last characters only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderView {
+    pub id: String,
+    pub name: String,
+    pub preset: crate::identities::Preset,
+    pub issuer: String,
+    pub client_id: String,
+    /// The client secret's last characters; empty for a public client.
+    pub secret_hint: String,
+    pub scopes: Vec<String>,
+    pub applies: crate::identities::Applies,
+    pub groups: GroupSourceView,
+    pub allowed_domains: Vec<String>,
+    /// The PEM certificate of the private CA the provider uses, which is
+    /// public.
+    pub ca_certificate: Option<String>,
+    pub mappings: Vec<crate::identities::Mapping>,
+    pub email_from: crate::identities::EmailFrom,
+}
+
+/// Where an identity provider's groups come from, as the Identity providers
+/// page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GroupSourceView {
+    Claim {
+        name: String,
+    },
+    MicrosoftGraph,
+    /// The service account's email and the Workspace user it acts as.
+    GoogleAdmin {
+        service_account: String,
+        admin: String,
+    },
+    None,
+}
+
+/// An LDAP directory as the Identity providers page shows it, its service
+/// account's password as its last characters only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryView {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub starttls: bool,
+    /// The PEM certificate of the private CA the directory uses, which is
+    /// public.
+    pub ca_certificate: Option<String>,
+    pub bind: BindView,
+    pub groups: crate::ldapdirs::Groups,
+    pub stable_id: String,
+    pub email_attribute: String,
+    pub email_from: crate::identities::EmailFrom,
+    pub applies: crate::identities::Applies,
+    pub mappings: Vec<crate::identities::Mapping>,
+}
+
+/// How an LDAP directory checks a password, as the Identity providers page
+/// shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BindView {
+    Search {
+        service_dn: String,
+        /// The service account password's last characters.
+        password_hint: String,
+        base: String,
+        attribute: String,
+    },
+    Pattern {
+        pattern: String,
+    },
+}
+
+/// What an LDAP directory said about a person in an owner's test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryFound {
+    pub dn: String,
+    pub stable_id: String,
+    pub email: Option<String>,
+    /// Each group's DN and name.
+    pub groups: Vec<(String, String)>,
+    /// The admin role the groups map to.
+    pub role: Option<Role>,
+    /// The VPN groups the groups map to.
+    pub vpn_groups: Vec<String>,
+    /// Whether the person's password was checked as well.
+    pub password_checked: bool,
 }
 
 /// The helper's response.
@@ -1464,6 +3381,60 @@ pub enum Response {
         role: Role,
         scope: Scope,
         must_change_password: bool,
+        expires: u64,
+    },
+    /// Send the browser to `url` at the identity provider; `binding` goes in
+    /// the browser's cookie until it comes back.
+    ProviderRedirect {
+        url: String,
+        binding: String,
+    },
+    /// The identity providers and LDAP directories whose buttons the
+    /// sign-in page shows, and who may still use the password form.
+    SignInProviders {
+        providers: Vec<ProviderButton>,
+        directories: Vec<DirectoryButton>,
+        password_form: crate::identities::PasswordForm,
+    },
+    /// A sign-in through an identity provider was refused; `message` is for
+    /// the person.
+    ProviderRefused {
+        message: String,
+    },
+    /// The reply to [`Request::AccessCheck`].
+    AccessVerdict {
+        verdict: AccessVerdict,
+    },
+    /// The provider account was linked to the admin `admin`; `already` when
+    /// it was linked before.
+    IdentityLinked {
+        admin: String,
+        already: bool,
+    },
+    /// The identity providers for the Identity providers page, with the
+    /// address providers send people back to on the panel, and on the
+    /// portal while it is on.
+    IdentityProviders {
+        providers: Vec<ProviderView>,
+        directories: Vec<DirectoryView>,
+        password_form: crate::identities::PasswordForm,
+        portal_password_form: crate::identities::PortalPasswordForm,
+        redirect_uri: String,
+        portal_redirect_uri: Option<String>,
+    },
+    /// The provider's discovery document and keys were read now: its issuer
+    /// and how many signing keys it publishes.
+    ProviderChecked {
+        issuer: String,
+        keys: usize,
+    },
+    /// What an LDAP directory said about a person just now.
+    DirectoryChecked {
+        found: Box<DirectoryFound>,
+    },
+    /// A one-time link invitation and the Unix time it stops working.
+    LinkInvitation {
+        url: String,
         expires: u64,
     },
     /// The password was right and a second factor is due.
@@ -1511,8 +3482,17 @@ pub enum Response {
         /// Why this server takes no changes now, which every page says, as
         /// on a replica; none when it takes them.
         read_only: Option<String>,
+        /// The admin's notifications they have neither seen nor archived,
+        /// and the number of their newest; 0 when they have none.
+        unread: usize,
+        newest: u64,
     },
     Done,
+    /// An app was saved; `secret` is its new client secret when it got one,
+    /// which nothing shows again.
+    OidcSaved {
+        secret: Option<ShownToken>,
+    },
     /// A new TOTP secret and the URI an authenticator reads from a QR code.
     TotpSecret {
         secret: String,
@@ -1523,6 +3503,21 @@ pub enum Response {
     Server {
         server: Status,
     },
+    Attention {
+        /// The problems, the most pressing first, each an owner's only
+        /// when the admin is an owner.
+        concerns: Vec<crate::attention::Concern>,
+        /// Saved settings that wait for ocserv's restart or the next
+        /// container start, and whether ocserv restarts from the panel, on
+        /// a plain host.
+        waiting: usize,
+        restart: bool,
+    },
+    Notifications {
+        /// Newest first.
+        notifications: Vec<crate::notifications::Listed>,
+        unread: usize,
+    },
     Sessions {
         sessions: Vec<VpnSession>,
         /// The countries of the addresses the sessions come from, or why
@@ -1531,6 +3526,9 @@ pub enum Response {
     },
     VpnUsers {
         users: Vec<VpnUser>,
+        /// The users no enabled allow rule of the applied firewall policy
+        /// takes traffic from.
+        uncovered: Vec<String>,
         /// Whether the VPN asks every user for a code after the password,
         /// so that a user without an authenticator key cannot sign in.
         codes: bool,
@@ -1555,6 +3553,31 @@ pub enum Response {
         emails: BTreeMap<String, Vec<String>>,
         /// The users whose setup link still works, each with when it stops.
         links: BTreeMap<String, u64>,
+        /// Each user's linked provider accounts, by name; a user with none
+        /// is left out.
+        identities: BTreeMap<String, Vec<crate::identities::LinkedIdentity>>,
+        /// The ID of the provider whose groups set each user's VPN groups,
+        /// by name.
+        groups_from: BTreeMap<String, String>,
+        /// Every identity provider, by ID with its name, to name linked
+        /// accounts.
+        providers: Vec<ProviderButton>,
+        /// Every LDAP directory, by ID with its name, to name linked
+        /// accounts.
+        directories: Vec<DirectoryButton>,
+        /// Whether a provider or a directory, or Cloudflare Access in front
+        /// of the portal, signs VPN users in to the portal, so the page
+        /// offers link invitations.
+        invitations: bool,
+        /// The SCIM directory that provides or provided each user, by name;
+        /// a user no directory provided is left out.
+        scim_sources: BTreeMap<String, crate::scimdirs::Source>,
+    },
+    /// The users a change to several of them changed, and those it refused
+    /// with why.
+    UsersChanged {
+        changed: Vec<String>,
+        refused: Vec<(String, String)>,
     },
     History {
         /// Seconds between samples.
@@ -1608,6 +3631,12 @@ pub enum Response {
         records: Vec<Record>,
         /// The `before` that requests the next older page, if there is one.
         older: Option<u64>,
+        /// The count and the menus, when asked for.
+        survey: Option<crate::audit::Survey>,
+        /// Why the filter's pattern could not be read, which leaves the page
+        /// empty.
+        #[serde(default)]
+        refused: Option<String>,
     },
     Admins {
         admins: Vec<AdminSummary>,
@@ -1616,6 +3645,34 @@ pub enum Response {
     },
     Certificates {
         certificates: Vec<CertificateEntry>,
+        exchange: KeyExchange,
+        /// The key a new CA of VPN users' certificates is made on, graded.
+        new_ca_key: Graded,
+        /// While a replacement of that CA waits, who has a certificate from
+        /// it yet.
+        ca_move: Option<CaMove>,
+        /// The failover CA, on a server in a cluster.
+        failover_ca: Option<FailoverCaView>,
+        /// The key a new VPN server key is made on, graded, while the
+        /// image's server certificate is its own and no new key waits.
+        new_server_key: Option<Graded>,
+        /// The kinds of key an owner may make a CA replacing the image's on,
+        /// the classical one first, while the image has its CA's key and
+        /// no replacement waits; none otherwise.
+        new_image_ca_kinds: Vec<KeyType>,
+        /// While a CA waits to replace the image's, the VPN users no kit or
+        /// portal page has given it yet.
+        image_ca_left: Vec<String>,
+        /// The key a new panel key is made on, graded, while the image made
+        /// the panel's certificate and has its CA's key.
+        new_panel_key: Option<Graded>,
+    },
+    /// The VPN users emailed a link to their new key file, those whose email
+    /// could not be sent, and those left out for having no email address.
+    KeyFileLinks {
+        sent: Vec<String>,
+        failed: Vec<String>,
+        without_address: Vec<String>,
     },
     /// The VPN users' client certificates, newest first, the days a new one
     /// is valid, and on a plain host the lines ocserv.conf needs to sign
@@ -1674,6 +3731,9 @@ pub enum Response {
         readable: bool,
         /// The groups offered at sign-in.
         sign_in: SignInOffer,
+        /// The groups no enabled allow rule of the applied firewall policy
+        /// takes traffic from.
+        uncovered: Vec<String>,
     },
     Overrides {
         /// The settings in the user's or group's own file; none when it has
@@ -1771,9 +3831,99 @@ pub enum Response {
         name: String,
         token: ShownToken,
     },
+    /// The REST API tokens the session's admin sees.
+    ApiTokens {
+        view: ApiTokensView,
+    },
+    /// A REST API token was made. It is shown only now: the helper keeps
+    /// its digest.
+    ApiTokenAdded {
+        id: u64,
+        name: String,
+        token: ShownToken,
+    },
+    /// The answer to a REST API request: the HTTP status code, the JSON
+    /// body, none for an empty one, whether the body is a problem detail
+    /// (RFC 9457), and the headers it goes out with, such as the bearer
+    /// challenge a refused token gets (RFC 6750).
+    Api {
+        code: u16,
+        body: Option<serde_json::Value>,
+        problem: bool,
+        headers: Vec<(String, String)>,
+    },
+    /// An upload began receiving an app image under `id`.
+    AppImageBegun {
+        id: String,
+    },
+    /// An uploaded app image was kept under the name `file`.
+    AppImage {
+        file: String,
+    },
+    /// A piece of an uploaded app image, base64-encoded, with the image's
+    /// Content-Type and its whole size in bytes.
+    Image {
+        media_type: String,
+        size: u64,
+        bytes: String,
+    },
+    /// The web apps, in name order, with the VPN users and groups an app can
+    /// name, and whether the user portal is on to open them.
+    WebApps {
+        apps: Vec<WebAppView>,
+        /// The SSH hosts the portal opens terminals to.
+        ssh_hosts: Vec<SshHostView>,
+        /// The VNC desktops the portal opens.
+        vnc_desktops: Vec<VncDesktopView>,
+        /// The RDP desktops the portal opens.
+        rdp_desktops: Vec<RdpDesktopView>,
+        /// The apps that sign users in through the portal, and the portal
+        /// as their provider.
+        sso_apps: Vec<OidcClientView>,
+        sso: OidcProviderView,
+        users: Vec<String>,
+        groups: Vec<String>,
+        portal: bool,
+        /// The view the session's admin chose for the page, else Details.
+        view: View,
+    },
+    /// Who of the users and groups each web app names cannot open it now,
+    /// and the changes of the firewall draft not yet applied.
+    WebAppsAccess {
+        apps: Vec<AppAccess>,
+        changes: Vec<String>,
+    },
     /// What the Settings page's Intrusion detection tab shows.
     Intrusions {
         view: IntrusionsView,
+    },
+    /// What the Settings page's Dynamic DNS tab shows.
+    DynamicDns {
+        view: DynamicDnsView,
+    },
+    /// Whether a SCIM token names a directory.
+    ScimTokenValid {
+        valid: bool,
+    },
+    /// A SCIM reply: the HTTP status code and the JSON body, empty for
+    /// none.
+    Scim {
+        code: u16,
+        body: String,
+    },
+    /// What the Identity providers page's Directories section shows.
+    ScimDirectories {
+        view: ScimDirectoriesView,
+    },
+    /// What the Log streaming page shows.
+    LogStreaming {
+        view: LogStreamingView,
+    },
+    /// A SCIM directory's new token, after the directory was added or given
+    /// a new one. It is shown only now: the helper keeps its digest.
+    ScimTokenShown {
+        name: String,
+        token: ShownToken,
     },
     /// What the Settings page's Backups tab shows.
     Backups {
@@ -1847,7 +3997,7 @@ pub struct ClusterView {
     pub refusing: Option<String>,
     /// What is under way about the primary's role, in words.
     pub underway: Option<String>,
-    /// Unix time since which this replica has held every change its
+    /// Unix time since which this replica has had every change its
     /// primary made.
     pub in_step_since: Option<u64>,
     /// Unix time since which this replica's primary has run another panel
@@ -1860,6 +4010,32 @@ pub struct ClusterView {
     /// The folders of copies this server kept aside when it rejoined, newest
     /// first.
     pub kept: Vec<String>,
+    /// The replacement of the failover CA under way.
+    pub rotation: Option<RotationView>,
+}
+
+/// The failover CA as the Keys and certificates page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailoverCaView {
+    /// Whether this server is the primary, where an owner replaces it.
+    pub primary: bool,
+    /// The key a new failover CA is made on, graded.
+    pub key: Graded,
+    /// While it is replaced, where that stands, in a sentence.
+    pub replacing: Option<String>,
+}
+
+/// A replacement of the failover CA under way, as the Failover page shows
+/// it: the owner who started it and when, where it stands in a sentence,
+/// and on the primary where each member stands, by name, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotationView {
+    pub by: String,
+    pub started: u64,
+    pub summary: String,
+    pub members: Vec<(String, String)>,
 }
 
 /// One member of the cluster, as the Failover page shows it.
@@ -1891,6 +4067,159 @@ pub struct IntrusionsView {
     pub rules: Option<crate::ids::RulesState>,
     /// The muted signatures, lowest signature ID first.
     pub muted: Vec<MutedView>,
+}
+
+/// The Settings page's Dynamic DNS tab: the last check of the server's
+/// public addresses, the updater's records and the VPN's name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicDnsView {
+    /// Why this server makes no checks now, as a replica; none when it
+    /// does.
+    pub idle: Option<String>,
+    /// When the last check ran, in Unix seconds, and what it found; none
+    /// before the first.
+    pub last: Option<(u64, crate::ddns::Outcome)>,
+}
+
+/// The Identity providers page's Directories section: where directories
+/// send users and groups, each directory with what it pushed, and the
+/// pushed users that wait for an owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScimDirectoriesView {
+    /// The SCIM base URL on the user portal; none while the portal is off.
+    pub base_url: Option<String>,
+    pub directories: Vec<ScimDirectoryView>,
+    pub waiting: Vec<ScimWaitingView>,
+    pub refused: Vec<ScimRefusedView>,
+    /// The VPN groups there are, for the mappings.
+    pub vpn_groups: Vec<String>,
+    /// The identity providers that read groups through Google's Admin SDK
+    /// and are not pulled yet, by ID with their names.
+    pub google_providers: Vec<(String, String)>,
+    /// The minutes between pulls, or why the setting cannot be used.
+    pub pull_minutes: Result<u64, String>,
+}
+
+/// A takeover an owner refused, as the Identity providers page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScimRefusedView {
+    pub directory_id: u64,
+    pub directory: String,
+    pub user: String,
+    /// The owner who refused it, and when, in Unix seconds.
+    pub by: String,
+    pub at: u64,
+}
+
+/// A SCIM directory as the Identity providers page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScimDirectoryView {
+    pub id: u64,
+    pub name: String,
+    /// The owner who added it, and when, in Unix seconds.
+    pub by: String,
+    pub created: u64,
+    pub clash: crate::scimdirs::Clash,
+    pub mappings: Vec<crate::scimdirs::Mapping>,
+    pub users: Vec<ScimUserView>,
+    /// The groups it pushed, by displayName, with how many users each
+    /// lists.
+    pub groups: Vec<(String, usize)>,
+    /// What the panel pulls, for a directory it pulls from Google
+    /// Workspace; none for one that pushes over SCIM.
+    pub pull: Option<PullView>,
+}
+
+/// A Google Workspace pull as the Identity providers page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullView {
+    /// The identity provider's name, or its ID once it is gone.
+    pub provider: String,
+    /// The Google groups its mappings give VPN groups.
+    pub groups: Vec<String>,
+    /// The last pull since the helper started.
+    pub last: Option<PullPass>,
+}
+
+/// A Google Workspace pull's pass: when, in Unix seconds, how many people
+/// it found or why it failed, and why it could not tell who is suspended,
+/// when it could not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullPass {
+    pub at: u64,
+    pub outcome: Result<usize, String>,
+    pub unchecked: Option<String>,
+}
+
+/// What the Log streaming page shows: the destinations, why this server
+/// sends nothing itself when it does not, and why events could not be
+/// queued when the last try failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogStreamingView {
+    pub destinations: Vec<LogDestinationView>,
+    pub elsewhere: Option<String>,
+    pub failure: Option<String>,
+}
+
+/// A log streaming destination as the page shows it, without its token or
+/// client key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogDestinationView {
+    pub id: u32,
+    pub summary: String,
+    pub target: crate::siemdests::Target,
+    pub kinds: BTreeSet<crate::siem::Kind>,
+    /// The end of its token, when it has one.
+    pub token: Option<String>,
+    pub ca: Option<String>,
+    /// The client certificate it presents; its key stays with the helper.
+    pub certificate: Option<String>,
+    pub by: String,
+    pub added: u64,
+    /// Whether its events travel unencrypted.
+    pub plain: bool,
+    pub stopped: Option<crate::siemdests::Stopped>,
+    /// The bytes waiting in its queue, or why they cannot be counted.
+    pub waiting: Result<u64, String>,
+    /// When the last send failed and why, until a send delivers.
+    pub failed: Option<(u64, String)>,
+    /// When a send last delivered, since the helper started.
+    pub delivered: Option<u64>,
+}
+
+/// A user a directory pushed, as the Identity providers page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScimUserView {
+    pub vpn_user: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub active: bool,
+    /// The VPN groups its mappings give it.
+    pub vpn_groups: Vec<String>,
+    /// When the directory last changed it, in Unix seconds.
+    pub modified: u64,
+}
+
+/// A pushed user that waits for an owner to approve linking it to the VPN
+/// user of the same name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScimWaitingView {
+    pub user: String,
+    pub directory: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    /// When the directory pushed it, in Unix seconds.
+    pub asked: u64,
 }
 
 /// A signature an owner muted.
@@ -2059,6 +4388,8 @@ pub struct ChannelView {
     pub unencrypted: bool,
     pub added: u64,
     pub status: ChannelStatus,
+    /// The events it takes; none until its admin first saves a choice.
+    pub events: Option<Events>,
 }
 
 /// The mail server as an owner sees it: everything but the password.
@@ -2174,7 +4505,7 @@ pub struct FirewallView {
     pub iptables: bool,
 }
 
-/// A rule as the Firewall page's form gives it: what a rule holds besides
+/// A rule as the Firewall page's form gives it: what a rule contains besides
 /// its id, author and time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

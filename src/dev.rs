@@ -8,16 +8,19 @@ use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Extension, Router};
+use data_encoding::HEXLOWER;
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
+use rcgen::{BasicConstraints, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -26,23 +29,26 @@ use crate::app::{self, App};
 use crate::assets::Assets;
 use crate::audit::Audit;
 use crate::blocklist::{AutoBlock, Blocklist};
-use crate::client::{Helper, Reply};
+use crate::check_slots::CheckSlots;
+use crate::client::{Helper, PendingReply};
 use crate::config::{Host, VpnAddress};
 use crate::events::{Event, EventLog, What};
+use crate::exclusive::Exclusive;
 use crate::history::{History, Sample};
 use crate::net::Network;
 use crate::occtl::Fake;
 use crate::password::Hasher;
+use crate::protocol::{AccessPlace, Slot};
 use crate::quota::{Allowance, Bytes, Keeper, Limit, Per, Place, Quotas, Usage, When, server_zone};
 use crate::server::{self, Peer};
-use crate::service::{self, Bootstrap, Policy, Service, Vpn};
+use crate::service::{self, Bootstrap, CertificateFile, Maker, Policy, Service, Vpn};
 use crate::sessions::Sessions;
 use crate::sites::{End, Sites};
 use crate::store::Store;
 use crate::vpnusers::{FakeUsers, VpnUser};
 use crate::{
     alert_send, clientcerts, clock, config, countries, files, firewall, geoip, kit, location,
-    passkey, server_settings,
+    passkey, pki, server_settings,
 };
 
 /// The entrypoint's record of the server settings at start, at the image's
@@ -88,6 +94,7 @@ NO_ROUTES\tstart\tdefault\t
 RESTRICT_TO_ROUTES\tstart\tdefault\tauto
 NAT\tstart\tdefault\ttrue
 CISCO_COMPAT\tstart\tdefault\ttrue
+FIPS_MODE\tstart\tdefault\tfalse
 LOG_LEVEL\tstart\tdefault\t2
 RADIUS_SERVER\tstart\tdefault\t
 RADIUS_SECRET\tstart\tdefault\t
@@ -104,6 +111,10 @@ OIDC_USER_CLAIM\tstart\tdefault\t
 OIDC_GROUPS_CLAIM\tstart\tdefault\t
 OIDC_CA_FILE\tstart\tdefault\t
 OIDC_UNREACHABLE\tstart\tdefault\tpasswords
+DDNS_PROVIDER\treload\tdefault\t
+DDNS_NAME\treload\tdefault\t
+DDNS_TOKEN\treload\tdefault\t
+DDNS_ZONE_ID\treload\tdefault\t
 METRICS_PORT\tstart\tdefault\t
 METRICS_NETWORKS\tstart\tdefault\t
 METRICS_PER_USER\treload\tdefault\tfalse
@@ -120,6 +131,14 @@ QUOTA_COUNTS\treload\tdefault\tboth
 QUOTA_WARN_PERCENT\treload\tdefault\t80
 ONBOARDING_LINK_HOURS\treload\tdefault\t72
 ONBOARDING_EMAIL_KIT\treload\tdefault\tfalse
+GOOGLE_PULL_MINUTES\treload\tdefault\t15
+PORTAL_CONNECTIONS_KEEP_ALIVE\treload\tdefault\tfalse
+OIDC_KEY_ROTATION_DAYS\treload\tdefault\t90
+PORTAL_APPS_VIEW\treload\tdefault\ticons
+PORTAL_APPS_ICONS\treload\tdefault\ttrue
+PORTAL_APPS_LIST\treload\tdefault\ttrue
+PORTAL_APPS_DETAILS\treload\tdefault\ttrue
+PORTAL_APPS_PANELS\treload\tdefault\ttrue
 ";
 
 /// A configuration like the one the entrypoint builds from the defaults;
@@ -322,7 +341,7 @@ fn sample_intrusions(dir: &std::path::Path, now: u64) -> Result<PathBuf, String>
 /// first rule from the Sites page, and a logged night-time deny for the lab
 /// ahead of the rest, as rule 5, applied by admin.
 /// The CrowdSec card's sample: settings saved with a machine login, a
-/// startup pull of five bans, one a range holding another's address, and a
+/// startup pull of five bans, one a range containing another's address, and a
 /// block it reported two minutes ago.
 fn sample_crowdsec(dir: &std::path::Path, now: u64) -> Result<crate::crowdsec::Bouncer, String> {
     use crate::crowdsec::{Bouncer, Decision, Fields, Form, Job, Pulled, Report, Reported};
@@ -746,31 +765,131 @@ fn sample_events(now: u64) -> Vec<Event> {
     events
 }
 
-/// The dev server's stand-in for sending, which reaches nothing: ntfy, the
-/// webhook and email count as sent, email without a mail server fails as
-/// the real sender fails, and Telegram is refused, so the Alerts page shows
-/// each state.
-fn dev_send(delivery: &Delivery) -> Result<(), String> {
+/// The dev server's stand-in for sending, which reaches nothing: ntfy,
+/// Teams, Gotify, Matrix and email count as sent, email without a mail
+/// server fails as the real sender fails, Telegram fails, Pushover refuses
+/// as it does an unknown user key, and the webhook answers as a
+/// rate-limited service does, so the Alerts page shows each state.
+fn dev_send(delivery: &Delivery) -> Tried {
     match &delivery.target {
         Target::Email { .. } if delivery.mail.is_none() => {
             alert_send::send(delivery, &Host::Name("localhost".to_owned()))
         }
-        Target::Telegram { .. } => Err("Telegram replied with status 401: Unauthorized".to_owned()),
-        Target::Ntfy { .. } | Target::Webhook { .. } | Target::Email { .. } => Ok(()),
+        Target::Telegram { .. } => {
+            Tried::Failed("Telegram replied with status 502: Bad Gateway".to_owned())
+        }
+        Target::Pushover { .. } => Tried::Refused(
+            "Pushover replied with status 400: user identifier is invalid".to_owned(),
+        ),
+        Target::Webhook { .. } => Tried::Limited {
+            after: 300,
+            why: "the webhook replied with status 429: You are being rate limited.".to_owned(),
+        },
+        Target::Ntfy { .. }
+        | Target::Teams { .. }
+        | Target::Gotify { .. }
+        | Target::Matrix { .. }
+        | Target::Email { .. } => Tried::Sent,
+    }
+}
+
+/// Whether `OCPANEL_DEV_SEND=real` asks the dev server to send alerts and
+/// join Matrix rooms for real, as a live check of the channels against
+/// servers of its own needs; unset, the stand-ins reach nothing.
+fn sends_for_real() -> Result<bool, String> {
+    match std::env::var("OCPANEL_DEV_SEND") {
+        Ok(chosen) if chosen == "real" => Ok(true),
+        Ok(other) => Err(format!(
+            "OCPANEL_DEV_SEND is '{other}', and takes only 'real'"
+        )),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(format!("OCPANEL_DEV_SEND: {error}")),
+    }
+}
+
+/// The dev server's stand-in for joining a Matrix room, which reaches no
+/// homeserver: a room ID answers as itself, and an alias as one room's ID.
+fn dev_join_matrix(_server: &str, room: &str, _token: &str, _now: u64) -> Result<String, String> {
+    match room.starts_with('!') {
+        true => Ok(room.to_owned()),
+        false => Ok("!QxVtZqkjsNbYmLpRwd:example.org".to_owned()),
     }
 }
 
 /// The dev server's stand-in for sending a setup link's email, which prints
-/// it to the server's output instead, so its link can be followed.
+/// it and the names of the files attached to it to the server's output instead,
+/// so its link can be followed.
 fn dev_mail(
     _server: &crate::alerts::MailServer,
     address: &str,
     subject: &str,
     text: &str,
+    attached: &[crate::alert_send::Attached],
     _hello: &Host,
 ) -> Result<(), String> {
     println!("dev-server: email to {address}, \"{subject}\":\n{text}");
+    for file in attached {
+        println!(
+            "dev-server: attached {}, {}, {} bytes",
+            file.name,
+            file.media_type,
+            file.bytes.len()
+        );
+    }
     Ok(())
+}
+
+/// The dev admin's notifications: an alert of four topics, the older two
+/// seen, so the bell, its toasts and the Notifications page have samples.
+fn sample_notifications(
+    dir: &Path,
+    now: u64,
+) -> Result<crate::notifications::Notifications, String> {
+    use crate::notifications::{self, Notifications, What};
+    let mut sample = Notifications::open(
+        &dir.join(notifications::FILE),
+        &dir.join(notifications::MARKS_FILE),
+        now,
+    )?;
+    if !sample.of("admin", now, None).is_empty() {
+        return Ok(sample);
+    }
+    let admin = std::collections::BTreeSet::from(["admin".to_owned()]);
+    for (ago, topic, text) in [
+        (
+            7200,
+            Topic::Blocks,
+            "Blocked 47.92.18.36/32 (China) at the firewall for 1 day: banned 3 times within 1 day",
+        ),
+        (
+            3600,
+            Topic::SignIns,
+            "admin signed in to the panel from 203.0.113.9 (Sweden), outside the trusted \
+             networks, with a password and an authenticator code",
+        ),
+        (
+            1800,
+            Topic::Quotas,
+            "riley has used 18.4 GB of 20 GB a month, from the group staff, more than 90%",
+        ),
+        (
+            600,
+            Topic::Intrusions,
+            "ET SCAN Suspicious inbound to MSSQL port 1433 from 198.51.100.23 to \
+             192.168.255.12:1433",
+        ),
+    ] {
+        sample.add(
+            now - ago,
+            What::Alert {
+                topic,
+                text: text.to_owned(),
+            },
+            admin.clone(),
+        )?;
+    }
+    sample.see("admin", 2)?;
+    Ok(sample)
 }
 
 /// The dev admin's alerts: a channel of each kind, and a few messages gone
@@ -787,14 +906,56 @@ fn sample_alerts(dir: &Path, now: u64, wake: Sender<()>) -> Result<Alerts, Strin
     )?;
     alerts.set_topics("admin", BTreeSet::from([Topic::Blocks, Topic::SignIns]))?;
     let added = now - 2 * 86_400;
+    let events = || alerts::Events::defaults(true);
     let ntfy = alerts::ntfy("", "openconnect-alerts-7f3k9q2m", "")?;
-    alerts.add("admin", ntfy, added)??;
+    alerts.add("admin", ntfy, events(), added)??;
     let bot = alerts::telegram("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", "123456789")?;
-    alerts.add("admin", bot, added + 60)??;
-    let hook = alerts::webhook("http://192.168.1.20:8123/api/webhook/openconnect-k2v9q")?;
-    alerts.add("admin", hook, added + 120)??;
-    alerts.add("admin", alerts::email("admin@example.com")?, added + 180)??;
+    alerts.add("admin", bot, events(), added + 60)??;
+    let hook = alerts::webhook(
+        "http://192.168.1.20:8123/api/webhook/openconnect-k2v9q",
+        "",
+        "whsec_7Hc2mQx9Lr4Vt8Np",
+    )?;
+    alerts.add("admin", hook, events(), added + 120)??;
+    let mail = alerts::email("admin@example.com")?;
+    alerts.add("admin", mail, alerts::Events::default(), added + 180)??;
+    let push = alerts::pushover(
+        "uQiRzpo4DXghDmr9QzzfQu27cmVRsG",
+        "azGDORePK8gMaC0QOYAMyEEuzJnyUi",
+        "0",
+    )?;
+    alerts.add("admin", push, events(), added + 240)??;
+    let room = alerts::matrix_room(
+        "https://matrix.example.org",
+        "#vpn-alerts:example.org",
+        "syt_YWRtaW4_dEvToKeNsTaNdInGq_0x1Zc9",
+    )?
+    .joined("!QxVtZqkjsNbYmLpRwd:example.org")?;
+    alerts.add("admin", room, events(), added + 300)??;
     let first = now - 1800;
+    let started = crate::event_text::live(
+        &Event {
+            time: first + 30,
+            what: What::Connected {
+                user: "alex".to_owned(),
+                group: Some("staff".to_owned()),
+                session: Some(41),
+                from: Some(ALEX_FROM.to_owned()),
+                vpn_ipv4: Some("10.10.0.5".to_owned()),
+                vpn_ipv6: None,
+                client: None,
+                method: Some("plain".to_owned()),
+                device: None,
+            },
+        },
+        None,
+        &|_address| " (Sweden)".to_owned(),
+    )?;
+    alerts.raise_event(
+        alerts::Taken::Live(crate::events::Live::Connected),
+        &started,
+        &|_admin| true,
+    );
     alerts.raise(
         first,
         Topic::Blocks,
@@ -814,11 +975,7 @@ fn sample_alerts(dir: &Path, now: u64, wake: Sender<()>) -> Result<Alerts, Strin
     );
     for at in [first + 20, first + 80, first + 620] {
         for delivery in alerts.take_due(at) {
-            let tried = match dev_send(&delivery) {
-                Ok(()) => Tried::Sent,
-                Err(error) => Tried::Failed(error),
-            };
-            alerts.finish(at + 2, delivery.channel, tried);
+            alerts.finish(at + 2, delivery.channel, dev_send(&delivery));
         }
     }
     Ok(alerts)
@@ -924,8 +1081,8 @@ fn sample_failover(dir: &Path, now: u64) -> Result<Option<service::Failover>, St
         })
     };
     let days = |count: u64| now - count * 86_400;
-    let (name, cluster, heard) = match chosen.as_str() {
-        "primary" | "primary-other-version" => {
+    let (name, mut cluster, heard) = match chosen.as_str() {
+        "primary" | "primary-other-version" | "primary-replacing" => {
             let mut founded = Cluster::found(
                 dir,
                 "vpn1",
@@ -970,15 +1127,38 @@ fn sample_failover(dir: &Path, now: u64) -> Result<Option<service::Failover>, St
         }
         other => {
             return Err(format!(
-                "OCPANEL_DEV_FAILOVER is primary, replica, primary-other-version or \
-                 replica-other-version, not '{other}'"
+                "OCPANEL_DEV_FAILOVER is primary, replica, primary-other-version, \
+                 replica-other-version or primary-replacing, not '{other}'"
             ));
         }
     };
+    let replacing = chosen == "primary-replacing";
+    if replacing {
+        use cluster::Certificates;
+        let (ca, ca_key) = cluster::Fake.authority()?;
+        cluster.start_rotation(ca, &ca_key, "alex", now - 120)?;
+        if let Some(rotation) = cluster.rotation.as_mut() {
+            for (name, certificate) in [("vpn1", fixtures::alpha()), ("vpn2", fixtures::beta())] {
+                let issued = crate::failover::Issued {
+                    certificate: certificate.to_owned(),
+                    fingerprint: crate::peer::fingerprint_of(certificate)?,
+                };
+                rotation.issued.insert(name.to_owned(), issued);
+            }
+        }
+        cluster.save_rotation()?;
+    }
     let replica = !cluster.is_primary();
     let mut membership = service::Membership::new(cluster)?;
     for (member, at) in heard {
         membership.heard.insert(member.to_owned(), at);
+    }
+    if replacing {
+        let switched = crate::failover::Progress {
+            switched: true,
+            ..crate::failover::Progress::default()
+        };
+        membership.progress.insert("vpn1".to_owned(), switched);
     }
     let other_version = chosen.ends_with("-other-version");
     if replica {
@@ -1000,12 +1180,12 @@ fn sample_failover(dir: &Path, now: u64) -> Result<Option<service::Failover>, St
         port: crate::peer::DEFAULT_PORT,
         host: None,
         data_dir: dir.to_owned(),
-        places: crate::replication::Places {
-            config_dir: dir.to_owned(),
-            data_dir: dir.to_owned(),
-            passwd_file: dir.join("ocpasswd"),
-            otp_file: dir.join("users.oath"),
-        },
+        places: crate::replication::Places::in_config_dir(
+            dir.to_owned(),
+            dir.to_owned(),
+            dir.join("ocpasswd"),
+            dir.join("users.oath"),
+        ),
         certificates: Box::new(cluster::Fake),
         started: now,
         timings: crate::failover::Timings::DEFAULT,
@@ -1015,6 +1195,81 @@ fn sample_failover(dir: &Path, now: u64) -> Result<Option<service::Failover>, St
 
 /// The dev server's directory: one no earlier run used, made at start in the
 /// system's temporary directory and removed when the server stops.
+/// The admin and the VPN user a public demo's sign-in pages name, each with
+/// their password.
+pub const DEMO_ADMIN: (&str, &str) = ("admin", "ocpanel-demo");
+pub const DEMO_VPN_USER: (&str, &str) = ("sam", "sam-password");
+
+/// Where an instance's pages are reached.
+pub enum Reach {
+    /// `ocpanel dev-server`'s plain HTTP at localhost: the panel at `port`,
+    /// the portal at the port after it, and the portal's web apps at the
+    /// port after that.
+    Local { port: u16 },
+    /// `ocpanel demo-server`'s HTTPS behind a TLS proxy, at the host names
+    /// `panel` and `portal`.
+    Public { panel: String, portal: String },
+}
+
+impl Reach {
+    /// The panel's port as its pages name it.
+    fn port(&self) -> u16 {
+        match self {
+            Reach::Local { port } => *port,
+            Reach::Public { .. } => 443,
+        }
+    }
+
+    /// The panel's host, without a port.
+    fn host(&self) -> String {
+        match self {
+            Reach::Local { .. } => "localhost".to_owned(),
+            Reach::Public { panel, .. } => panel.clone(),
+        }
+    }
+
+    /// The panel's origin, such as `http://localhost:8090`.
+    fn panel_origin(&self) -> String {
+        match self {
+            Reach::Local { port } => format!("http://localhost:{port}"),
+            Reach::Public { panel, .. } => format!("https://{panel}"),
+        }
+    }
+
+    /// The portal's origin; none at localhost when no port follows the
+    /// panel's.
+    fn portal_origin(&self) -> Option<String> {
+        match self {
+            Reach::Local { port } => port
+                .checked_add(1)
+                .map(|portal| format!("http://localhost:{portal}")),
+            Reach::Public { portal, .. } => Some(format!("https://{portal}")),
+        }
+    }
+
+    /// The portal's web apps' origin: two ports past the panel's at
+    /// localhost, and none for a public demo, which serves no web app.
+    fn apps_origin(&self) -> Option<String> {
+        match self {
+            Reach::Local { port } => port
+                .checked_add(2)
+                .map(|apps| format!("http://localhost:{apps}")),
+            Reach::Public { .. } => None,
+        }
+    }
+}
+
+/// One server's pages over sample data, and the folder that contains the data,
+/// removed with it.
+pub struct Instance {
+    pub panel: Router,
+    pub portal: Router,
+    pub apps: Router,
+    /// What the portal's pages know, for the back-channel logout sender.
+    pub portal_app: App,
+    _dir: DevDir,
+}
+
 struct DevDir {
     path: PathBuf,
 }
@@ -1058,15 +1313,342 @@ fn serve(port: &str) -> Result<(), String> {
     let port: u16 = port
         .parse()
         .map_err(|error| format!("'{port}' is not a port: {error}"))?;
-    // `OCPANEL_DEV_HOST` runs the panel as on a plain host: the Settings
-    // page edits the sample ocserv.conf in place, a restart succeeds without
-    // restarting anything, and no image version is named.
-    let plain_host = std::env::var_os("OCPANEL_DEV_HOST").is_some();
-    // The image version the sidebar, failover's messages and backups name.
-    crate::peer::set_image_version(match plain_host {
-        true => "",
-        false => "3.0.0",
-    })?;
+    set_image_version()?;
+    let instance = instance(&Reach::Local { port })?;
+    let portal_port = port
+        .checked_add(1)
+        .ok_or("the user portal needs the port after the panel's, and there is none")?;
+    let apps_port = port
+        .checked_add(2)
+        .ok_or("the web apps need the port two after the panel's, and there is none")?;
+    let (stop, mut stopped) = tokio::sync::mpsc::channel::<()>(1);
+    let panel = instance.panel.clone().route(
+        "/dev/stop",
+        post(move || {
+            let stop = stop.clone();
+            async move {
+                match stop.try_send(()) {
+                    Ok(()) => (StatusCode::ACCEPTED, "stopping\n".to_owned()),
+                    Err(error) => (
+                        StatusCode::CONFLICT,
+                        format!("the dev server is stopping already: {error}\n"),
+                    ),
+                }
+            }
+        }),
+    );
+    let portal = instance.portal.clone();
+    let apps = instance.apps.clone();
+    let portal_app = instance.portal_app.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("the runtime could not start: {error}"))?;
+    runtime.block_on(async move {
+        let panel_listener = bind_local(port).await?;
+        let portal_listener = bind_local(portal_port).await?;
+        let apps_listener = bind_local(apps_port).await?;
+        println!("dev-server: http://localhost:{port}/");
+        println!("dev-server: user portal at http://localhost:{portal_port}/");
+        println!("dev-server: the portal's web apps at http://localhost:{apps_port}/apps/");
+        let mut servers = JoinSet::new();
+        servers.spawn(serve_plain(panel_listener, panel));
+        servers.spawn(serve_plain(portal_listener, portal));
+        servers.spawn(serve_plain(apps_listener, apps));
+        tokio::spawn(app::backchannel::run(portal_app));
+        tokio::spawn(async {
+            if let Err(error) = crate::fanout::follow(app::act_on).await {
+                eprintln!(
+                    "ocpanel dev-server: sign-outs reach terminals at their next check: {error}"
+                );
+            }
+        });
+        servers.spawn(async move {
+            match stopped.recv().await {
+                Some(()) => println!("dev-server: stopping, as a POST to /dev/stop asked"),
+                None => println!("dev-server: stopping"),
+            }
+        });
+        servers.spawn(async {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => println!("dev-server: stopping on Ctrl+C"),
+                Err(error) => {
+                    eprintln!(
+                        "ocpanel dev-server: Ctrl+C cannot be caught, so stop the server with a \
+                         POST to /dev/stop: {error}"
+                    );
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        match servers.join_next().await {
+            Some(Ok(())) | None => Ok(()),
+            Some(Err(error)) => Err(format!("a server stopped: {error}")),
+        }
+    })
+}
+
+/// Whether `OCPANEL_DEV_HOST` runs the panel as on a plain host: the
+/// Settings page edits the sample ocserv.conf in place, a restart succeeds
+/// without restarting anything, and no image version is named.
+fn plain_host() -> bool {
+    std::env::var_os("OCPANEL_DEV_HOST").is_some()
+}
+
+/// The minutes without use that end a panel or portal session: those
+/// `OCPANEL_DEV_IDLE_MINUTES` names, from 1 to 1440 as for
+/// PANEL_SESSION_IDLE_MINUTES, or 30 when it is unset.
+fn idle_minutes() -> Result<u64, String> {
+    let text = match std::env::var("OCPANEL_DEV_IDLE_MINUTES") {
+        Ok(text) => text,
+        Err(std::env::VarError::NotPresent) => return Ok(30),
+        Err(error) => return Err(format!("OCPANEL_DEV_IDLE_MINUTES: {error}")),
+    };
+    match text.trim().parse::<u64>() {
+        Ok(minutes) if (1..=1440).contains(&minutes) => Ok(minutes),
+        Ok(minutes) => Err(format!(
+            "OCPANEL_DEV_IDLE_MINUTES: {minutes} is not from 1 to 1440"
+        )),
+        Err(error) => Err(format!("OCPANEL_DEV_IDLE_MINUTES: '{text}': {error}")),
+    }
+}
+
+/// Whether `OCPANEL_DEV_CA_REPLACING` starts the panel with a replacement of
+/// the VPN users' CA that ocserv trusts already, so the old one can retire.
+fn ca_replacing() -> bool {
+    std::env::var_os("OCPANEL_DEV_CA_REPLACING").is_some()
+}
+
+/// Sets the image version the sidebar, failover's messages and backups
+/// name, once for the process and before the first instance: none on a
+/// plain host, else OCPANEL_DEV_IMAGE_VERSION, or 3.0.0 when that is unset.
+pub fn set_image_version() -> Result<(), String> {
+    if plain_host() {
+        return crate::peer::set_image_version("");
+    }
+    match std::env::var("OCPANEL_DEV_IMAGE_VERSION") {
+        Ok(version) => crate::peer::set_image_version(&version),
+        Err(std::env::VarError::NotPresent) => crate::peer::set_image_version("3.0.0"),
+        Err(error) => Err(format!("OCPANEL_DEV_IMAGE_VERSION: {error}")),
+    }
+}
+
+/// A CA named `name` with a new key of kind `kind`, valid for ten years from
+/// `from`: its certificate in PEM, and its key.
+fn sample_ca(name: &str, kind: config::KeyType, from: u64) -> Result<(String, KeyPair), String> {
+    let key = pki::new_key(kind)?;
+    let mut params = pki::issued(pki::params(Vec::new())?)?;
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.not_before = pki::at(from)?;
+    params.not_after = pki::at(from + 3650 * 86_400)?;
+    let certificate = params
+        .self_signed(&key)
+        .map_err(|error| format!("the sample CA {name}: {error}"))?;
+    Ok((certificate.pem(), key))
+}
+
+/// A certificate for `name`, and for the host names `dns_names`, with a new
+/// key of kind `kind`, from `issuer`, valid from `from` for `days` days; in
+/// PEM.
+fn sample_signed(
+    name: &str,
+    dns_names: Vec<String>,
+    kind: config::KeyType,
+    issuer: &Issuer<'_, &KeyPair>,
+    from: u64,
+    days: u64,
+) -> Result<String, String> {
+    let key = pki::new_key(kind)?;
+    let mut params = pki::issued(pki::params(dns_names)?)?;
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.not_before = pki::at(from)?;
+    params.not_after = pki::at(from + days * 86_400)?;
+    let certificate = params
+        .signed_by(&key, issuer)
+        .map_err(|error| format!("the sample certificate for {name}: {error}"))?;
+    Ok(certificate.pem())
+}
+
+/// A certificate the image issued for vpn.example.com on a key of kind
+/// `kind` from `issuer`, valid from `from` for 825 days, in `certificate`,
+/// with its key in `key` and the marker that records it as the image's own
+/// in `marker`.
+fn sample_issued(
+    certificate: &Path,
+    key: &Path,
+    marker: &Path,
+    kind: config::KeyType,
+    issuer: &Issuer<'_, &KeyPair>,
+    from: u64,
+) -> Result<(), String> {
+    let pair = pki::new_key(kind)?;
+    let mut params = pki::issued(pki::params(vec!["vpn.example.com".to_owned()])?)?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "vpn.example.com");
+    let expires = from + 825 * 86_400;
+    params.not_before = pki::at(from)?;
+    params.not_after = pki::at(expires)?;
+    let pem = params
+        .signed_by(&pair, issuer)
+        .map_err(|error| format!("the sample certificate {}: {error}", certificate.display()))?
+        .pem();
+    files::write_private(certificate, pem.as_bytes())?;
+    files::write_private(key, pair.serialize_pem().as_bytes())?;
+    files::write_private(
+        marker,
+        format!(
+            "cert_sha256={}\nexpires={expires}\nsubject=vpn.example.com\n",
+            HEXLOWER.encode(&Sha256::digest(pem.as_bytes()))
+        )
+        .as_bytes(),
+    )
+}
+
+/// The sample certificates the Keys and certificates page lists besides the
+/// VPN server's, and the VPN users' certificates: the image's CA and the
+/// panel's certificate on P-384, which a plain host has none of, and the CA
+/// of VPN users' certificates on P-384, which issued alex's on P-256 in a
+/// key file and sam's on P-384 from a signing request. In the image, the
+/// image's CA also issues the VPN server's certificate.
+fn sample_certificates(
+    dir: &Path,
+    plain_host: bool,
+    now: u64,
+) -> Result<(Vec<CertificateFile>, clientcerts::Records), String> {
+    use config::KeyType;
+    let mut listed = Vec::new();
+    if !plain_host {
+        let (ca, ca_key) = sample_ca("VPN CA", KeyType::P384, now - 400 * 86_400)?;
+        let issuer = Issuer::from_ca_cert_pem(&ca, &ca_key)
+            .map_err(|error| format!("the sample CA: {error}"))?;
+        files::write_readable(&dir.join("ca.pem"), ca.as_bytes())?;
+        files::write_private(&dir.join("ca-key.pem"), ca_key.serialize_pem().as_bytes())?;
+        sample_issued(
+            &dir.join("server-cert.pem"),
+            &dir.join("server-key.pem"),
+            &dir.join(".generated"),
+            KeyType::P256,
+            &issuer,
+            now - 400 * 86_400,
+        )?;
+        let tls = dir.join("tls");
+        files::create_private_dir(&tls)?;
+        sample_issued(
+            &tls.join("cert.pem"),
+            &tls.join("key.pem"),
+            &tls.join(".generated"),
+            KeyType::P384,
+            &issuer,
+            now - 400 * 86_400,
+        )?;
+        listed.push(CertificateFile {
+            slot: Slot::ImageCa,
+            path: dir.join("ca.pem"),
+            maker: Maker::Ours,
+        });
+        listed.push(CertificateFile {
+            slot: Slot::ImageCaNext,
+            path: dir.join("ca-next.pem"),
+            maker: Maker::Ours,
+        });
+        listed.push(CertificateFile {
+            slot: Slot::Panel,
+            path: tls.join("cert.pem"),
+            maker: Maker::Ours,
+        });
+    }
+    let (users_ca, users_ca_key) = sample_ca("VPN client CA", KeyType::P384, now - 400 * 86_400)?;
+    let issuer = Issuer::from_ca_cert_pem(&users_ca, &users_ca_key)
+        .map_err(|error| format!("the sample client CA: {error}"))?;
+    files::write_readable(&dir.join("client-ca.pem"), users_ca.as_bytes())?;
+    listed.push(CertificateFile {
+        slot: Slot::ClientCa,
+        path: dir.join("client-ca.pem"),
+        maker: Maker::Ours,
+    });
+    listed.push(CertificateFile {
+        slot: Slot::ClientCaNext,
+        path: dir.join("client-ca-next.pem"),
+        maker: Maker::Ours,
+    });
+    // With `OCPANEL_DEV_CA_REPLACING`, a post-quantum CA replaces it, which
+    // sam's certificate comes from.
+    let next = match ca_replacing() {
+        true => Some(sample_ca(
+            "VPN client CA",
+            KeyType::MlDsa65,
+            now - 4 * 86_400,
+        )?),
+        false => None,
+    };
+    let next_issuer = match &next {
+        Some((pem, key)) => Some(
+            Issuer::from_ca_cert_pem(pem, key)
+                .map_err(|error| format!("the sample replacing client CA: {error}"))?,
+        ),
+        None => None,
+    };
+    // The bundle ocserv.conf's ca-cert names.
+    let mut bundle = users_ca.clone();
+    if let Some((pem, _key)) = &next {
+        files::write_readable(&dir.join("client-ca-next.pem"), pem.as_bytes())?;
+        bundle.push_str(pem);
+    }
+    files::write_readable(&dir.join("client-ca-bundle.pem"), bundle.as_bytes())?;
+    let mut records = clientcerts::Records::open(&dir.join("client-certificates.json"))?;
+    for (user, groups, kind, method, cipher, days_ago) in [
+        (
+            "alex",
+            Vec::new(),
+            KeyType::P256,
+            clientcerts::Method::KeyFile,
+            Some(clientcerts::Cipher::Aes256),
+            200,
+        ),
+        (
+            "sam",
+            vec!["staff".to_owned()],
+            KeyType::P384,
+            clientcerts::Method::Request,
+            None,
+            20,
+        ),
+    ] {
+        let issued = now - days_ago * 86_400;
+        let from = match (&next_issuer, user) {
+            (Some(next), "sam") => next,
+            _ => &issuer,
+        };
+        let pem = sample_signed(user, Vec::new(), kind, from, issued, 365)?;
+        records.add(clientcerts::Issued {
+            serial: kit::certificate_serial(&pem)?,
+            user: user.to_owned(),
+            groups,
+            method,
+            cipher,
+            by: DEMO_ADMIN.0.to_owned(),
+            issued,
+            not_after: issued + 365 * 86_400,
+            revoked: None,
+            pem,
+        })?;
+    }
+    Ok((listed, records))
+}
+
+/// A new instance reached at `reach`, its data in a new temporary folder.
+pub fn instance(reach: &Reach) -> Result<Instance, String> {
+    let port = reach.port();
+    let plain_host = plain_host();
+    // CONFIG_DIR as the pages name it: the directory a real server keeps,
+    // since this server's own is a temporary folder.
+    let shown_dir = match plain_host {
+        true => "/var/lib/ocpanel",
+        false => "/config",
+    };
     let own_dir = DevDir::new()?;
     let dir = own_dir.path.clone();
     let mut store = Store::open(&dir.join("admins.json"))?;
@@ -1091,13 +1673,21 @@ fn serve(port: &str) -> Result<(), String> {
         reauth: 600,
     };
     let failover = sample_failover(&dir, clock::now()?)?;
+    let password_file = match reach {
+        Reach::Local { .. } => None,
+        Reach::Public { .. } => {
+            let path = dir.join("admin-password");
+            files::write_private(&path, DEMO_ADMIN.1.as_bytes())?;
+            Some(path)
+        }
+    };
     let created = service::bootstrap(
         &mut store,
         &mut audit,
         &hasher,
         &policy,
-        "admin",
-        None,
+        DEMO_ADMIN.0,
+        password_file.as_deref(),
         clock::now()?,
     )?;
     let replica = failover
@@ -1119,10 +1709,10 @@ fn serve(port: &str) -> Result<(), String> {
         Bootstrap::OneTime { name, password } => {
             println!("dev-server: admin '{name}', one-time password {password}");
         }
-        Bootstrap::FromFile { name } => println!("dev-server: admin '{name}' created from a file"),
+        Bootstrap::FromFile { .. } => {}
         Bootstrap::Existing => {
             return Err(format!(
-                "{} holds an admin already, though the dev server starts only in a new \
+                "{} has an admin already, though the dev server starts only in a new \
                  directory",
                 dir.display()
             ));
@@ -1143,8 +1733,20 @@ fn serve(port: &str) -> Result<(), String> {
         b"iroute = 10.10.0.0/24\niroute = 10.10.1.0/24\n",
     )?;
     files::write_private(&users_dir.join("alex"), b"iroute = 192.168.50.0/24\n")?;
+    // The image's server certificate comes from its CA in
+    // `sample_certificates`; a plain host's is a fixed sample.
     let server_cert = dir.join("server-cert.pem");
-    files::write_private(&server_cert, kit::SAMPLE_CERT.as_bytes())?;
+    if plain_host {
+        files::write_private(&server_cert, kit::SAMPLE_CERT.as_bytes())?;
+        files::write_private(
+            &dir.join(".generated"),
+            format!(
+                "cert_sha256={}\n",
+                HEXLOWER.encode(&Sha256::digest(kit::SAMPLE_CERT.as_bytes()))
+            )
+            .as_bytes(),
+        )?;
+    }
     // `OCPANEL_DEV_RADIUS` has a RADIUS server check the passwords in place
     // of the password file, as RADIUS_SIGN_IN does.
     let sample = match std::env::var_os("OCPANEL_DEV_RADIUS") {
@@ -1154,12 +1756,19 @@ fn serve(port: &str) -> Result<(), String> {
         ),
         None => SAMPLE_OCSERV_CONFIG.to_owned(),
     };
-    let config = format!(
-        "{sample}config-per-user = {}\nconfig-per-group = {}\nserver-cert = {}\n",
+    let mut config = format!(
+        "{sample}config-per-user = {}\nconfig-per-group = {}\nserver-cert = {}\nca-cert = {}\n",
         users_dir.display(),
         groups_dir.display(),
-        server_cert.display()
+        server_cert.display(),
+        dir.join("client-ca-bundle.pem").display()
     );
+    if !plain_host {
+        config.push_str(&format!(
+            "server-key = {}\n",
+            dir.join("server-key.pem").display()
+        ));
+    }
     std::fs::write(&ocserv_config, config)
         .map_err(|error| format!("{} could not be written: {error}", ocserv_config.display()))?;
     let settings_state = dir.join("panel-settings");
@@ -1211,6 +1820,7 @@ fn serve(port: &str) -> Result<(), String> {
         }),
     };
     let now = clock::now()?;
+    let (certificate_files, client_certificates) = sample_certificates(&dir, plain_host, now)?;
     let mut users = FakeUsers::sample();
     for user in &mut users.users {
         if user.name == "sam" {
@@ -1250,12 +1860,16 @@ fn serve(port: &str) -> Result<(), String> {
     let sessions = control.sessions.clone();
     let (alert_wake, alert_woken) = mpsc::channel();
     let alerts = sample_alerts(&dir, now, alert_wake)?;
+    let (panel_party, portal_party) = relying_parties(reach);
+    let portal_passkeys = portal_party.is_ok();
+    let panel_origin = reach.panel_origin();
+    let portal_origin = reach.portal_origin();
     let mut service = Service::new(
         policy,
         store,
         audit,
         hasher,
-        Sessions::new(1800, 43_200),
+        Sessions::new(idle_minutes()? * 60, 43_200),
         300,
         Vpn {
             control: Box::new(control),
@@ -1287,12 +1901,14 @@ fn serve(port: &str) -> Result<(), String> {
                 false => None,
             },
             launch_wake: None,
-            certificate_files: vec![
-                ("Certificate authority".to_owned(), server_cert.clone()),
-                ("Admin panel".to_owned(), server_cert.clone()),
-            ],
-            client_certificates: clientcerts::Records::open(&dir.join("client-certificates.json"))?,
-            authority: Box::new(clientcerts::Fake::new(now)),
+            certificate_files,
+            client_certificates,
+            authority: Box::new(clientcerts::Fake {
+                replacing: ca_replacing(),
+                files: Some(clientcerts::CaFiles::of(&dir, None)),
+                kind: config::KeyType::MlDsa65,
+                ..clientcerts::Fake::new(now)
+            }),
             client_cert_days: 365,
             local_networks: Vec::new(),
             sites,
@@ -1322,32 +1938,8 @@ fn serve(port: &str) -> Result<(), String> {
             },
             alerts,
             crowdsec: sample_crowdsec(&dir, now)?,
-            // `OCPANEL_DEV_NO_PASSKEYS` leaves the panel without passkeys, as
-            // at an IP address, so its second-factor pages offer the
-            // authenticator app alone.
-            passkeys: match std::env::var_os("OCPANEL_DEV_NO_PASSKEYS") {
-                Some(_) => Err(passkey::Unavailable::IpAddress),
-                None => passkey::local_relying_party(
-                    passkey::PANEL_NAME,
-                    port,
-                    Duration::from_secs(300),
-                ),
-            },
-            // The portal's passkeys follow the same switch, and the portal,
-            // one port above the panel, goes with OCPANEL_DEV_PORTAL_OFF.
-            portal_passkeys: match (
-                std::env::var_os("OCPANEL_DEV_NO_PASSKEYS"),
-                std::env::var_os("OCPANEL_DEV_PORTAL_OFF"),
-                port.checked_add(1),
-            ) {
-                (Some(_), _, _) => Err(passkey::Unavailable::IpAddress),
-                (None, Some(_), _) | (None, None, None) => Err(passkey::Unavailable::PortalOff),
-                (None, None, Some(portal)) => passkey::local_relying_party(
-                    passkey::PORTAL_NAME,
-                    portal,
-                    Duration::from_secs(300),
-                ),
-            },
+            passkeys: panel_party,
+            portal_passkeys: portal_party,
             locations: service::Locations {
                 environment: location::Environment::from_env(&|name: &str| std::env::var_os(name))?,
                 stored: dir.join("location-checks.json"),
@@ -1367,13 +1959,17 @@ fn serve(port: &str) -> Result<(), String> {
                         "DB-IP dbip-asn-lite-2026-11".to_owned(),
                     ]),
                 )),
-                users_page: format!("http://localhost:{port}/users"),
+                users_page: format!("{panel_origin}/users"),
             },
             failover,
             metrics_tokens: crate::metrics::Tokens::open(&dir.join("metrics-tokens.json"))?,
             read_drops: || Counter::Read {
                 packets: 37,
                 bytes: 2_220,
+            },
+            join_matrix: match sends_for_real()? {
+                true => alert_send::join_matrix,
+                false => dev_join_matrix,
             },
             read_neighbors: sample_neighbors,
             scan_engine: crate::scan::sample_engine,
@@ -1385,7 +1981,8 @@ fn serve(port: &str) -> Result<(), String> {
                     host_files: Vec::new(),
                 },
                 "vpn1".to_owned(),
-            ),
+            )
+            .shown_as(shown_dir),
             quotas: Keeper::open(Place {
                 limits: dir.join(crate::quota::FILE),
                 usage: dir.join(crate::quota::USAGE_FILE),
@@ -1401,9 +1998,7 @@ fn serve(port: &str) -> Result<(), String> {
                 // Onboarding tab allows it.
                 portal: match std::env::var_os("OCPANEL_DEV_PORTAL_OFF") {
                     Some(_) => None,
-                    None => port
-                        .checked_add(1)
-                        .map(|portal| format!("http://localhost:{portal}")),
+                    None => portal_origin.clone(),
                 },
                 hello: Host::Name("localhost".to_owned()),
                 send: dev_mail,
@@ -1413,100 +2008,246 @@ fn serve(port: &str) -> Result<(), String> {
                 kept: sample_intrusions(&dir, now)?,
                 mutes: dir.join(crate::ids::MUTES_FILE),
                 groups: crate::ids::Groups::default(),
-                events_page: format!("http://localhost:{port}/events?kind=intrusion"),
+                events_page: format!("{panel_origin}/events?kind=intrusion"),
             },
+            web_apps: crate::webapps::WebApps::open(&dir.join(crate::webapps::FILE))?,
+            ssh_hosts: crate::sshhosts::SshHosts::open(&dir.join(crate::sshhosts::FILE))?,
+            known_hosts: crate::sshhosts::KnownHosts::open(&dir.join(crate::sshhosts::KNOWN_FILE))?,
+            vnc_desktops: crate::vncdesktops::VncDesktops::open(
+                &dir.join(crate::vncdesktops::FILE),
+            )?,
+            desktop_keys: crate::vncdesktops::DesktopKeys::open(
+                &dir.join(crate::vncdesktops::KNOWN_FILE),
+            )?,
+            rdp_desktops: crate::rdpdesktops::RdpDesktops::open(
+                &dir.join(crate::rdpdesktops::FILE),
+            )?,
+            desktop_certificates: crate::rdpdesktops::DesktopCertificates::open(
+                &dir.join(crate::rdpdesktops::KNOWN_FILE),
+            )?,
+            app_images: crate::applook::Images::new(&dir),
+            oidc_keys: crate::oidckeys::SigningKeys::open(&dir.join(crate::oidckeys::FILE))?,
+            oidc_clients: crate::oidcclients::OidcClients::open(
+                &dir.join(crate::oidcclients::FILE),
+            )?,
+            oidc_subjects: crate::oidcsubjects::Subjects::open(
+                &dir.join(crate::oidcsubjects::FILE),
+            )?,
+            notifications: sample_notifications(&dir, now)?,
+            admin_views: crate::adminviews::AdminViews::open(&dir.join(crate::adminviews::FILE))?,
+            identity_providers: crate::identities::Providers::open(
+                &dir.join(crate::identities::FILE),
+            )?,
+            panel_origin: panel_origin.clone(),
+            panel_public_url: Some(panel_origin.clone()),
+            panel_host: reach.host(),
+            ddns: crate::ddns::Updater {
+                environment: std::collections::BTreeMap::new(),
+                wake: None,
+                last: None,
+            },
+            scim: crate::scimdirs::Directories::open(&dir.join(crate::scimdirs::FILE))?,
+            pull_wake: None,
+            log_destinations: crate::siemdests::Destinations::open(
+                &dir.join(crate::siemdests::FILE),
+            )?,
+            stream_wake: None,
+            api_tokens: crate::apitokens::Tokens::open(&dir.join(crate::apitokens::FILE))?,
         },
     );
     service.record_events(now, sample_events(now))?;
     service.keep_quotas(now, &sessions)?;
-    let service = Arc::new(Mutex::new(service));
-    let sender = Arc::clone(&service);
-    std::thread::Builder::new()
-        .name("alerts".to_owned())
-        .spawn(move || {
-            alert_send::keep_sending(&sender, &alert_woken, &|| Counter::Absent, &dev_send);
-        })
-        .map_err(|error| format!("the alert thread could not start: {error}"))?;
-    let helper = Helper::new(move |request| -> Reply {
+    service.notice_attention(now)?;
+    let access = match reach {
+        Reach::Local { .. } => dev_access(&mut service, &dir, now)?,
+        Reach::Public { .. } => false,
+    };
+    let views_dir = dir.join("views");
+    std::fs::create_dir_all(&views_dir)
+        .map_err(|error| format!("{}: {error}", views_dir.display()))?;
+    let history = service.history_capacity();
+    service.publish_into(crate::views::Writer::reset(&views_dir, history)?);
+    let views = Arc::new(crate::views::Reader::open(&views_dir, history)?);
+    let service = Arc::new(Exclusive::with_release(service, Service::publish));
+    match reach {
+        Reach::Local { .. } => {
+            let sender = Arc::clone(&service);
+            let real = sends_for_real()?;
+            std::thread::Builder::new()
+                .name("alerts".to_owned())
+                .spawn(move || {
+                    let real_send = |delivery: &Delivery| {
+                        alert_send::send(delivery, &Host::Name("localhost".to_owned()))
+                    };
+                    let send: &dyn Fn(&Delivery) -> Tried = match real {
+                        true => &real_send,
+                        false => &dev_send,
+                    };
+                    alert_send::keep_sending(&sender, &alert_woken, &|| Counter::Absent, send);
+                })
+                .map_err(|error| format!("the alert thread could not start: {error}"))?;
+        }
+        // A public demo sends no alert: its wake-ups are read and dropped
+        // until the instance ends.
+        Reach::Public { .. } => {
+            std::thread::Builder::new()
+                .name("alerts-unsent".to_owned())
+                .spawn(move || for _woken in alert_woken.iter() {})
+                .map_err(|error| format!("the alert thread could not start: {error}"))?;
+        }
+    }
+    let slots = Arc::new(CheckSlots::new()?);
+    let helper = Helper::new(move |request| -> PendingReply {
         let service = Arc::clone(&service);
+        let slots = Arc::clone(&slots);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || crate::service::answer(&service, request))
+            tokio::task::spawn_blocking(move || crate::service::respond(&service, &slots, request))
                 .await
                 .map_err(|error| format!("the development helper stopped: {error}"))
         })
     });
-    let portal_port = port
-        .checked_add(1)
-        .ok_or("the user portal needs the port after the panel's, and there is none")?;
     let assets = Arc::new(Assets::new());
     let app = |site: &'static str, portal_passkeys: bool| App {
         helper: helper.clone(),
         bulk: helper.clone(),
-        host: "localhost".to_owned(),
+        host: match (reach, site) {
+            (Reach::Local { .. }, _) => "localhost".to_owned(),
+            (Reach::Public { portal, .. }, "portal") => portal.clone(),
+            (Reach::Public { panel, .. }, _) => panel.clone(),
+        },
         other_hosts: Vec::new(),
         site,
-        scheme: "http",
+        scheme: match reach {
+            Reach::Local { .. } => "http",
+            Reach::Public { .. } => "https",
+        },
         assets: Arc::clone(&assets),
-        ocserv_version: "1.6.0".to_owned(),
+        ocserv_version: "1.6.1".to_owned(),
         image_version: crate::peer::image_version().to_owned(),
+        config_dir: shown_dir.to_owned(),
         instance: "vpn1".to_owned(),
         min_password_length: 12,
         portal_passkeys,
+        portal_origin: reach.portal_origin(),
+        apps_origin: reach.apps_origin(),
+        access: match (access, site) {
+            (false, _site) => None,
+            (true, "panel") => Some(AccessPlace::Panel),
+            (true, _portal_or_apps) => Some(AccessPlace::Portal),
+        },
+        views: match site {
+            "panel" => Some(Arc::clone(&views)),
+            _other => None,
+        },
     };
-    let portal_passkeys = std::env::var_os("OCPANEL_DEV_NO_PASSKEYS").is_none()
-        && std::env::var_os("OCPANEL_DEV_PORTAL_OFF").is_none();
-    let (stop, mut stopped) = tokio::sync::mpsc::channel::<()>(1);
-    let panel = app::router(app("panel", false)).route(
-        "/dev/stop",
-        post(move || {
-            let stop = stop.clone();
-            async move {
-                match stop.try_send(()) {
-                    Ok(()) => (StatusCode::ACCEPTED, "stopping\n".to_owned()),
-                    Err(error) => (
-                        StatusCode::CONFLICT,
-                        format!("the dev server is stopping already: {error}\n"),
-                    ),
-                }
-            }
-        }),
-    );
-    let portal = app::portal_router(app("portal", portal_passkeys));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("the runtime could not start: {error}"))?;
-    runtime.block_on(async move {
-        let panel_listener = bind_local(port).await?;
-        let portal_listener = bind_local(portal_port).await?;
-        println!("dev-server: http://localhost:{port}/");
-        println!("dev-server: user portal at http://localhost:{portal_port}/");
-        let mut servers = JoinSet::new();
-        servers.spawn(serve_plain(panel_listener, panel));
-        servers.spawn(serve_plain(portal_listener, portal));
-        servers.spawn(async move {
-            match stopped.recv().await {
-                Some(()) => println!("dev-server: stopping, as a POST to /dev/stop asked"),
-                None => println!("dev-server: stopping"),
-            }
-        });
-        servers.spawn(async {
-            match tokio::signal::ctrl_c().await {
-                Ok(()) => println!("dev-server: stopping on Ctrl+C"),
-                Err(error) => {
-                    eprintln!(
-                        "ocpanel dev-server: Ctrl+C cannot be caught, so stop the server with a \
-                         POST to /dev/stop: {error}"
-                    );
-                    std::future::pending::<()>().await;
-                }
-            }
-        });
-        match servers.join_next().await {
-            Some(Ok(())) | None => Ok(()),
-            Some(Err(error)) => Err(format!("a server stopped: {error}")),
-        }
+    let portal_app = app("portal", portal_passkeys);
+    Ok(Instance {
+        panel: app::router(app("panel", false)),
+        portal: app::portal_router(portal_app.clone()),
+        apps: app::apps_router(app("web apps port", false)),
+        portal_app,
+        _dir: own_dir,
     })
+}
+
+/// Cloudflare Access's team and the AUD tags of its applications on the
+/// development server.
+const DEV_ACCESS_TEAM: &str = "https://dev-team.cloudflareaccess.com";
+const DEV_PANEL_AUD: &str = "devpanel";
+const DEV_PORTAL_AUD: &str = "devportal";
+
+/// With `OCPANEL_DEV_ACCESS`, puts Cloudflare Access in front of the panel,
+/// the portal and the web apps port, with keys this server makes, and
+/// returns true. It writes tokens to access-tokens.json in `dir` for a
+/// browser to send as Cf-Access-Jwt-Assertion: for the panel and the portal,
+/// one for ida and one for ben, whose user IDs are linked to no account yet,
+/// and a service token for the panel. They stay valid for a day.
+fn dev_access(service: &mut Service, dir: &Path, now: u64) -> Result<bool, String> {
+    if std::env::var_os("OCPANEL_DEV_ACCESS").is_none() {
+        return Ok(false);
+    }
+    service.set_access(Some(config::AccessSettings {
+        team: DEV_ACCESS_TEAM.to_owned(),
+        panel_aud: Some(DEV_PANEL_AUD.to_owned()),
+        portal_aud: Some(DEV_PORTAL_AUD.to_owned()),
+        connectors: Vec::new(),
+        proxied: false,
+    }));
+    let mut keys = crate::oidckeys::SigningKeys::open(&dir.join("access-keys.json"))?;
+    keys.ensure(now, 90)?;
+    service.store_access_keys(crate::oidcclient::parse_jwks(&keys.jwks(now).to_string())?);
+    let token = |aud: &str, sub: &str, email: &str| {
+        let mut claims = serde_json::json!({
+            "aud": [aud], "exp": now + 24 * 3600, "iat": now, "nbf": now,
+            "iss": DEV_ACCESS_TEAM, "type": "app", "sub": sub, "country": "US"
+        });
+        if !email.is_empty() {
+            claims["email"] = serde_json::json!(email);
+        }
+        keys.sign(None, &claims)
+    };
+    let tokens = serde_json::json!({
+        "panel": {
+            "ida": token(DEV_PANEL_AUD, "dev-ida", "ida@example.com")?,
+            "ben": token(DEV_PANEL_AUD, "dev-ben", "ben@example.com")?,
+            "service": token(DEV_PANEL_AUD, "", "")?,
+        },
+        "portal": {
+            "ida": token(DEV_PORTAL_AUD, "dev-ida", "ida@example.com")?,
+            "ben": token(DEV_PORTAL_AUD, "dev-ben", "ben@example.com")?,
+        },
+    });
+    let path = dir.join("access-tokens.json");
+    files::write_private(&path, tokens.to_string().as_bytes())?;
+    println!(
+        "dev-server: Cloudflare Access is in front; tokens in {}",
+        path.display()
+    );
+    Ok(true)
+}
+
+/// The panel's and the portal's passkey relying parties at `reach`. At
+/// localhost, `OCPANEL_DEV_NO_PASSKEYS` leaves both without passkeys, as at
+/// an IP address, and `OCPANEL_DEV_PORTAL_OFF` turns the portal off.
+fn relying_parties(
+    reach: &Reach,
+) -> (
+    Result<passkey::RelyingParty, passkey::Unavailable>,
+    Result<passkey::RelyingParty, passkey::Unavailable>,
+) {
+    let timeout = Duration::from_secs(300);
+    match reach {
+        Reach::Local { .. } if std::env::var_os("OCPANEL_DEV_NO_PASSKEYS").is_some() => (
+            Err(passkey::Unavailable::IpAddress),
+            Err(passkey::Unavailable::IpAddress),
+        ),
+        Reach::Local { port } => (
+            passkey::local_relying_party(passkey::PANEL_NAME, *port, timeout),
+            match (
+                std::env::var_os("OCPANEL_DEV_PORTAL_OFF"),
+                port.checked_add(1),
+            ) {
+                (None, Some(portal)) => {
+                    passkey::local_relying_party(passkey::PORTAL_NAME, portal, timeout)
+                }
+                (Some(_), _) | (None, None) => Err(passkey::Unavailable::PortalOff),
+            },
+        ),
+        Reach::Public { panel, portal } => (
+            passkey::relying_party(
+                passkey::PANEL_NAME,
+                &Host::Name(panel.clone()),
+                443,
+                timeout,
+            ),
+            passkey::relying_party(
+                passkey::PORTAL_NAME,
+                &Host::Name(portal.clone()),
+                443,
+                timeout,
+            ),
+        ),
+    }
 }
 
 async fn bind_local(port: u16) -> Result<TcpListener, String> {
@@ -1530,6 +2271,7 @@ async fn serve_plain(listener: TcpListener, router: Router) {
         tokio::spawn(async move {
             if let Err(error) = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
                 .await
             {
                 eprintln!("ocpanel dev-server: a connection failed: {error}");

@@ -1,5 +1,6 @@
 * text=auto eol=lf
 *.png binary
-# The release archive holds what the crate builds from; the wiki stays in the
-# repository.
+# The release archive contains what the crate builds from; the wiki and the
+# ocpanel.app site stay in the repository.
 /wiki export-ignore
+/site export-ignore

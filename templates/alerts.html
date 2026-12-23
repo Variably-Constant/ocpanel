@@ -15,65 +15,81 @@
 </form>
 </section>
 <section class="card" aria-labelledby="channels-title">
-<div class="card-h"><h2 class="card-t" id="channels-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ send_icon }}"></path></svg>Where alerts go</h2><span class="pill {% if channels.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{{ count }}</span></div>
+<div class="card-h"><h2 class="card-t" id="channels-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ send_icon }}"></path></svg>Where alerts go</h2><span class="pill {% if channels.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{{ count }}</span>{% if shell.accepts_changes() && !full %}<button class="btn btn-sm btn-icon" type="button" commandfor="channel-new-dialog" command="show-modal" aria-label="Add a channel" data-tip="Add a channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</div>
 {% if channels.is_empty() %}
-<p class="card-b empty">No channels yet. Every alert you choose goes to each channel you add here.</p>
+<p class="card-b empty">No channels yet. Each channel gets the alerts you choose above and the events you tick for it.</p>
 {% else %}
 <ul class="channel-list">
 {% for row in channels %}
 <li class="channel-item">
-<div class="channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ row.icon }}"></path></svg><div class="channel-text"><div class="channel-kind">{{ row.kind }} <span class="cell-sub mono">{{ row.label }}</span>{% if row.unencrypted %}<span class="pill pill-warn">Unencrypted</span>{% endif %}</div><div class="channel-status"><span class="pill {{ row.pill.0 }}">{{ row.pill.1 }}</span><span class="cell-sub">{{ row.before }}{% if let Some(at) = row.at %} <time datetime="{{ at.iso }}" data-local-time="date">{{ at.text }} UTC</time>{% endif %}{{ row.after }}</span></div></div></div>
-<div class="act-row"><form method="post" action="/alerts/channels/test"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Send a test to the {{ row.kind }} channel {{ row.label }}" data-tip="Send a test"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PAPER_PLANE_TILT }}"></path></svg></button></form>{% if shell.accepts_changes() %}<form method="post" action="/alerts/channels/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Remove the {{ row.kind }} channel {{ row.label }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button></form>{% endif %}</div>
+<div class="channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ row.icon }}"></path></svg><div class="channel-text"><div class="channel-kind">{{ row.kind }} <span class="cell-sub mono">{{ row.label }}</span>{% if row.unencrypted %}<span class="pill pill-warn">Unencrypted</span>{% endif %}</div><div class="channel-status"><span class="pill {{ row.pill.0 }}">{{ row.pill.1 }}</span><span class="cell-sub">{{ row.before }}{% if let Some(at) = row.at %} <time datetime="{{ at.iso }}" data-local-time="date">{{ at.text }} UTC</time>{% endif %}{{ row.after }}</span></div><div class="cell-sub">{{ row.events }}</div></div></div>
+<div class="act-row"><form method="post" action="/alerts/channels/test"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Send a test to the {{ row.kind }} channel {{ row.label }}" data-tip="Send a test"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PAPER_PLANE_TILT }}"></path></svg></button></form>{% if shell.accepts_changes() %}<button class="btn btn-sm btn-icon" type="button" commandfor="events-{{ row.id }}-dialog" command="show-modal" aria-label="Events for the {{ row.kind }} channel {{ row.label }}" data-tip="Events"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PULSE }}"></path></svg></button><button class="btn btn-sm btn-icon" type="button" commandfor="remove-{{ row.id }}-dialog" command="show-modal" aria-label="Remove the {{ row.kind }} channel {{ row.label }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>{% endif %}</div>
 </li>
 {% endfor %}
 </ul>
 {% endif %}
-{% if shell.accepts_changes() %}
-<div class="card-b">
-{% if full %}
-<p class="empty">You have {{ max_channels }} channels, the most allowed. Remove one to add another.</p>
-{% else %}
-<div class="add-channels">
-<details class="more-settings"><summary class="btn btn-sm btn-icon" aria-label="Add ntfy" data-tip="Add ntfy"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::BELL_SIMPLE }}"></path></svg></summary>
-<form class="rule-form more-settings-fields" method="post" action="/alerts/channels">
-<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="ntfy">
-<div class="field"><label class="label" for="ntfy-topic">Topic</label><input class="input mono" id="ntfy-topic" name="topic" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
-<div class="field"><label class="label" for="ntfy-server">Server</label><input class="input mono" id="ntfy-server" name="server" placeholder="https://ntfy.sh" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
-<div class="field"><label class="label" for="ntfy-token">Access token</label><input class="input mono" id="ntfy-token" name="token" type="password" placeholder="For a protected topic" autocomplete="off" spellcheck="false"></div>
-<div class="field"><span class="label" aria-hidden="true">&nbsp;</span><button class="btn btn-primary btn-icon" type="submit" aria-label="Add" data-tip="Add"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
-</form>
-<p class="hint">Subscribe to a long, hard-to-guess topic in the ntfy app, then enter it here. On ntfy.sh, anyone who knows the topic can read it. Leave the server empty for ntfy.sh.</p>
-</details>
-<details class="more-settings"><summary class="btn btn-sm btn-icon" aria-label="Add Telegram" data-tip="Add Telegram"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TELEGRAM_LOGO }}"></path></svg></summary>
-<form class="rule-form more-settings-fields" method="post" action="/alerts/channels">
-<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="telegram">
-<div class="field"><label class="label" for="telegram-token">Bot token</label><input class="input mono" id="telegram-token" name="token" type="password" autocomplete="off" spellcheck="false" required></div>
-<div class="field"><label class="label" for="telegram-chat">Chat ID</label><input class="input mono" id="telegram-chat" name="chat" placeholder="123456789" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
-<div class="field"><span class="label" aria-hidden="true">&nbsp;</span><button class="btn btn-primary btn-icon" type="submit" aria-label="Add" data-tip="Add"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
-</form>
-<p class="hint">Make a bot with @BotFather to get its token, then send your bot a message. Your chat ID is the number after "chat":{"id": at <span class="mono">https://api.telegram.org/bot&lt;token&gt;/getUpdates</span>.</p>
-</details>
-<details class="more-settings"><summary class="btn btn-sm btn-icon" aria-label="Add a webhook" data-tip="Add a webhook"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WEBHOOKS_LOGO }}"></path></svg></summary>
-<form class="rule-form more-settings-fields" method="post" action="/alerts/channels">
-<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="webhook">
-<div class="field field-wide"><label class="label" for="webhook-url">URL</label><input class="input mono" id="webhook-url" name="url" type="url" placeholder="https://" autocomplete="off" spellcheck="false" required></div>
-<div class="field"><span class="label" aria-hidden="true">&nbsp;</span><button class="btn btn-primary btn-icon" type="submit" aria-label="Add" data-tip="Add"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
-</form>
-<p class="hint">For Discord, Slack, Gotify, Home Assistant and most others, paste the URL the service gives you. http:// works only for addresses on your own networks.</p>
-</details>
-<details class="more-settings"><summary class="btn btn-sm btn-icon" aria-label="Add email" data-tip="Add email"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ENVELOPE_SIMPLE }}"></path></svg></summary>
-<form class="rule-form more-settings-fields" method="post" action="/alerts/channels">
-<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="email">
-<div class="field field-wide"><label class="label" for="email-address">Email address</label><input class="input mono" id="email-address" name="address" type="email" autocomplete="email" spellcheck="false" required></div>
-<div class="field"><span class="label" aria-hidden="true">&nbsp;</span><button class="btn btn-primary btn-icon" type="submit" aria-label="Add" data-tip="Add"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
-</form>
-{% if let Some(note) = email_note %}<div class="callout callout-warn more-settings-fields" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ note }}</span></div>{% endif %}
-</details>
-</div>
-{% endif %}
-</div>
+{% if shell.accepts_changes() && full %}
+<p class="card-b empty">You have {{ max_channels }} channels, the most allowed. Remove one to add another.</p>
 {% endif %}
 </section>
+{% if shell.accepts_changes() %}
+{% if !full %}<dialog class="card modal modal-wide" id="channel-new-dialog" aria-labelledby="channel-new-title">
+<form method="post" action="/alerts/channels" data-channel-form>
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="channel-new-title">Add a channel</h2></div>
+<div class="card-b form-grid">
+<div class="field field-span"><label class="label" for="channel-kind">Kind</label><select class="input" id="channel-kind" name="kind" data-channel-kind><option value="ntfy">ntfy</option><option value="gotify">Gotify</option><option value="pushover">Pushover</option><option value="telegram">Telegram</option><option value="teams">Microsoft Teams</option><option value="matrix">Matrix</option><option value="webhook">Webhook</option><option value="email">Email</option></select></div>
+<div class="field" data-kind-field="ntfy"><label class="label" for="ntfy-topic">Topic</label><input class="input mono" id="ntfy-topic" name="topic" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="ntfy"><label class="label" for="ntfy-server">Server</label><input class="input mono" id="ntfy-server" name="server" placeholder="https://ntfy.sh" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field" data-kind-field="ntfy"><label class="label" for="ntfy-token">Access token</label><input class="input mono" id="ntfy-token" name="ntfy_token" type="password" placeholder="For a protected topic" autocomplete="off" spellcheck="false"></div>
+<p class="hint field-span" data-kind-field="ntfy">Subscribe to a long, hard-to-guess topic in the ntfy app, then enter it here. On ntfy.sh, anyone who knows the topic can read it. Leave the server empty for ntfy.sh.</p>
+<div class="field field-span" data-kind-field="gotify"><label class="label" for="gotify-server">Server</label><input class="input mono" id="gotify-server" name="gotify_server" type="url" placeholder="https://gotify.example.com" autocomplete="off" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="gotify"><label class="label" for="gotify-token">App token</label><input class="input mono" id="gotify-token" name="gotify_token" type="password" autocomplete="off" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="gotify"><label class="label" for="gotify-priority">Priority</label><select class="input" id="gotify-priority" name="gotify_priority">{% for choice in gotify_priorities %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select></div>
+<p class="hint field-span" data-kind-field="gotify">Add an app on the Apps tab of Gotify's web UI and copy its token, which Gotify 3 shows only once. The Android app sounds from priority 4, also vibrates from 8, and shows nothing at 0.</p>
+<div class="field" data-kind-field="pushover"><label class="label" for="pushover-user">User key</label><input class="input mono" id="pushover-user" name="pushover_user" type="password" autocomplete="off" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="pushover"><label class="label" for="pushover-token">API token</label><input class="input mono" id="pushover-token" name="pushover_token" type="password" autocomplete="off" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="pushover"><label class="label" for="pushover-priority">Priority</label><select class="input" id="pushover-priority" name="pushover_priority">{% for choice in pushover_priorities %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select></div>
+<p class="hint field-span" data-kind-field="pushover">Your user key is on your Pushover dashboard; a group key works too. Register an application there for its API token. A message keeps whole alerts within Pushover's 1,024 characters.</p>
+<div class="field" data-kind-field="telegram"><label class="label" for="telegram-token">Bot token</label><input class="input mono" id="telegram-token" name="bot_token" type="password" autocomplete="off" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="telegram"><label class="label" for="telegram-chat">Chat ID</label><input class="input mono" id="telegram-chat" name="chat" placeholder="123456789" autocomplete="off" autocapitalize="none" spellcheck="false" data-required></div>
+<p class="hint field-span" data-kind-field="telegram">Make a bot with @BotFather to get its token, then send your bot a message. Your chat ID is the number after "chat":{"id": at <span class="mono">https://api.telegram.org/bot&lt;token&gt;/getUpdates</span>.</p>
+<div class="field field-span" data-kind-field="teams"><label class="label" for="teams-url">Workflows URL</label><input class="input mono" id="teams-url" name="teams_url" type="url" placeholder="https://" autocomplete="off" spellcheck="false" data-required></div>
+<p class="hint field-span" data-kind-field="teams">In Teams, add the Workflows template "Send webhook alerts to a channel" and paste the URL it gives you. Messages come from the Workflows bot.</p>
+<div class="field field-span" data-kind-field="matrix"><label class="label" for="matrix-server">Homeserver</label><input class="input mono" id="matrix-server" name="matrix_server" type="url" placeholder="https://matrix.example.org" autocomplete="off" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="matrix"><label class="label" for="matrix-room">Room</label><input class="input mono" id="matrix-room" name="matrix_room" placeholder="#alerts:example.org" autocomplete="off" autocapitalize="none" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="matrix"><label class="label" for="matrix-token">Access token</label><input class="input mono" id="matrix-token" name="matrix_token" type="password" autocomplete="off" spellcheck="false" data-required></div>
+<p class="hint field-span" data-kind-field="matrix">Use an account of its own for alerts and invite it to the room. The panel joins the room when you add or test the channel. Messages are not end-to-end encrypted.</p>
+<div class="field field-span" data-kind-field="webhook"><label class="label" for="webhook-url">URL</label><input class="input mono" id="webhook-url" name="url" type="url" placeholder="https://" autocomplete="off" spellcheck="false" data-required></div>
+<div class="field" data-kind-field="webhook"><label class="label" for="webhook-bearer">Bearer token</label><input class="input mono" id="webhook-bearer" name="bearer" type="password" placeholder="None" autocomplete="off" spellcheck="false"></div>
+<div class="field" data-kind-field="webhook"><label class="label" for="webhook-signing">Signing secret</label><input class="input mono" id="webhook-signing" name="signing" type="password" placeholder="None" autocomplete="off" spellcheck="false"></div>
+<p class="hint field-span" data-kind-field="webhook">For Discord, Slack, Home Assistant and most others, paste the URL the service gives you. http:// works only for addresses on your own networks. A signing secret adds an Ocpanel-Webhook-Signature header to each message.</p>
+<div class="field field-span" data-kind-field="email"><label class="label" for="email-address">Email address</label><input class="input mono" id="email-address" name="address" type="email" autocomplete="email" spellcheck="false" data-required></div>
+{% if let Some(note) = email_note %}<div class="callout callout-warn field-span" role="note" data-kind-field="email"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ note }}</span></div>{% endif %}
+{% let ticks = new_events %}{% include "alert_events.html" %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="channel-new-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add channel</button></div>
+</form>
+</dialog>{% endif %}
+{% for row in channels %}<dialog class="card modal modal-wide" id="events-{{ row.id }}-dialog" aria-labelledby="events-{{ row.id }}-title">
+<form method="post" action="/alerts/channels/events"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="events-{{ row.id }}-title">Events for {{ row.kind }} {{ row.label }}</h2></div>
+<div class="card-b form-grid">
+{% if !row.chosen %}<p class="hint field-span">Takes no events until you save. The usual ones are ticked.</p>{% endif %}
+{% let ticks = row.ticks %}{% include "alert_events.html" %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="events-{{ row.id }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</dialog>
+<dialog class="card modal" id="remove-{{ row.id }}-dialog" aria-labelledby="remove-{{ row.id }}-title">
+<form method="post" action="/alerts/channels/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="remove-{{ row.id }}-title">Remove the {{ row.kind }} channel {{ row.label }}?</h2></div>
+<div class="card-b"><p class="empty">What waits for it goes with it.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-{{ row.id }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% endif %}
 {% if let Some(mail) = mail %}
 <section class="card" aria-labelledby="mail-title">
 <div class="card-h"><h2 class="card-t" id="mail-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ mail_icon }}"></path></svg>Mail server</h2>{% if mail.summary.is_some() %}<span class="pill pill-ok">Set</span>{% else %}<span class="pill pill-mute">None</span>{% endif %}</div>
@@ -100,5 +116,5 @@
 </div>
 </section>
 {% endif %}
-<p class="hint">Alerts within a minute of each other go out as one message. A failed message is tried again after 1 minute and after 10 minutes, then shown here as failed. Only root can read the saved tokens, passwords and webhook URLs, and they are never shown in full again.</p>
+<p class="hint">Alerts and events within a minute of each other go out as one message. A failed message is tried again after 1 minute and after 10 minutes, then shown here as failed. One refused with a 4xx status other than 408, 425 and 429 fails at once. A service that answers 429 gets the message again when it asks, a minute later when it does not say. Only root can read the saved tokens, secrets, passwords and webhook URLs, and they are never shown in full again.</p>
 {% endblock %}

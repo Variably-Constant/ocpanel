@@ -1,0 +1,20 @@
+{{- $logo := resources.Get "panel/logo.svg" | fingerprint "sha256" -}}
+{{- $here := .RelPermalink -}}
+<header class="site-header">
+<div class="wrap header-in">
+<a class="brand" href="/" preload="mouseover"><img src="{{ $logo.RelPermalink }}" width="32" height="32" alt=""><span>ocpanel</span></a>
+<nav class="site-nav" aria-label="Main">
+<ul class="nav">
+{{- range slice (dict "href" "/features/" "text" "Features") (dict "href" "/security/" "text" "Security") (dict "href" "/install/" "text" "Install") }}
+<li><a href="{{ .href }}" preload="mouseover"{{ if eq $here .href }} aria-current="page"{{ end }}>{{ .text }}</a></li>
+{{- end }}
+{{- with site.Params.demo }}
+<li><a href="/demo/" preload="mouseover"{{ if eq $here "/demo/" }} aria-current="page"{{ end }}>Demo</a></li>
+{{- end }}
+<li><a href="{{ site.Params.docs }}">Docs</a></li>
+<li><a href="{{ site.Params.repository }}">{{ partial "icon.html" (dict "name" "github-logo") }}GitHub</a></li>
+</ul>
+</nav>
+<button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="Switch the theme" title="Switch the theme">{{ partial "icon.html" (dict "name" "moon" "class" "ic-moon") }}{{ partial "icon.html" (dict "name" "sun" "class" "ic-sun") }}</button>
+</div>
+</header>

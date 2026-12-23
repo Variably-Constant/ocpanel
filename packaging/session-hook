@@ -7,18 +7,27 @@
 # session event, records it for the panel and brings the firewall policy's
 # sets up to date with the session; then it runs the script ocserv.conf
 # named before the installer set this one, OCPANEL_CONNECT_SCRIPT or
-# OCPANEL_DISCONNECT_SCRIPT, which gets the same environment and decides
+# OCPANEL_DISCONNECT_SCRIPT, which gets the same environment and sets
 # the result. Stays POSIX sh.
 
-now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# Writes a line about this session to ocserv's log at level $1, through
+# ocpanel's log command, in the shape of ocpanel's own lines. Where ocpanel
+# cannot write it, the line is written plain, in the same shape, with the
+# time in UTC.
+say() {
+    "${OCPANEL_BIN:-ocpanel}" log "$1" session "$2" 2>&1 ||
+        printf '[%s] [%-5s] [session]    %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+            "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" "$2"
+}
+
 env_file=${OCPANEL_ENV_FILE:-/etc/ocpanel/ocpanel.env}
 if [ -r "$env_file" ]; then
     set -a
+    # shellcheck source=/dev/null # the env file setup wrote
     . "$env_file"
     set +a
 elif [ "${REASON:-}" = connect ]; then
-    printf '%s [warn] refused user %s from %s: %s cannot be read\n' \
-        "$now" "${USERNAME:-}" "${IP_REAL:-}" "$env_file"
+    say warn "refused user ${USERNAME:-} from ${IP_REAL:-}: $env_file cannot be read"
     exit 1
 fi
 ocpanel=${OCPANEL_BIN:-ocpanel}
@@ -40,40 +49,32 @@ hand_off() {
 if [ "${REASON:-}" = connect ]; then
     if ! verdict=$("$ocpanel" check-address "${IP_REAL:-}" 2>&1) ||
         ! verdict=$("$ocpanel" check-user "${USERNAME:-}" 2>&1); then
-        printf '%s [warn] refused user %s from %s: %s\n' \
-            "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+        say warn "refused user ${USERNAME:-} from ${IP_REAL:-}: $verdict"
         exit 1
     fi
     verdict=$("$ocpanel" check-location 2>&1)
     case $? in
         0)
             if [ -n "$verdict" ]; then
-                printf '%s [warn] user %s from %s: %s\n' \
-                    "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+                say warn "user ${USERNAME:-} from ${IP_REAL:-}: $verdict"
             fi
             ;;
         1)
-            printf '%s [warn] refused user %s from %s: %s\n' \
-                "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+            say warn "refused user ${USERNAME:-} from ${IP_REAL:-}: $verdict"
             exit 1
             ;;
         *)
-            printf '%s [warn] user %s from %s was let in without a location check, which failed: %s\n' \
-                "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+            say warn "user ${USERNAME:-} from ${IP_REAL:-} was let in without a location check, which failed: $verdict"
             ;;
     esac
 fi
 
 case ${REASON:-} in
     connect)
-        printf '%s [info] user %s connected from %s, VPN address %s%s, device %s\n' \
-            "$now" "${USERNAME:-}" "${IP_REAL:-}" "${IP_REMOTE:-}" \
-            "${IPV6_REMOTE:+ and $IPV6_REMOTE}" "${DEVICE:-}"
+        say info "user ${USERNAME:-} connected from ${IP_REAL:-}, VPN address ${IP_REMOTE:-}${IPV6_REMOTE:+ and $IPV6_REMOTE}, device ${DEVICE:-}"
         ;;
     disconnect)
-        printf '%s [info] user %s disconnected after %s s, %s bytes in, %s bytes out\n' \
-            "$now" "${USERNAME:-}" "${STATS_DURATION:-0}" "${STATS_BYTES_IN:-0}" \
-            "${STATS_BYTES_OUT:-0}"
+        say info "user ${USERNAME:-} disconnected after ${STATS_DURATION:-0} s, ${STATS_BYTES_IN:-0} bytes in, ${STATS_BYTES_OUT:-0} bytes out"
         ;;
     *)
         hand_off
@@ -82,13 +83,13 @@ esac
 
 if [ -n "${PANEL_EVENTS_DIR:-}" ] && [ -d "$PANEL_EVENTS_DIR" ]; then
     "$ocpanel" record-event ||
-        printf '%s [warn] the admin panel did not record this %s\n' "$now" "$REASON"
+        say warn "the admin panel did not record this $REASON"
 fi
 if ! "$ocpanel" site-sync "$REASON"; then
     if [ "$REASON" = connect ]; then
-        printf '%s [warn] the firewall policy could not take in this session, so it is refused\n' "$now"
+        say warn "the firewall policy could not take in this session, so it is refused"
         exit 1
     fi
-    printf '%s [warn] the firewall policy did not take in this %s\n' "$now" "$REASON"
+    say warn "the firewall policy did not take in this $REASON"
 fi
 hand_off

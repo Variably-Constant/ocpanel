@@ -1,6 +1,6 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Admins</h1><p class="sub">{{ summary }}</p></div></div>
+<div class="page-h"><div><h1 class="h1">Admins</h1><p class="sub">{{ summary }}</p></div>{% if shell.accepts_changes() %}<button class="btn btn-primary btn-icon" type="button" commandfor="add-admin-dialog" command="show-modal" aria-label="Add an admin" data-tip="Add an admin"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USER_PLUS }}"></path></svg></button>{% endif %}</div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
@@ -13,16 +13,28 @@
 </div>
 </section>
 {% endif %}
+{% if let Some(invitation) = invitation %}
+<section class="card" aria-labelledby="invitation-title">
+<div class="card-h"><h2 class="card-t" id="invitation-title">Link invitation for {{ invitation.name }}</h2></div>
+<div class="card-b stack">
+<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>Shown once. Send it to {{ invitation.name }} only. It works once, until <time datetime="{{ invitation.expires.iso }}" data-local-time="date">{{ invitation.expires.text }} UTC</time>.</span></div>
+<div class="copy-row"><span class="mono" id="link-invitation">{{ invitation.url }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="link-invitation" aria-label="Copy the address" data-tip="Copy the address" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></div>
+</div>
+</section>
+{% endif %}
 {% if shell.accepts_changes() %}
-<section class="card" aria-labelledby="add-title">
-<div class="card-h"><h2 class="card-t" id="add-title">Add an admin</h2></div>
-<form class="card-b form-grid" method="post" action="/admins/change">
+<dialog class="card modal" id="add-admin-dialog" aria-labelledby="add-title">
+<form method="post" action="/admins/change">
 <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="change" value="add">
+<div class="card-h"><h2 class="card-t" id="add-title">Add an admin</h2></div>
+<div class="card-b form-grid">
 <div class="field"><label class="label" for="new-name">Name</label><input class="input" id="new-name" name="name" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Letters, digits, dots, hyphens, underscores and at signs.</p></div>
 <div class="field"><label class="label" for="new-role">Role</label><select class="input" id="new-role" name="role">{% for option in roles %}<option value="{{ option.value }}"{% if option.value == "viewer" %} selected{% endif %}>{{ option.label }}</option>{% endfor %}</select></div>
-<div class="form-end form-end-stack"><p class="hint">The new admin gets a one-time password, shown once.</p><button class="btn btn-primary btn-icon" type="submit" aria-label="Add admin" data-tip="Add admin"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USER_PLUS }}"></path></svg></button></div>
+<p class="hint field-span">The new admin gets a one-time password, shown once.</p>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="add-admin-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add admin</button></div>
 </form>
-</section>
+</dialog>
 {% endif %}
 <section class="card">
 <div class="table-wrap">
@@ -31,8 +43,8 @@
 <tbody>
 {% for row in rows %}
 <tr id="{{ crate::search::anchor("admin", row.name.as_str()) }}">
-<td><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.name }}{% if row.is_self %} (you){% endif %}</div><div class="cell-sub">Added <time datetime="{{ row.added.iso }}" data-local-time="date">{{ row.added.text }} UTC</time></div></div></div></td>
-<td data-label="Role">{{ row.role }}</td>
+<td><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.name }}{% if row.is_self %} (you){% endif %}</div><div class="cell-sub">Added <time datetime="{{ row.added.iso }}" data-local-time="date">{{ row.added.text }} UTC</time></div>{% if !row.linked.is_empty() %}<div class="cell-sub">Linked: {{ row.linked_names }}</div>{% endif %}</div></div></td>
+<td data-label="Role">{{ row.role }}{% if let Some(from) = row.role_from %}<div class="cell-sub">Set by {{ from }} groups</div>{% endif %}</td>
 <td><span class="pill {{ row.status_class }}">{{ row.status }}</span>{% if let Some(note) = row.status_note %}<div class="cell-sub">{{ note }}</div>{% endif %}{% if let Some(until) = row.vacation %}<div class="cell-sub">On vacation through {{ until }}</div>{% endif %}</td>
 <td data-label="Second factor"><span class="pill {% if row.second_factor %}pill-ok{% else %}pill-mute{% endif %}">{{ row.factors }}</span></td>
 <td data-label="Last sign-in">{% if let Some(last) = row.last_login %}<time datetime="{{ last.iso }}" data-local-time="date">{{ last.text }} UTC</time>{% else %}Never{% endif %}</td>
@@ -70,6 +82,21 @@
 <div class="card-f">{% if row.vacation.is_some() %}<button class="btn btn-aside" type="submit" form="vacation-{{ row.name }}-end">End the vacation</button>{% endif %}<button class="btn" type="button" commandfor="vacation-{{ row.name }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
 </form>
 {% if row.vacation.is_some() %}<form id="vacation-{{ row.name }}-end" method="post" action="/vacation" hidden><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="admin"><input type="hidden" name="name" value="{{ row.name }}"><input type="hidden" name="back" value="admins"><input type="hidden" name="until" value=""></form>{% endif %}
+</dialog>{% endif %}
+{% if providers_on || !row.linked.is_empty() %}<button class="btn btn-sm btn-icon" type="button" commandfor="linked-{{ row.name }}-dialog" command="show-modal" aria-label="Linked sign-ins of {{ row.name }}" data-tip="Linked sign-ins"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ID_CARD }}"></path></svg></button>
+<dialog class="card modal" id="linked-{{ row.name }}-dialog" aria-labelledby="linked-{{ row.name }}-title">
+<div class="card-h"><h2 class="card-t" id="linked-{{ row.name }}-title">Linked sign-ins of {{ row.name }}</h2></div>
+{% if row.linked.is_empty() %}<p class="card-b empty">None yet.</p>{% else %}
+<ul class="channel-list key-list">
+{% for linked in row.linked %}<li class="channel-item">
+<div class="channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ID_CARD }}"></path></svg><div class="channel-text"><div class="channel-kind">{{ linked.provider }}{% if let Some(label) = linked.label %}: {{ label }}{% endif %}</div><div class="channel-status"><span class="cell-sub">Linked <time datetime="{{ linked.linked.iso }}" data-local-time="date">{{ linked.linked.text }} UTC</time></span><span class="cell-sub">{% if let Some(used) = linked.last_used %}Last used <time datetime="{{ used.iso }}" data-local-time="date">{{ used.text }} UTC</time>{% else %}Not used yet{% endif %}</span></div></div></div>
+<div class="act-row"><form method="post" action="/admins/identities/unlink"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ row.name }}"><input type="hidden" name="issuer" value="{{ linked.issuer }}"><input type="hidden" name="subject" value="{{ linked.subject }}"><button class="btn btn-sm btn-danger btn-icon" type="submit" aria-label="Unlink {{ linked.provider }}" data-tip="Unlink"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button></form></div>
+</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if providers_on %}<p class="card-b empty">A link invitation lets {{ row.name }} link an account of their own. It works once, within 24 hours.</p>{% endif %}
+<div class="card-f">{% if providers_on %}<form class="btn-aside" method="post" action="/admins/invitation"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ row.name }}"><button class="btn" type="submit">Make a link invitation</button></form>{% endif %}<button class="btn" type="button" commandfor="linked-{{ row.name }}-dialog" command="close">Close</button></div>
 </dialog>{% endif %}
 {% if row.locked %}<form method="post" action="/admins/change"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="change" value="unlock"><input type="hidden" name="name" value="{{ row.name }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Unlock {{ row.name }}" data-tip="Unlock"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LOCK_OPEN }}"></path></svg></button></form>{% endif %}
 <button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="remove-{{ row.name }}-dialog" command="show-modal" aria-label="Remove {{ row.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>

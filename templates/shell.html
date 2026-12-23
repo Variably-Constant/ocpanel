@@ -1,17 +1,33 @@
 {% extends "base.html" %}
 {% block body %}
 <div class="shell">
-<nav class="sidebar" aria-label="Main">
-<div class="brand"><img src="{{ page.logo }}" alt=""><div><div class="brand-name">OpenConnect</div><div class="brand-sub">{% if !shell.image_version.is_empty() %}Image {{ shell.image_version }}:<br>{% endif %}<span class="nowrap">ocserv {{ shell.ocserv_version }}</span> - <span class="nowrap">ocpanel {{ shell.version }}</span></div></div></div>
+<details class="phone-menu">
+<summary class="phone-bar"><img src="{{ page.logo }}" alt=""><span class="phone-page">{% for group in shell.nav %}{% for item in group.items %}{% if item.current %}{{ item.label }}{% endif %}{% endfor %}{% endfor %}</span><span class="phone-menu-btn"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LIST_BULLETS }}"></path></svg>Menu</span></summary>
+<nav class="phone-nav" aria-label="Main">
 {% for group in shell.nav %}
 <div class="nav-label">{{ group.label }}</div>
 {% for item in group.items %}
 <a class="nav-item" href="{{ item.href }}"{% if item.current %} aria-current="page"{% endif %}><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ item.icon }}"></path></svg><span>{{ item.label }}</span></a>
 {% endfor %}
 {% endfor %}
-<div class="side-foot">
 <a class="nav-item who" href="/account"><span class="av" aria-hidden="true">{{ shell.initials }}</span><span class="who-text"><span class="who-name">{{ shell.admin }}</span><span class="who-sub">{{ shell.role }}</span></span></a>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><button class="nav-item" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sign_out }}"></path></svg>Sign out</button></form>
+</nav>
+</details>
+<nav class="sidebar" aria-label="Main">
+<div class="brand"><img src="{{ page.logo }}" alt=""><div><div class="brand-name">OpenConnect</div><div class="brand-sub">{% if !shell.image_version.is_empty() %}Image {{ shell.image_version }}:<br>{% endif %}<span class="nowrap">ocserv {{ shell.ocserv_version }}</span> - <span class="nowrap">ocpanel {{ shell.version }}</span></div></div></div>
+<div class="side-nav">
+{% for group in shell.nav %}
+<div class="nav-label">{{ group.label }}</div>
+{% for item in group.items %}
+<a class="nav-item" href="{{ item.href }}"{% if item.current %} aria-current="page"{% endif %}><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ item.icon }}"></path></svg><span>{{ item.label }}</span></a>
+{% endfor %}
+{% endfor %}
+</div>
+<div class="side-foot">
+<button class="nav-item side-toggle" type="button" data-sidebar-toggle hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_DOUBLE_LEFT }}"></path></svg><span>Collapse</span></button>
+<a class="nav-item who" href="/account"><span class="av" aria-hidden="true">{{ shell.initials }}</span><span class="who-text"><span class="who-name">{{ shell.admin }}</span><span class="who-sub">{{ shell.role }}</span></span></a>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><button class="nav-item" type="submit" aria-label="Sign out"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sign_out }}"></path></svg><span>Sign out</span></button></form>
 </div>
 </nav>
 <div class="main">
@@ -24,6 +40,14 @@
 </div>
 <div class="topbar-end">
 <button class="btn btn-ghost btn-icon" id="theme-toggle" type="button" aria-label="Switch the theme" data-tip="Switch the theme"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sun }}"></path></svg></button>
+<button class="btn btn-ghost btn-icon notify-btn" type="button" popovertarget="notify-pop" aria-label="Notifications{% if shell.unread != 0 %}, {{ shell.unread }} unread{% endif %}" data-tip="Notifications" data-notify-button><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::BELL_SIMPLE }}"></path></svg><span class="notify-count" aria-hidden="true" data-notify-count{% if shell.unread == 0 %} hidden{% endif %}>{{ shell.unread }}</span></button>
+<div class="notify-pop" id="notify-pop" popover aria-labelledby="notify-pop-title" data-notify-pop data-csrf="{{ shell.csrf }}" data-newest="{{ shell.newest }}" data-close-icon="{{ crate::icons::X }}">
+<div class="notify-pop-h"><h2 class="card-t" id="notify-pop-title">Notifications</h2><button class="btn btn-sm btn-ghost btn-icon" type="button" aria-label="Clear all" data-tip="Clear all" data-notify-clear hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARCHIVE }}"></path></svg></button></div>
+<ul class="notify-list" data-notify-list></ul>
+<p class="empty notify-empty" data-notify-empty hidden>No notifications.</p>
+<p class="callout callout-warn notify-problem" role="alert" data-notify-problem hidden></p>
+<div class="notify-pop-f"><a href="/notifications">All notifications</a></div>
+</div>
 </div>
 </header>
 <main class="content">
@@ -32,4 +56,5 @@
 </main>
 </div>
 </div>
+<div class="toasts" aria-live="polite" data-toasts></div>
 {% endblock %}

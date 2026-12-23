@@ -1,0 +1,1 @@
+{{ dict "commit" (site.Params.commit | default "") | jsonify }}

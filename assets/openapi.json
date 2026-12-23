@@ -1,0 +1,1000 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ocpanel REST API",
+    "version": "1",
+    "summary": "VPN users, groups, firewall rules, sessions, bans and blocks, with the server's status, settings and audit log.",
+    "description": "Each request carries an API token as a bearer token. A personal token acts as the admin who made it, with the role the admin has; a service token has the role an owner gave it. Every request runs the same checks as the panel's pages, and the audit log records it with the token's name. Changes go to the server only while it takes them: a failover replica answers 503. Errors are problem details (RFC 9457)."
+  },
+  "servers": [{ "url": "/api/v1" }],
+  "security": [{ "token": [] }],
+  "tags": [
+    { "name": "Users", "description": "VPN users in the password file." },
+    { "name": "Groups", "description": "Groups the password file names or that have settings of their own." },
+    { "name": "Firewall", "description": "The firewall policy. Rule changes go to a draft until it is applied." },
+    { "name": "Sessions", "description": "Connected VPN sessions." },
+    { "name": "Bans and blocks", "description": "Addresses ocserv bans, and the firewall's blocklist." },
+    { "name": "Server", "description": "The server's status, settings and audit log." }
+  ],
+  "paths": {
+    "/users": {
+      "get": {
+        "tags": ["Users"],
+        "operationId": "listUsers",
+        "summary": "List VPN users",
+        "description": "Any role.",
+        "responses": {
+          "200": {
+            "description": "The VPN users, with whether the VPN asks for codes and whether a RADIUS server checks the passwords.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UserList" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "post": {
+        "tags": ["Users"],
+        "operationId": "addUser",
+        "summary": "Add a VPN user",
+        "description": "Operator or owner. The answer is the user's onboarding kit, with the password and authenticator key it shows only this once.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/NewUser" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Added.",
+            "headers": { "Location": { "$ref": "#/components/headers/Location" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Kit" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/users/{name}": {
+      "parameters": [{ "$ref": "#/components/parameters/UserName" }],
+      "get": {
+        "tags": ["Users"],
+        "operationId": "getUser",
+        "summary": "Get a VPN user",
+        "description": "Any role.",
+        "responses": {
+          "200": { "description": "The user.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/User" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["Users"],
+        "operationId": "changeUser",
+        "summary": "Change a VPN user's groups or email",
+        "description": "Operator or owner. The groups change first, then the email; each is its own audit log line.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UserChange" } } }
+        },
+        "responses": {
+          "200": { "description": "The user as changed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/User" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      },
+      "delete": {
+        "tags": ["Users"],
+        "operationId": "removeUser",
+        "summary": "Remove a VPN user",
+        "description": "Operator or owner. The user's sessions end.",
+        "responses": {
+          "204": { "description": "Removed." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/users/{name}/lock": {
+      "parameters": [{ "$ref": "#/components/parameters/UserName" }],
+      "post": {
+        "tags": ["Users"],
+        "operationId": "lockUser",
+        "summary": "Lock a VPN user",
+        "description": "Operator or owner. The password is kept but refused at sign-in, and the user's sessions end.",
+        "responses": {
+          "204": { "description": "Locked." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/users/{name}/unlock": {
+      "parameters": [{ "$ref": "#/components/parameters/UserName" }],
+      "post": {
+        "tags": ["Users"],
+        "operationId": "unlockUser",
+        "summary": "Unlock a VPN user",
+        "description": "Operator or owner.",
+        "responses": {
+          "204": { "description": "Unlocked." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/users/{name}/reset-usage": {
+      "parameters": [{ "$ref": "#/components/parameters/UserName" }],
+      "post": {
+        "tags": ["Users"],
+        "operationId": "resetUsage",
+        "summary": "Reset a VPN user's data usage",
+        "description": "Operator or owner. Each data allowance starts over, and one that refused the user no longer does.",
+        "responses": {
+          "204": { "description": "Reset." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/users/{name}/password": {
+      "parameters": [{ "$ref": "#/components/parameters/UserName" }],
+      "post": {
+        "tags": ["Users"],
+        "operationId": "setPassword",
+        "summary": "Set or generate a VPN user's password",
+        "description": "Operator or owner. Without a body, or without a password in it, the panel generates one. The answer is the onboarding kit, which shows the password only this once.",
+        "requestBody": {
+          "required": false,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/NewPassword" } } }
+        },
+        "responses": {
+          "200": { "description": "Set.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Kit" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/users/{name}/key": {
+      "parameters": [{ "$ref": "#/components/parameters/UserName" }],
+      "post": {
+        "tags": ["Users"],
+        "operationId": "newAuthenticatorKey",
+        "summary": "Give a VPN user a new authenticator key",
+        "description": "Operator or owner. The old key stops working. The answer is the onboarding kit, which shows the key only this once.",
+        "responses": {
+          "200": { "description": "Made.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Kit" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/groups": {
+      "get": {
+        "tags": ["Groups"],
+        "operationId": "listGroups",
+        "summary": "List groups",
+        "description": "Any role.",
+        "responses": {
+          "200": {
+            "description": "The groups, with their members and own settings.",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["groups"], "properties": { "groups": { "type": "array", "items": { "$ref": "#/components/schemas/Group" } } } } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "post": {
+        "tags": ["Groups"],
+        "operationId": "addGroup",
+        "summary": "Give a group settings of its own",
+        "description": "Operator or owner. Makes the group's settings file with nothing set, as the Groups page does. A group that has one already is refused.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["name"], "additionalProperties": false, "properties": { "name": { "type": "string" } } } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Made.",
+            "headers": { "Location": { "$ref": "#/components/headers/Location" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Group" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/groups/{name}": {
+      "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "get": {
+        "tags": ["Groups"],
+        "operationId": "getGroup",
+        "summary": "Get a group",
+        "description": "Any role.",
+        "responses": {
+          "200": { "description": "The group.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Group" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["Groups"],
+        "operationId": "changeGroup",
+        "summary": "Change a group's settings",
+        "description": "Operator or owner. A JSON merge patch (RFC 7396) of the group's own settings: a member replaces the setting, and null removes it, so the group inherits the server's.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/merge-patch+json": { "schema": { "$ref": "#/components/schemas/Settings" } }, "application/json": { "schema": { "$ref": "#/components/schemas/Settings" } } }
+        },
+        "responses": {
+          "200": { "description": "The group as changed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Group" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      },
+      "delete": {
+        "tags": ["Groups"],
+        "operationId": "removeGroupSettings",
+        "summary": "Remove a group's settings",
+        "description": "Operator or owner. Removes the group's settings file. A group VPN users still name stays, with the settings it inherits.",
+        "responses": {
+          "204": { "description": "Removed." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/firewall": {
+      "get": {
+        "tags": ["Firewall"],
+        "operationId": "getFirewall",
+        "summary": "Get the firewall policy and its draft",
+        "description": "Any role.",
+        "responses": {
+          "200": { "description": "The policy.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Firewall" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/firewall/rules": {
+      "post": {
+        "tags": ["Firewall"],
+        "operationId": "addRule",
+        "summary": "Add a rule to the draft",
+        "description": "Operator or owner. Without a draft, the change starts one from the applied policy.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["rule"],
+                "additionalProperties": false,
+                "properties": {
+                  "rule": { "$ref": "#/components/schemas/RuleForm" },
+                  "at": { "type": ["integer", "null"], "minimum": 0, "description": "The rule's position, counting from 0; at the end, above the deny that ends the list, when left out." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Added to the draft.",
+            "headers": { "Location": { "$ref": "#/components/headers/Location" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Rule" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/firewall/rules/{id}": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 0 } }],
+      "get": {
+        "tags": ["Firewall"],
+        "operationId": "getRule",
+        "summary": "Get a rule",
+        "description": "Any role. The rule as the draft has it, or as the applied policy has it while there is no draft.",
+        "responses": {
+          "200": { "description": "The rule.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Rule" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "put": {
+        "tags": ["Firewall"],
+        "operationId": "replaceRule",
+        "summary": "Replace a rule in the draft",
+        "description": "Operator or owner.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RuleForm" } } }
+        },
+        "responses": {
+          "200": { "description": "The rule as the draft has it now.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Rule" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      },
+      "patch": {
+        "tags": ["Firewall"],
+        "operationId": "changeRule",
+        "summary": "Turn a rule on or off, or move it, in the draft",
+        "description": "Operator or owner. A rule that is off is passed over.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": { "type": "boolean" },
+                  "position": { "type": "integer", "minimum": 0, "description": "Counting from 0." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "The rule as the draft has it now.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Rule" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      },
+      "delete": {
+        "tags": ["Firewall"],
+        "operationId": "removeRule",
+        "summary": "Remove a rule from the draft",
+        "description": "Operator or owner.",
+        "responses": {
+          "204": { "description": "Removed from the draft." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/firewall/apply": {
+      "post": {
+        "tags": ["Firewall"],
+        "operationId": "applyFirewall",
+        "summary": "Apply the draft",
+        "description": "Operator or owner. The draft becomes the policy the firewall enforces, with every change in it, including changes an admin made on the Firewall page.",
+        "responses": {
+          "204": { "description": "Applied." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/firewall/discard": {
+      "post": {
+        "tags": ["Firewall"],
+        "operationId": "discardFirewall",
+        "summary": "Drop the draft",
+        "description": "Operator or owner.",
+        "responses": {
+          "204": { "description": "Dropped, or there was no draft." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/sessions": {
+      "get": {
+        "tags": ["Sessions"],
+        "operationId": "listSessions",
+        "summary": "List connected VPN sessions",
+        "description": "Any role.",
+        "responses": {
+          "200": {
+            "description": "The sessions.",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["sessions"], "properties": { "sessions": { "type": "array", "items": { "$ref": "#/components/schemas/Session" } } } } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/sessions/{id}": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 0 } }],
+      "delete": {
+        "tags": ["Sessions"],
+        "operationId": "endSession",
+        "summary": "End a VPN session",
+        "description": "Operator or owner. The client must sign in again. A replica ends sessions on itself.",
+        "responses": {
+          "204": { "description": "Ended." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/Refused" }
+        }
+      }
+    },
+    "/bans": {
+      "get": {
+        "tags": ["Bans and blocks"],
+        "operationId": "listBans",
+        "summary": "List banned addresses",
+        "description": "Any role.",
+        "responses": {
+          "200": {
+            "description": "The addresses ocserv banned, and every address with ban points.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["banned", "points"],
+                  "properties": {
+                    "banned": { "type": "array", "items": { "$ref": "#/components/schemas/Ban" } },
+                    "points": { "type": "array", "items": { "$ref": "#/components/schemas/BanPoints" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/bans/{address}": {
+      "parameters": [{ "name": "address", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "delete": {
+        "tags": ["Bans and blocks"],
+        "operationId": "unban",
+        "summary": "Lift a ban",
+        "description": "Operator or owner. Lifts the ban and clears the address's points.",
+        "responses": {
+          "204": { "description": "Lifted." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/Refused" }
+        }
+      }
+    },
+    "/blocks": {
+      "get": {
+        "tags": ["Bans and blocks"],
+        "operationId": "listBlocks",
+        "summary": "List blocked networks",
+        "description": "Any role.",
+        "responses": {
+          "200": {
+            "description": "The firewall's blocklist.",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["blocks"], "properties": { "blocks": { "type": "array", "items": { "$ref": "#/components/schemas/Block" } } } } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "post": {
+        "tags": ["Bans and blocks"],
+        "operationId": "block",
+        "summary": "Block an address or network",
+        "description": "Operator or owner. The firewall drops it on every port, and its VPN sessions end. A network that includes the token's client address is refused.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["network"],
+                "additionalProperties": false,
+                "properties": {
+                  "network": { "type": "string", "description": "An address, or a network in CIDR notation.", "examples": ["203.0.113.7", "198.51.100.0/24"] },
+                  "hours": { "type": ["integer", "null"], "minimum": 1, "description": "How long the block lasts; until it is lifted when left out." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Blocked.",
+            "headers": { "Location": { "$ref": "#/components/headers/Location" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Block" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/blocks/{network}": {
+      "parameters": [{ "$ref": "#/components/parameters/Network" }],
+      "delete": {
+        "tags": ["Bans and blocks"],
+        "operationId": "unblock",
+        "summary": "Lift a block",
+        "description": "Operator or owner.",
+        "responses": {
+          "204": { "description": "Lifted." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/blocks/{network}/keep": {
+      "parameters": [{ "$ref": "#/components/parameters/Network" }],
+      "post": {
+        "tags": ["Bans and blocks"],
+        "operationId": "keepBlock",
+        "summary": "Keep a block until it is lifted",
+        "description": "Operator or owner. A timed block stops ending on its own.",
+        "responses": {
+          "204": { "description": "Kept." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/Refused" },
+          "503": { "$ref": "#/components/responses/NoChanges" }
+        }
+      }
+    },
+    "/status": {
+      "get": {
+        "tags": ["Server"],
+        "operationId": "getStatus",
+        "summary": "Get the VPN server's status",
+        "description": "Any role.",
+        "responses": {
+          "200": { "description": "The status.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/settings": {
+      "get": {
+        "tags": ["Server"],
+        "operationId": "getSettings",
+        "summary": "Get the server settings",
+        "description": "Owner.",
+        "responses": {
+          "200": {
+            "description": "The settings, with the servers of a cluster that share them, and whether ocserv runs on a plain host and restarts from the panel.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["settings", "servers", "restart"],
+                  "properties": {
+                    "settings": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/Setting" }, "description": "Null when the server runs an operator's own configuration file." },
+                    "servers": { "type": "array", "items": { "type": "string" }, "description": "Empty outside a cluster." },
+                    "restart": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/audit": {
+      "get": {
+        "tags": ["Server"],
+        "operationId": "readAudit",
+        "summary": "Read the audit log",
+        "description": "Owner. Newest first. Without before and count, the answer holds every line the filter matches. With either, it holds count lines at most and an older position to read on from.",
+        "parameters": [
+          { "name": "before", "in": "query", "schema": { "type": "integer", "minimum": 0 }, "description": "The older position a previous answer gave." },
+          { "name": "count", "in": "query", "schema": { "type": "integer", "minimum": 1 }, "description": "The most lines to return." },
+          { "name": "text", "in": "query", "schema": { "type": "string" }, "description": "Lines whose actor, address, action or detail contains this, whatever its case." },
+          { "name": "actor", "in": "query", "schema": { "type": "string" } },
+          { "name": "action", "in": "query", "schema": { "type": "string" }, "examples": { "useradd": { "value": "vpn.user.add" } } },
+          { "name": "result", "in": "query", "schema": { "type": "string", "enum": ["allowed", "denied"] } },
+          { "name": "from", "in": "query", "schema": { "type": "string", "format": "date" }, "description": "The first UTC day, YYYY-MM-DD." },
+          { "name": "to", "in": "query", "schema": { "type": "string", "format": "date" }, "description": "The last UTC day, YYYY-MM-DD." }
+        ],
+        "responses": {
+          "200": {
+            "description": "The lines.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["records", "older"],
+                  "properties": {
+                    "records": { "type": "array", "items": { "$ref": "#/components/schemas/AuditRecord" } },
+                    "older": { "type": ["integer", "null"], "description": "The before that reads on; null after the oldest line." }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "token": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An API token, made on the Account page or, for a service token, on the API page. Tokens start with ocp_."
+      }
+    },
+    "parameters": {
+      "UserName": { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+      "Network": {
+        "name": "network",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" },
+        "description": "The blocked network as the blocklist writes it, with its slash written %2F.",
+        "examples": { "network": { "value": "198.51.100.0/24" } }
+      }
+    },
+    "headers": {
+      "Location": { "description": "Where the resource made can be read.", "schema": { "type": "string" } }
+    },
+    "responses": {
+      "BadRequest": { "description": "The body or a parameter cannot be read.", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } },
+      "Unauthorized": {
+        "description": "No token, or one that is not a token, was removed or has expired.",
+        "headers": { "WWW-Authenticate": { "schema": { "type": "string" } } },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "Forbidden": {
+        "description": "The token's role does not allow it.",
+        "headers": { "WWW-Authenticate": { "schema": { "type": "string" } } },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "NotFound": { "description": "No such resource.", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } },
+      "Conflict": { "description": "It exists already.", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } },
+      "Refused": { "description": "The panel's checks refused it; the detail says why.", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } },
+      "NoChanges": { "description": "This server takes no changes now, as a failover replica; the detail says why.", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+    },
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": ["type", "title", "status", "detail"],
+        "properties": {
+          "type": { "type": "string", "const": "about:blank" },
+          "title": { "type": "string" },
+          "status": { "type": "integer" },
+          "detail": { "type": "string" }
+        }
+      },
+      "UserList": {
+        "type": "object",
+        "required": ["users", "codes", "radius"],
+        "properties": {
+          "users": { "type": "array", "items": { "$ref": "#/components/schemas/User" } },
+          "codes": { "type": "boolean", "description": "Whether the VPN asks every user for an authenticator code after the password." },
+          "radius": { "type": "boolean", "description": "Whether a RADIUS server checks the passwords, so the passwords and keys the panel sets are not used." }
+        }
+      },
+      "User": {
+        "type": "object",
+        "required": ["name", "groups", "locked", "authenticator", "emails", "setup_link_expires", "vacation_until"],
+        "properties": {
+          "name": { "type": "string" },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "locked": { "type": "boolean" },
+          "authenticator": { "type": "boolean", "description": "Whether the user has an authenticator key." },
+          "emails": { "type": "array", "items": { "type": "string" }, "description": "The user's addresses, their email first." },
+          "setup_link_expires": { "type": ["integer", "null"], "description": "While the user's setup link works, when it stops, in Unix seconds." },
+          "vacation_until": { "type": ["integer", "null"], "description": "While the user is on vacation, when it ends, in Unix seconds." }
+        }
+      },
+      "NewUser": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "description": "1 to 64 letters, digits, dots, underscores, at signs, plus signs and hyphens, not starting with a hyphen." },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "password": { "type": ["string", "null"], "description": "Generated when left out." },
+          "email": { "type": "string", "description": "The address onboarding goes to." }
+        }
+      },
+      "UserChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "groups": { "type": "array", "items": { "type": "string" }, "description": "Takes effect at the user's next connection." },
+          "email": { "type": "string", "description": "An empty email removes it." }
+        }
+      },
+      "NewPassword": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "password": { "type": ["string", "null"], "description": "Generated when left out." } }
+      },
+      "Kit": {
+        "type": "object",
+        "description": "What a client needs to connect, with the password and authenticator key a change set, shown only this once.",
+        "required": ["user", "groups", "address", "camouflage", "pin", "authorities", "password", "authenticator", "codes", "cisco"],
+        "properties": {
+          "user": { "type": "string" },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "address": { "type": "string", "description": "The server, as host or host:port." },
+          "camouflage": { "type": ["string", "null"], "description": "The secret a client adds to the address when ocserv hides behind camouflage." },
+          "pin": { "type": "string", "description": "The server key's pin, as openconnect's --servercert takes it." },
+          "next_pin": { "type": ["string", "null"], "description": "The pin of a new key that waits to replace the server's." },
+          "authorities": { "type": "array", "items": { "type": "object", "required": ["name", "pem"], "properties": { "name": { "type": "string" }, "pem": { "type": "string" } } }, "description": "The CA certificates for clients that trust a CA rather than a pin." },
+          "password": { "type": ["string", "null"] },
+          "authenticator": {
+            "oneOf": [
+              { "type": "null" },
+              { "type": "object", "required": ["key", "uri"], "properties": { "key": { "type": "string", "description": "Base32, for typing into an app." }, "uri": { "type": "string", "description": "The otpauth URI a QR code holds." } } }
+            ]
+          },
+          "codes": { "type": "boolean" },
+          "cisco": { "type": "boolean", "description": "Whether Cisco Secure Client can connect." },
+          "profile": { "type": ["string", "null"], "description": "The AnyConnect profile's file name, when ocserv sends one." }
+        }
+      },
+      "Group": {
+        "type": "object",
+        "required": ["name", "members", "settings"],
+        "properties": {
+          "name": { "type": "string" },
+          "members": { "type": "array", "items": { "type": "string" } },
+          "settings": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/Settings" }], "description": "The group's own settings; null without a settings file." }
+        }
+      },
+      "Settings": {
+        "type": "object",
+        "description": "A group's own settings. One left out is inherited from the server.",
+        "properties": {
+          "routes": { "type": "array", "items": { "type": "string" }, "description": "Networks sent through the tunnel, or default for every network." },
+          "dns": { "type": "array", "items": { "type": "string" } },
+          "download": { "type": ["integer", "null"], "description": "The most the server sends a client, in bytes per second, kept to a thousandth of a megabit per second as the Groups page keeps it." },
+          "upload": { "type": ["integer", "null"], "description": "The most the server takes from a client, in bytes per second." },
+          "restrict": { "type": ["boolean", "null"], "description": "Whether traffic outside the routes is dropped." },
+          "extra": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "Further ocserv options the settings pages offer, by option name." }
+        }
+      },
+      "Firewall": {
+        "type": "object",
+        "required": ["applied", "draft", "changes", "counts", "applied_by", "applied_at"],
+        "properties": {
+          "applied": { "$ref": "#/components/schemas/Policy" },
+          "draft": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/Policy" }] },
+          "changes": { "type": "array", "items": { "type": "string" }, "description": "What the draft changes, a line each." },
+          "counts": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "The packets each rule matched, by counter name." },
+          "applied_by": { "type": "string" },
+          "applied_at": { "type": "integer" }
+        }
+      },
+      "Policy": {
+        "type": "object",
+        "required": ["rules"],
+        "properties": {
+          "rules": { "type": "array", "items": { "$ref": "#/components/schemas/Rule" } },
+          "networks": { "type": "array", "items": { "type": "object" }, "description": "Named networks, as the Firewall page shows them." },
+          "devices": { "type": "array", "items": { "type": "object" } },
+          "services": { "type": "array", "items": { "type": "object" } },
+          "address_groups": { "type": "array", "items": { "type": "object" } },
+          "service_groups": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "RuleForm": {
+        "type": "object",
+        "required": ["action", "from", "to", "service", "log", "remark"],
+        "properties": {
+          "action": { "type": "string", "enum": ["allow", "deny"] },
+          "from": { "$ref": "#/components/schemas/Address" },
+          "to": { "$ref": "#/components/schemas/Address" },
+          "service": { "$ref": "#/components/schemas/Service" },
+          "log": { "type": "boolean", "description": "Whether each connection the rule matches goes on Live events." },
+          "schedule": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/Schedule" }] },
+          "remark": { "type": "string" }
+        }
+      },
+      "Rule": {
+        "type": "object",
+        "required": ["id", "action", "from", "to", "service", "enabled", "log", "by", "created"],
+        "properties": {
+          "id": { "type": "integer" },
+          "action": { "type": "string", "enum": ["allow", "deny"] },
+          "from": { "$ref": "#/components/schemas/Address" },
+          "to": { "$ref": "#/components/schemas/Address" },
+          "service": { "$ref": "#/components/schemas/Service" },
+          "enabled": { "type": "boolean" },
+          "log": { "type": "boolean" },
+          "schedule": { "$ref": "#/components/schemas/Schedule" },
+          "remark": { "type": "string" },
+          "kept": { "type": "string", "enum": ["client_to_client"], "description": "The environment setting that keeps the rule." },
+          "by": { "type": "string", "description": "Who added it." },
+          "created": { "type": "integer" }
+        }
+      },
+      "Address": {
+        "oneOf": [
+          { "type": "string", "enum": ["anywhere", "clients"], "description": "Any address, or every VPN client and the networks they publish." },
+          { "type": "object", "required": ["user"], "additionalProperties": false, "properties": { "user": { "type": "string" } }, "description": "A VPN user's sessions." },
+          { "type": "object", "required": ["group"], "additionalProperties": false, "properties": { "group": { "type": "string" } }, "description": "A group's sessions." },
+          { "type": "object", "required": ["network"], "additionalProperties": false, "properties": { "network": { "type": "string" } }, "description": "A network in CIDR notation." },
+          { "type": "object", "required": ["object"], "additionalProperties": false, "properties": { "object": { "type": "string" } }, "description": "A named network, device or address group." }
+        ]
+      },
+      "Service": {
+        "oneOf": [
+          { "type": "string", "const": "any" },
+          { "type": "object", "required": ["named"], "additionalProperties": false, "properties": { "named": { "type": "string" } }, "description": "A named service or service group." },
+          {
+            "type": "object",
+            "required": ["entries"],
+            "additionalProperties": false,
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    { "type": "string", "const": "icmp" },
+                    { "type": "object", "required": ["tcp"], "additionalProperties": false, "properties": { "tcp": { "type": "string", "examples": ["443", "8000-8080"] } } },
+                    { "type": "object", "required": ["udp"], "additionalProperties": false, "properties": { "udp": { "type": "string", "examples": ["53"] } } }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Schedule": {
+        "type": "object",
+        "required": ["days", "start", "end"],
+        "description": "When a rule applies, in the server's time zone. An end before the start runs past midnight.",
+        "properties": {
+          "days": { "type": "array", "items": { "type": "string", "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] } },
+          "start": { "type": "string", "examples": ["09:00"] },
+          "end": { "type": "string", "examples": ["17:30"] }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "required": ["id", "user", "state", "connected_at", "udp"],
+        "properties": {
+          "id": { "type": "integer" },
+          "user": { "type": "string" },
+          "group": { "type": ["string", "null"] },
+          "state": { "type": "string" },
+          "remote_ip": { "type": ["string", "null"], "description": "The address the client connected from." },
+          "vpn_ipv4": { "type": ["string", "null"] },
+          "vpn_ipv6": { "type": ["string", "null"] },
+          "user_agent": { "type": ["string", "null"] },
+          "hostname": { "type": ["string", "null"] },
+          "connected_at": { "type": "integer", "description": "Unix seconds." },
+          "received": { "type": ["integer", "null"], "description": "Bytes the server received through the tunnel." },
+          "sent": { "type": ["integer", "null"], "description": "Bytes the server sent through the tunnel." },
+          "udp": { "type": "boolean", "description": "Whether the session also uses DTLS over UDP." },
+          "tls_group": { "type": ["string", "null"] },
+          "method": { "type": ["string", "null"], "description": "How the session signed in." }
+        }
+      },
+      "Ban": {
+        "type": "object",
+        "required": ["address", "score", "lifts_in"],
+        "properties": {
+          "address": { "type": "string", "description": "An IPv4 address, or the first address of a banned IPv6 /64." },
+          "score": { "type": "integer" },
+          "lifts_in": { "type": ["integer", "null"], "description": "Seconds until the ban lifts." }
+        }
+      },
+      "BanPoints": {
+        "type": "object",
+        "required": ["address", "score"],
+        "properties": { "address": { "type": "string" }, "score": { "type": "integer" } }
+      },
+      "Block": {
+        "type": "object",
+        "required": ["network", "since", "until", "by", "reason"],
+        "properties": {
+          "network": { "type": "string", "description": "In CIDR notation." },
+          "since": { "type": "integer", "description": "Unix seconds." },
+          "until": { "type": ["integer", "null"], "description": "Unix seconds; null for a block that stays until it is lifted." },
+          "by": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      },
+      "Status": {
+        "oneOf": [
+          { "type": "object", "required": ["state"], "properties": { "state": { "const": "offline" } } },
+          {
+            "type": "object",
+            "required": ["state", "up_since", "active_sessions", "total_sessions", "auth_failures", "banned_addresses"],
+            "properties": {
+              "state": { "const": "online" },
+              "up_since": { "type": "integer", "description": "Unix seconds." },
+              "active_sessions": { "type": "integer" },
+              "total_sessions": { "type": "integer", "description": "Sessions closed in the current statistics period." },
+              "auth_failures": { "type": "integer" },
+              "banned_addresses": { "type": "integer" }
+            }
+          }
+        ]
+      },
+      "Setting": {
+        "type": "object",
+        "required": ["name", "apply", "source", "running", "stored"],
+        "properties": {
+          "name": { "type": "string" },
+          "apply": { "type": "string", "enum": ["reload", "start"], "description": "Whether a change takes effect with a reload or at the next start." },
+          "source": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["environment", "panel", "default", "override", "image", "host"] },
+              "by": { "type": "string", "description": "For an override, the file or OCSERV_CONF_* variable that sets it." }
+            }
+          },
+          "running": { "type": "string", "description": "The value the server uses; empty when unset or overridden." },
+          "stored": { "type": ["string", "null"], "description": "The value the panel stored, which waits for the next start when it differs." }
+        }
+      },
+      "AuditRecord": {
+        "type": "object",
+        "required": ["time", "actor", "from", "action", "result", "detail"],
+        "properties": {
+          "time": { "type": "string", "format": "date-time" },
+          "actor": { "type": "string", "description": "The admin, or for an API request the admin and the token, as alex via token deploy, or the service token, as token terraform." },
+          "from": { "type": "string" },
+          "action": { "type": "string" },
+          "result": { "type": "string", "enum": ["allowed", "denied"] },
+          "detail": { "type": "string" },
+          "server": { "type": "string", "description": "In a cluster, the server that recorded it." }
+        }
+      }
+    }
+  }
+}

@@ -3,8 +3,11 @@
 //! the name users see, and every other one as its backup, so a client that
 //! cannot reach one tries the next. One list serves every server of a
 //! cluster: this server joins it at its own address when the list leaves it
-//! out. ocserv sends the same profile to every signed-in client; other
-//! clients do not read it.
+//! out. With camouflage, every address carries the secret, and the profile
+//! turns off the clients' captive portal detection, which probes the address
+//! without the secret and gives up when camouflage refuses the probe. ocserv
+//! sends the same profile to every signed-in client; other clients do not
+//! read it.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -93,8 +96,10 @@ fn split_name(entry: &str) -> Result<(&str, Option<String>), String> {
 }
 
 /// The profile listing `servers`, with this server, at `this`, first when
-/// they leave it out. Each server's backups are all the others.
-pub fn profile(servers: &[Server], this: &VpnAddress) -> String {
+/// they leave it out. Each server's backups are all the others. With the
+/// camouflage `secret`, every address carries it after `/?`, the names
+/// users see leave it out, and the clients' captive portal detection is off.
+pub fn profile(servers: &[Server], this: &VpnAddress, secret: Option<&str>) -> String {
     let mut all: Vec<Server> = Vec::with_capacity(servers.len() + 1);
     if !servers.iter().any(|server| server.address == *this) {
         all.push(Server {
@@ -103,29 +108,40 @@ pub fn profile(servers: &[Server], this: &VpnAddress) -> String {
         });
     }
     all.extend(servers.iter().cloned());
+    let reached = |address: &VpnAddress| match secret {
+        Some(secret) => format!("{}/?{secret}", address.text()),
+        None => address.text(),
+    };
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <AnyConnectProfile xmlns=\"http://schemas.xmlsoap.org/encoding/\" \
          xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-         xsi:schemaLocation=\"http://schemas.xmlsoap.org/encoding/ AnyConnectProfile.xsd\">\n\
-         \t<ServerList>\n",
+         xsi:schemaLocation=\"http://schemas.xmlsoap.org/encoding/ AnyConnectProfile.xsd\">\n",
     );
+    if secret.is_some() {
+        xml.push_str(
+            "\t<ClientInitialization>\n\
+             \t\t<DisableCaptivePortalDetection UserControllable=\"false\">true\
+             </DisableCaptivePortalDetection>\n\
+             \t</ClientInitialization>\n",
+        );
+    }
+    xml.push_str("\t<ServerList>\n");
     for server in &all {
-        let address = server.address.text();
         let name = match &server.name {
             Some(name) => name.clone(),
-            None => address.clone(),
+            None => server.address.text(),
         };
         xml.push_str("\t\t<HostEntry>\n");
         xml.push_str(&format!("\t\t\t<HostName>{}</HostName>\n", escaped(&name)));
         xml.push_str(&format!(
             "\t\t\t<HostAddress>{}</HostAddress>\n",
-            escaped(&address)
+            escaped(&reached(&server.address))
         ));
         let backups: Vec<String> = all
             .iter()
             .filter(|other| other.address != server.address)
-            .map(|other| other.address.text())
+            .map(|other| reached(&other.address))
             .collect();
         if !backups.is_empty() {
             xml.push_str("\t\t\t<BackupServerList>\n");
@@ -160,23 +176,47 @@ fn escaped(text: &str) -> String {
 }
 
 /// Writes to `path`, readable by ocserv's workers, the profile that
-/// BACKUP_SERVERS and this server's address, read through `get`, make.
+/// BACKUP_SERVERS, CAMOUFLAGE_SECRET and this server's address, read through
+/// `get`, make. BACKUP_SERVERS must list a server, or the secret be set.
 pub fn write<F>(get: &F, path: &Path) -> Result<(), String>
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let listed = match get("BACKUP_SERVERS") {
+    let text = |name: &str| match get(name) {
         Some(value) => value
             .into_string()
-            .map_err(|value| format!("BACKUP_SERVERS is not valid UTF-8: {value:?}"))?,
-        None => return Err("BACKUP_SERVERS is not set".to_owned()),
+            .map(Some)
+            .map_err(|value| format!("{name} is not valid UTF-8: {value:?}")),
+        None => Ok(None),
     };
-    let servers = parse(&listed)?;
-    if servers.is_empty() {
-        return Err("BACKUP_SERVERS lists no server".to_owned());
+    let servers = match text("BACKUP_SERVERS")? {
+        Some(listed) => parse(&listed)?,
+        None => Vec::new(),
+    };
+    let secret = match text("CAMOUFLAGE_SECRET")? {
+        Some(secret) if secret.is_empty() => None,
+        Some(secret) => {
+            if !secret
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "._~-".contains(character))
+            {
+                return Err(
+                    "CAMOUFLAGE_SECRET may only contain letters, digits and . _ ~ -".to_owned(),
+                );
+            }
+            Some(secret)
+        }
+        None => None,
+    };
+    if servers.is_empty() && secret.is_none() {
+        return Err(
+            "there is nothing to put in the profile: BACKUP_SERVERS lists no server and \
+             camouflage is off"
+                .to_owned(),
+        );
     }
     let this = crate::config::vpn_address(get).map_err(|error| error.to_string())?;
-    files::write_readable(path, profile(&servers, &this).as_bytes())
+    files::write_readable(path, profile(&servers, &this, secret.as_deref()).as_bytes())
 }
 
 #[cfg(test)]
@@ -250,7 +290,7 @@ mod tests {
     #[test]
     fn every_server_lists_the_others_as_its_backups_and_this_one_comes_first_when_missing() {
         let servers = parse("vpn2.example.com[Second <office> & co]").unwrap();
-        let xml = profile(&servers, &at("vpn1.example.com", 4443));
+        let xml = profile(&servers, &at("vpn1.example.com", 4443), None);
         assert_eq!(
             xml,
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -281,7 +321,7 @@ mod tests {
     fn a_list_that_names_this_server_keeps_its_name_and_order() {
         let servers =
             parse("vpn2.example.com[Second office],vpn1.example.com[Main office]").unwrap();
-        let xml = profile(&servers, &at("VPN1.example.com", 443));
+        let xml = profile(&servers, &at("VPN1.example.com", 443), None);
         let entries: Vec<&str> = xml.matches("<HostName>").collect();
         assert_eq!(entries.len(), 2);
         let second = xml.find("<HostName>Second office</HostName>").unwrap();
@@ -290,6 +330,7 @@ mod tests {
         let alone = profile(
             &parse("vpn1.example.com").unwrap(),
             &at("vpn1.example.com", 443),
+            None,
         );
         assert!(!alone.contains("BackupServerList"), "{alone}");
     }
@@ -328,8 +369,13 @@ mod tests {
             "{xml}"
         );
         for (values, problem) in [
-            (&[][..], "not set"),
+            (&[][..], "nothing to put in the profile"),
             (&[("BACKUP_SERVERS", " , ")][..], "lists no server"),
+            (&[("CAMOUFLAGE_SECRET", "")][..], "camouflage is off"),
+            (
+                &[("CAMOUFLAGE_SECRET", "two words")][..],
+                "may only contain",
+            ),
             (
                 &[
                     ("BACKUP_SERVERS", "vpn2.example.com"),
@@ -341,5 +387,55 @@ mod tests {
             let error = write(&environment(values), &path).unwrap_err();
             assert!(error.contains(problem), "{error}");
         }
+    }
+
+    #[test]
+    fn with_camouflage_every_address_carries_the_secret_and_captive_portal_detection_is_off() {
+        let servers = parse("vpn2.example.com[Second office]").unwrap();
+        let xml = profile(&servers, &at("vpn1.example.com", 4443), Some("hidden-door"));
+        assert!(
+            xml.contains(
+                "\t<ClientInitialization>\n\
+                 \t\t<DisableCaptivePortalDetection UserControllable=\"false\">true\
+                 </DisableCaptivePortalDetection>\n\
+                 \t</ClientInitialization>\n\
+                 \t<ServerList>\n"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<HostName>vpn1.example.com:4443</HostName>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<HostAddress>vpn1.example.com:4443/?hidden-door</HostAddress>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<HostName>Second office</HostName>"), "{xml}");
+        assert_eq!(
+            xml.matches("<HostAddress>vpn2.example.com/?hidden-door</HostAddress>")
+                .count(),
+            2,
+            "{xml}"
+        );
+        let plain = profile(&servers, &at("vpn1.example.com", 4443), None);
+        assert!(!plain.contains("ClientInitialization"), "{plain}");
+        assert!(!plain.contains("/?"), "{plain}");
+
+        let dir = TestDir::new();
+        let path = dir.path().join("camouflage.xml");
+        let get = |name: &str| match name {
+            "CAMOUFLAGE_SECRET" => Some(OsString::from("hidden-door")),
+            "SRV_CN" => Some(OsString::from("vpn1.example.com")),
+            "LISTEN_PORT" => Some(OsString::from("443")),
+            _ => None,
+        };
+        write(&get, &path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("<HostAddress>vpn1.example.com/?hidden-door</HostAddress>"),
+            "{written}"
+        );
+        assert!(!written.contains("BackupServerList"), "{written}");
     }
 }

@@ -1,6 +1,6 @@
 {% extends "portal_shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Your account</h1><p class="sub">Your password, authenticator app, passkeys and VPN connections</p></div></div>
+<div class="page-h"><div><h1 class="h1">Your account</h1><p class="sub">Your password, authenticator app, passkeys, linked sign-ins and VPN connections</p></div></div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
@@ -10,11 +10,11 @@
 {% if recent %}
 <form class="stack account-form" method="post" action="/account/password">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<div class="field"><label class="label" for="current">Current password</label><input class="input" id="current" name="current" type="password" autocomplete="current-password" required></div>
+{% if let Some(provider) = provider %}<p class="hint">You signed in through {{ provider }}, so your current password is not needed.</p>{% else %}<div class="field"><label class="label" for="current">Current password</label><input class="input" id="current" name="current" type="password" autocomplete="current-password" required></div>{% endif %}
 <div class="field"><label class="label" for="new">New password</label><input class="input" id="new" name="new" type="password" autocomplete="new-password" minlength="{{ min_length }}" required><span class="hint">At least {{ min_length }} characters.</span></div>
 <div class="field"><label class="label" for="repeat">New password again</label><input class="input" id="repeat" name="repeat" type="password" autocomplete="new-password" minlength="{{ min_length }}" required></div>
 <p class="hint">Changing it ends your other VPN connections and portal sessions.</p>
-<div><button class="btn btn-primary btn-icon" type="submit" aria-label="Change password" data-tip="Change password"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PASSWORD }}"></path></svg></button></div>
+<div><button class="btn btn-primary" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PASSWORD }}"></path></svg>Change password</button></div>
 </form>
 {% else %}
 <p class="empty">Changing your password needs a recent sign-in. Sign out and sign in again, then change it.</p>
@@ -30,13 +30,13 @@
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <p class="empty">To use a new phone or app, replace your key. You need a code from your current app first. The old key stops working when the new one is set up.</p>
 <div class="field"><label class="label" for="old-code">Code from your current authenticator app</label><input class="input mono" id="old-code" name="old_code" inputmode="numeric" autocomplete="one-time-code" required></div>
-<div><button class="btn btn-icon" type="submit" aria-label="Replace the key" data-tip="Replace the key"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button></div>
+<div><button class="btn" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg>Replace the key</button></div>
 <p class="hint">No longer have your current app? An admin can reset your authenticator.</p>
 </form>
 {% else %}
 <div class="stack">
 <p class="empty">The VPN asks for a code from an authenticator app after your password. You have no key yet.</p>
-<form method="post" action="/key"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-primary btn-icon" type="submit" aria-label="Set up the authenticator app" data-tip="Set up the authenticator app"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::QR_CODE }}"></path></svg></button></form>
+<form method="post" action="/key"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-primary" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::QR_CODE }}"></path></svg>Set up the authenticator app</button></form>
 </div>
 {% endif %}
 </div>
@@ -65,7 +65,7 @@
 <form class="rule-form" data-passkey-add hidden>
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="field field-wide"><label class="label" for="passkey-name">Name for a new passkey</label><input class="input" id="passkey-name" name="name" maxlength="{{ name_chars }}" placeholder="Phone" autocomplete="off" required></div>
-<div class="field"><button class="btn btn-primary btn-icon" type="submit" aria-label="Add a passkey" data-tip="Add a passkey"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FINGERPRINT }}"></path></svg></button></div>
+<div class="field"><button class="btn btn-primary" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FINGERPRINT }}"></path></svg>Add a passkey</button></div>
 </form>
 <div class="callout callout-bad" role="alert" data-passkey-error hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning }}"></path></svg><span></span></div>
 <noscript><p class="empty">Adding a passkey needs JavaScript. It is turned off in this browser.</p></noscript>
@@ -75,6 +75,56 @@
 </div>
 {% endif %}
 </section>
+{% if !linked.is_empty() || !link_options.is_empty() || !link_directories.is_empty() || access_link.is_some() %}
+<section class="card" aria-labelledby="linked-title">
+<div class="card-h"><h2 class="card-t" id="linked-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ID_CARD }}"></path></svg>Linked sign-ins</h2><span class="pill {% if linked.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if linked.is_empty() %}None{% else %}{{ linked.len() }}{% endif %}</span></div>
+<p class="card-b empty">{% if link_directories.is_empty() %}A linked account signs you in to this portal through its provider.{% else %}A linked account signs you in to this portal through its provider or directory.{% endif %}</p>
+{% if !linked.is_empty() %}
+<ul class="channel-list key-list">
+{% for row in linked %}
+<li class="channel-item">
+<div class="channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ID_CARD }}"></path></svg><div class="channel-text"><div class="channel-kind">{{ row.provider }}{% if let Some(label) = row.label %}: {{ label }}{% endif %}</div><div class="channel-status"><span class="cell-sub">Linked <time datetime="{{ row.linked.iso }}" data-local-time="date">{{ row.linked.text }} UTC</time></span><span class="cell-sub">{% if let Some(used) = row.last_used %}Last used <time datetime="{{ used.iso }}" data-local-time="date">{{ used.text }} UTC</time>{% else %}Not used yet{% endif %}</span></div></div></div>
+<div class="act-row"><button class="btn btn-sm btn-icon" type="button" commandfor="unlink-{{ loop.index }}-dialog" command="show-modal" aria-label="Unlink {{ row.provider }}" data-tip="Unlink"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="unlink-{{ loop.index }}-dialog" aria-labelledby="unlink-{{ loop.index }}-title">
+<form method="post" action="/account/identities/unlink"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="issuer" value="{{ row.issuer }}"><input type="hidden" name="subject" value="{{ row.subject }}">
+<div class="card-h"><h2 class="card-t" id="unlink-{{ loop.index }}-title">Unlink {{ row.provider }}?</h2></div>
+<p class="card-b empty">Its button stops signing you in to this portal.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="unlink-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Unlink</button></div>
+</form>
+</dialog></div>
+</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if !link_options.is_empty() || !link_directories.is_empty() || access_link.is_some() %}
+<div class="card-b link-options">
+{% for option in link_options %}<form method="post" action="/account/identities/link"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="provider" value="{{ option.id }}"><button class="btn" type="submit">{{ crate::brands::mark(option.preset)|safe }}Link {{ option.name }}</button></form>
+{% endfor %}
+{% for directory in link_directories %}<button class="btn" type="button" commandfor="link-ldap-{{ loop.index }}-dialog" command="show-modal"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TREE_STRUCTURE }}"></path></svg>Link {{ directory.name }}</button>
+<dialog class="card modal" id="link-ldap-{{ loop.index }}-dialog" aria-labelledby="link-ldap-{{ loop.index }}-title">
+<form method="post" action="/account/identities/directory"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="directory" value="{{ directory.id }}">
+<div class="card-h"><h2 class="card-t" id="link-ldap-{{ loop.index }}-title">Link {{ directory.name }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="link-ldap-{{ loop.index }}-name">User name</label><input class="input" id="link-ldap-{{ loop.index }}-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="link-ldap-{{ loop.index }}-password">Password</label><input class="input" id="link-ldap-{{ loop.index }}-password" name="password" type="password" autocomplete="off" required></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="link-ldap-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Link</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% if let Some(email) = access_link %}<button class="btn" type="button" commandfor="link-access-dialog" command="show-modal">{{ crate::brands::mark(&crate::identities::Preset::CloudflareAccess)|safe }}Link Cloudflare Access</button>
+<dialog class="card modal" id="link-access-dialog" aria-labelledby="link-access-title">
+<form method="post" action="/account/identities/access"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="link-access-title">Link Cloudflare Access?</h2></div>
+<p class="card-b empty">{% if email.is_empty() %}Your Cloudflare Access sign-in{% else %}Signing in to Cloudflare Access as {{ email }}{% endif %} then signs you in to this portal.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="link-access-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Link</button></div>
+</form>
+</dialog>
+{% endif %}
+</div>
+{% endif %}
+</section>
+{% endif %}
 <section class="card" aria-labelledby="sessions-title">
 <div class="card-h"><h2 class="card-t" id="sessions-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ plugs_icon }}"></path></svg>VPN connections</h2></div>
 {% if rows.is_empty() %}

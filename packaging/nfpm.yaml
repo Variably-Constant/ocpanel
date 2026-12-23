@@ -12,8 +12,8 @@ version: ${VERSION}
 release: 1
 section: net
 priority: optional
-maintainer: Variably Constant <https://github.com/Variably-Constant/ocpanel>
-description: The web admin panel and user portal for an OpenConnect VPN server
+maintainer: Variably Constant <admin@variablyconstant.com>
+description: A web admin panel and user portal for an OpenConnect VPN server
 vendor: Variably Constant
 homepage: https://github.com/Variably-Constant/ocpanel
 license: GPL-3.0-only
@@ -62,6 +62,21 @@ contents:
     packager: apk
     file_info:
       mode: 0755
+  - src: packaging/ocpanel-failover.service
+    dst: /usr/lib/systemd/system/ocpanel-failover.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-failover.service
+    dst: /usr/lib/systemd/system/ocpanel-failover.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-failover.openrc
+    dst: /etc/init.d/ocpanel-failover
+    packager: apk
+    file_info:
+      mode: 0755
 
 scripts:
   postinstall: packaging/package-postinstall.sh
@@ -75,7 +90,7 @@ apk:
   # /etc/apk/keys and abuild's packages name.
   signature:
     key_file: ${APK_SIGNING_KEY_FILE}
-    key_name: packages.variablyconstant.com
+    key_name: packages.ocpanel.app
 
 rpm:
   signature:

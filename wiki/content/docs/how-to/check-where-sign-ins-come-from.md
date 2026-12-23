@@ -3,17 +3,17 @@ title: Check Where Sign-ins Come From
 weight: 4
 ---
 
-The admin panel's location checks score each sign-in to the VPN and to the panel from 0 to 100, by where it comes from against where and how the account signed in before. From 50, the sign-in goes through with an alert. From 80, it is refused, once the account has 30 days and 10 sign-ins of history and is not on vacation. A stolen password used from the other side of the world is stopped, while a phone whose carrier moves it between networks is not. The checks need the panel, `PANEL_ENABLED=true`, and are off until you turn them on.
+The admin panel's location checks score each sign-in to the VPN and to the panel from 0 to 100, by where it comes from against where and how the account signed in before. From 50, the sign-in goes through with an alert. From 80, it is refused, once the account has 30 days and 10 sign-ins of history and is not on vacation. A stolen password used from the other side of the world is stopped, while a phone whose carrier moves it between networks is not. The checks need the panel, `PANEL_ENABLED=true`, and are on unless you turn them off.
 
-## 1. Turn the checks on
+## 1. Turn the checks on or off
 
 ### In the admin panel
 
-On **Bans**, the **Location checks** card has the setting. Choose **On**, set how often the panel looks for newer data, 6 hours unless you change it, and select **Save**. Only owners change it.
+On the **Bans** page's **Location checks** tab, the card has the setting: **On** or **Off**, and how often the panel looks for newer data, 6 hours unless you change it. Select **Save**. Only owners change it.
 
 ![The Location checks card on the Bans page, on, with DB-IP City Lite and ASN Lite in use and the last download two hours ago](/images/panel/location-checks.png)
 
-Turning the checks on downloads DB-IP City Lite and ASN Lite, about 65 MB, into `/var/lib/ocpanel/geoip`: at once from the panel, or five minutes after ocpanel starts. They take about 140 MB there and in the panel helper's memory, and until they are read, sign-ins go through unchecked. With the key of a free MaxMind account, set as for [the country rules](../block-countries/#2-use-maxmind-geolite2-instead-optional), the panel downloads MaxMind GeoLite2 City and ASN instead.
+While the checks are on, the panel downloads DB-IP City Lite and ASN Lite, about 65 MB, into `/var/lib/ocpanel/geoip`: five minutes after ocpanel starts, or at once when an owner turns them on. They take about 140 MB there and in the panel helper's memory, and until they are read, sign-ins go through unchecked. With the key of a free MaxMind account, set as for [the country rules](../block-countries/#2-use-maxmind-geolite2-instead-optional), the panel downloads MaxMind GeoLite2 City and ASN instead.
 
 ### From the environment
 
@@ -44,7 +44,7 @@ The score stops at 100.
 - A sign-in that goes through is recorded, an unusual one too; a refused one is not.
 - A sign-in from a private address, which no database places, is never refused.
 - A refused admin sees: "This sign-in was refused because it does not fit where this account usually signs in from. An admin has been alerted."
-- For a VPN sign-in, ocserv's session script sends the panel a request and waits at most 5 seconds. A check that cannot run lets the client in, and **Live events** and the alerts say so.
+- For a VPN sign-in, ocserv's session script sends the panel a request and waits at most 5 seconds. A check that cannot run lets the client in, and **Live events** and the alerts show that the sign-in went through unchecked.
 
 ## 3. Get alerted
 

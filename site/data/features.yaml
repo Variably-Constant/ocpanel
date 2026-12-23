@@ -1,0 +1,82 @@
+# The README's features, in its order: one card each on the home page and a
+# section each on the Features page, both linking the feature's page in the
+# docs. icon is Phosphor's name in assets/icons/duotone; docs is the page
+# under https://docs.ocpanel.app/docs/ that covers the feature; shot names
+# the screenshot in assets/screens/light and dark, with its alt text.
+- id: users
+  icon: users-three
+  title: VPN users and groups
+  line: Routes, limits and data allowances for each user and group, and new users onboarded by email.
+  docs: how-to/manage-users/
+  shot:
+    name: users
+    alt: The VPN users page, with the add button beside the title and the table of users with their status, data used, authenticator key and connections
+- id: admins
+  icon: shield-star
+  title: Admins and roles
+  line: Owners, operators and viewers, each with a passkey or an authenticator app as their second factor.
+  docs: how-to/add-two-factor-login/
+  shot:
+    name: admins
+    alt: The admins page, with each admin's role and second factor
+- id: apps
+  icon: app-window
+  title: Apps in the browser
+  line: A user portal that opens web apps, SSH, VNC, RDP, Windows and Linux apps in the browser, without the VPN.
+  docs: how-to/publish-web-apps-through-the-portal/
+  shot:
+    name: portal-apps
+    alt: The user portal's Apps tab, with a web app, an SSH terminal and two desktops to open
+- id: sso
+  icon: fingerprint
+  title: Single sign-on
+  line: The portal is an OpenID Connect provider, so apps such as Grafana and Gitea sign VPN users in.
+  docs: how-to/sign-in-to-apps-with-the-portal/
+  shot:
+    name: sso-apps
+    alt: The single sign-on apps on the Apps page, with the portal's issuer and discovery address, and Grafana with its redirect address and who may use it
+- id: firewall
+  icon: wall
+  title: Firewall policy
+  line: An ordered firewall policy, CrowdSec, country rules and sites connected through the VPN.
+  docs: how-to/control-what-vpn-clients-reach/
+  shot:
+    name: firewall
+    alt: The Firewall page, with the protected rules that always come first and then the rules in order, each allowing or denying traffic, with its hits and state
+- id: alerts
+  icon: bell-ringing
+  title: Location checks and alerts
+  line: Location checks on every sign-in, live events, Prometheus metrics, and alerts by ntfy, Telegram, a webhook or email.
+  docs: how-to/check-where-sign-ins-come-from/
+  shot:
+    name: alerts
+    alt: The alerts page, with the channels alerts are sent on
+- id: failover
+  icon: hard-drives
+  title: Failover
+  line: Failover to a second server, and upgrades without downtime.
+  docs: how-to/set-up-failover/
+  shot:
+    name: failover-primary
+    alt: The failover page of the primary server, with the cluster's members
+- id: backups
+  icon: archive
+  title: Backups and an audit log
+  line: Encrypted backups, and an audit log of every sign-in, refusal and change.
+  docs: how-to/back-up-and-restore-the-server/
+  shot:
+    name: audit
+    alt: The audit log, with sign-ins, refusals and changes
+- id: keys
+  icon: certificate
+  title: Keys and certificates
+  line: Every key graded, VPN users moved to post-quantum keys, and ocserv packages with ML-KEM key exchange and ML-DSA keys.
+  docs: how-to/move-to-post-quantum-keys/
+  shot:
+    name: certificates-server
+    alt: The Keys and certificates page, with the server's key, its signature and its standing
+- id: packages
+  icon: seal-check
+  title: Signed packages
+  line: Signed packages and repositories for Debian, Ubuntu, Fedora, RHEL and Alpine.
+  docs: tutorials/getting-started/

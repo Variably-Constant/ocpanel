@@ -1,11 +1,14 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Dashboard</h1><p class="sub">You are managing container {{ instance }} at {{ host }}.</p></div></div>
+<div class="page-h"><div><h1 class="h1">Dashboard</h1><p class="sub">You are managing {% if !shell.on_host %}container {% endif %}{{ instance }} at {{ host }}.</p></div></div>
+{% if !attention.is_empty() %}
+<section class="callout callout-warn attention" role="status" aria-labelledby="attention-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><div class="attention-body"><h2 class="attention-t" id="attention-title">Needs attention</h2><ul class="attention-list">{% for item in attention %}<li>{{ item.text }} <a href="{{ item.href }}">{{ item.link }}</a></li>{% endfor %}</ul></div></section>
+{% endif %}
 <div class="grid-stats">
 {% for stat in stats %}
 <section class="card stat">
 <div class="stat-top"><h2 class="stat-l">{{ stat.label }}</h2><span class="{{ stat.tone }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ stat.icon }}"></path></svg></span></div>
-<div class="stat-v">{{ stat.value }}</div>
+<div class="stat-v {{ stat.value_tone }}">{{ stat.value }}</div>
 <p class="stat-l">{{ stat.note }}</p>
 </section>
 {% endfor %}

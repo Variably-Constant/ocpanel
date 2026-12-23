@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,30 +21,37 @@ use nix::sys::signal::{SigSet, Signal, kill};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::sys::stat::{Mode, umask};
 use nix::unistd::{Gid, Pid, Uid, User, chown, geteuid};
+use subetha_cxc::claim::{Claim, Claimed};
 use zeroize::Zeroizing;
 
 use crate::alerts::Alerts;
 use crate::audit::Audit;
 use crate::blocklist::Blocklist;
+use crate::check_slots::CheckSlots;
 use crate::cluster::Cluster;
 use crate::config::{FailoverSettings, Settings};
+use crate::console::{self, log_error, log_note, log_warn};
 use crate::events::{self, EventLog, Spool};
+use crate::exclusive::Exclusive;
 use crate::failover::Kind;
 use crate::history::History;
 use crate::host_config::Init;
-use crate::launch::{Launch, MetricsLaunch, PortalLaunch};
+use crate::launch::{Launch, MetricsLaunch, PortalLaunch, ViewsLaunch};
 use crate::occtl::{Control, Occtl};
 use crate::password::Hasher;
-use crate::protocol::{self, Request, Response, VpnSignIn};
+use crate::protocol::{self, Request, Response, Slot, VpnSignIn};
 use crate::replication::Places;
 use crate::server_settings;
-use crate::service::{self, Bootstrap, Failover, Membership, Service, Vpn, VpnCheck};
+use crate::service::{
+    self, Bootstrap, CertificateFile, Failover, Maker, Membership, Prepared, Ran, Service, Vpn,
+    VpnCheck,
+};
 use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::vpnusers::Ocpasswd;
 use crate::{
-    alert_send, alerts, clientcerts, clock, countries, exposure, failover_run, files, firewall,
-    geoip, location, passkey, policy, quota, sites,
+    alert_send, alerts, clientcerts, clock, countries, ddns, exposure, failover_run, files,
+    firewall, geoip, googlepull, location, passkey, policy, quota, sites,
 };
 
 /// The socket the web process talks to, in the runtime directory.
@@ -71,7 +78,7 @@ pub fn run() -> ExitCode {
     match serve() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ocpanel helper: {error}");
+            log_error!("helper", "{error}");
             ExitCode::FAILURE
         }
     }
@@ -96,7 +103,7 @@ fn location_setup(
         true => match location::load_atlas(config_dir, key_set) {
             Ok(atlas) => atlas,
             Err(error) => {
-                eprintln!("ocpanel helper: location checks: {error}");
+                log_warn!("helper", "location checks: {error}");
                 None
             }
         },
@@ -108,21 +115,27 @@ fn location_setup(
         learning: location::Learning::open(&settings.data_dir.join("locations.json"))?,
         wake: Some(wake),
         last: None,
-        users_page: format!(
-            "https://{}:{}/users",
-            settings.host.authority(),
-            settings.port
-        ),
+        users_page: format!("{}/users", panel_origin(settings)),
     })
+}
+
+/// The panel's fixed address, for the links in alerts and the address
+/// identity providers send admins back to: PANEL_PUBLIC_URL, else its host
+/// and port.
+fn panel_origin(settings: &Settings) -> String {
+    match &settings.public_url {
+        Some(url) => url.clone(),
+        None => crate::app::https_origin(&settings.host.authority(), settings.port),
+    }
 }
 
 /// Keeps the location databases current while the location checks are on:
 /// checks FIRST_CHECK after the helper starts, then on the refresh schedule,
 /// and at once when the service wakes it, as when an owner turns the checks
-/// on. Downloads run outside the service's lock; a pass that installed a
+/// on. Downloads run with the service released; a pass that installed a
 /// database has the service read the databases again. What each pass did
 /// goes to the container log.
-fn keep_locations_current(service: &Mutex<Service>, woken: &Receiver<()>, config_dir: &Path) {
+fn keep_locations_current(service: &Exclusive<Service>, woken: &Receiver<()>, config_dir: &Path) {
     let mut wait = geoip::FIRST_CHECK;
     loop {
         match woken.recv_timeout(wait) {
@@ -130,17 +143,17 @@ fn keep_locations_current(service: &Mutex<Service>, woken: &Receiver<()>, config
             Err(RecvTimeoutError::Disconnected) => return,
         }
         wait = geoip::CHECK_EVERY;
-        let plan = match service.lock() {
+        let plan = match service.claim() {
             Ok(service) => service.location_plan(),
-            Err(poisoned) => Err(format!(
-                "the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
             )),
         };
         let (key, refresh) = match plan {
             Ok(Some(plan)) => plan,
             Ok(None) => continue,
             Err(error) => {
-                eprintln!("ocpanel helper: location databases: {error}");
+                log_warn!("helper", "location databases: {error}");
                 continue;
             }
         };
@@ -148,7 +161,7 @@ fn keep_locations_current(service: &Mutex<Service>, woken: &Receiver<()>, config
         let now = match clock::now() {
             Ok(now) => now,
             Err(error) => {
-                eprintln!("ocpanel helper: location databases: {error}");
+                log_warn!("helper", "location databases: {error}");
                 continue;
             }
         };
@@ -156,16 +169,16 @@ fn keep_locations_current(service: &Mutex<Service>, woken: &Receiver<()>, config
         let installed = match &done {
             Ok(installed) => {
                 for copy in installed {
-                    eprintln!("ocpanel helper: location databases: downloaded {copy}");
+                    log_note!("helper", "location databases: downloaded {copy}");
                 }
                 !installed.is_empty()
             }
             Err(error) => {
-                eprintln!("ocpanel helper: the location database download failed: {error}");
+                log_warn!("helper", "the location database download failed: {error}");
                 false
             }
         };
-        let reloaded = match service.lock() {
+        let reloaded = match service.claim() {
             Ok(mut service) => {
                 let reloaded = if installed || service.needs_atlas() {
                     service.reload_atlas(config_dir)
@@ -184,13 +197,299 @@ fn keep_locations_current(service: &Mutex<Service>, woken: &Receiver<()>, config
                 service.note_location_check(now, outcome);
                 reloaded
             }
-            Err(poisoned) => Err(format!(
-                "the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
             )),
         };
         if let Err(error) = reloaded {
-            eprintln!("ocpanel helper: location databases: {error}");
+            log_warn!("helper", "location databases: {error}");
         }
+    }
+}
+
+/// Sends what each log streaming destination has waiting: at start, at once
+/// when the service wakes it, as events are queued or destinations change,
+/// when the wait after a failed send ends, and every `siem::LAST_RETRY`
+/// seconds besides. The sends run with the service released, one
+/// destination after another; a send that fails or is refused reaches the
+/// container log as the service records it.
+fn keep_streaming(service: &Exclusive<Service>, woken: &Receiver<()>) {
+    let mut wait = Duration::ZERO;
+    loop {
+        match woken.recv_timeout(wait) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let idle = Duration::from_secs(crate::siem::LAST_RETRY);
+        let now = match clock::now() {
+            Ok(now) => now,
+            Err(error) => {
+                log_warn!("helper", "log streaming: {error}");
+                wait = idle;
+                continue;
+            }
+        };
+        let (jobs, next) = match service.claim() {
+            Ok(mut service) => service.streaming_jobs(now),
+            Err(broken) => {
+                log_warn!(
+                    "helper",
+                    "log streaming: the helper's state is unusable after a failure: {broken}"
+                );
+                wait = idle;
+                continue;
+            }
+        };
+        let sent = !jobs.is_empty();
+        let done: Vec<_> = jobs.into_iter().map(|job| job.run()).collect();
+        if sent {
+            let recorded = match (clock::now(), service.claim()) {
+                (Ok(now), Ok(mut service)) => service.record_streaming(now, done),
+                (Err(error), _locked) => Err(error),
+                (Ok(_now), Err(broken)) => Err(format!(
+                    "the helper's state is unusable after a failure: {broken}"
+                )),
+            };
+            if let Err(error) = recorded {
+                log_warn!("helper", "log streaming: {error}");
+            }
+        }
+        wait = match (sent, next) {
+            (true, _next) => Duration::ZERO,
+            (false, Some(next)) => Duration::from_secs(next.saturating_sub(now)).min(idle),
+            (false, None) => idle,
+        };
+    }
+}
+
+/// Pulls the people of each Google Workspace pull directory: at start, every
+/// GOOGLE_PULL_MINUTES after, and at once when the service wakes it, as
+/// after an owner adds a pull or starts one. The reads from Google, the new
+/// users' password hashes, in `slots`, and the setup links' emails run with
+/// the service released; a pull that newly fails goes to the container log.
+fn keep_pulling(service: &Exclusive<Service>, slots: &CheckSlots, woken: &Receiver<()>) {
+    let mut wait = Duration::ZERO;
+    loop {
+        match woken.recv_timeout(wait) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let now = match clock::now() {
+            Ok(now) => now,
+            Err(error) => {
+                log_warn!("helper", "Google Workspace pull: {error}");
+                wait = Duration::from_secs(googlepull::DEFAULT_MINUTES * 60);
+                continue;
+            }
+        };
+        let (jobs, minutes) = match service.claim() {
+            Ok(mut service) => (service.pull_jobs(now), service.pull_minutes()),
+            Err(broken) => {
+                log_warn!(
+                    "helper",
+                    "Google Workspace pull: the helper's state is unusable after a failure: \
+                     {broken}"
+                );
+                wait = Duration::from_secs(googlepull::DEFAULT_MINUTES * 60);
+                continue;
+            }
+        };
+        wait = match minutes {
+            Ok(minutes) => Duration::from_secs(minutes.saturating_mul(60)),
+            Err(error) => {
+                log_warn!(
+                    "helper",
+                    "Google Workspace pull: {error}; pulling every {} minutes",
+                    googlepull::DEFAULT_MINUTES
+                );
+                Duration::from_secs(googlepull::DEFAULT_MINUTES * 60)
+            }
+        };
+        if jobs.is_empty() {
+            continue;
+        }
+        let pulled: Vec<googlepull::Pulled> =
+            jobs.iter().map(|job| googlepull::read(job, now)).collect();
+        let mut prepared = Prepared::default();
+        let recorded = loop {
+            let ran = match service.claim() {
+                Ok(mut service) => service.with_prepared(prepared, |service| {
+                    service.record_pulls(now, pulled.clone())
+                }),
+                Err(broken) => {
+                    break Err(format!(
+                        "the helper's state is unusable after a failure: {broken}"
+                    ));
+                }
+            };
+            match ran {
+                Ran::Done(recorded) => break recorded,
+                Ran::Lacking(lacking) => prepared = lacking.prepare(slots),
+            }
+        };
+        let work = match recorded {
+            Ok((work, failures)) => {
+                for failure in failures {
+                    log_warn!("helper", "Google Workspace pull: {failure}");
+                }
+                work
+            }
+            Err(error) => {
+                log_warn!("helper", "Google Workspace pull: {error}");
+                continue;
+            }
+        };
+        let Some(work) = work else {
+            continue;
+        };
+        let done = work.run();
+        let finished = match (clock::now(), service.claim()) {
+            (Ok(now), Ok(mut service)) => service.finish_alone(done, now),
+            (Err(message), _locked) => Response::Error { message },
+            (Ok(_now), Err(broken)) => Response::Error {
+                message: format!("the helper's state is unusable after a failure: {broken}"),
+            },
+        };
+        if let Response::Error { message } = finished {
+            log_warn!(
+                "helper",
+                "Google Workspace pull: the setup links could not be recorded: {message}"
+            );
+        }
+    }
+}
+
+/// Keeps the dynamic DNS name current and checks the VPN's name: at start,
+/// every ddns::CHECK_EVERY after, and at once when the service wakes it, as
+/// after a save. A pass's lookups and updates run with the service
+/// released, and an update that newly fails goes to the container log.
+fn keep_dns_current(service: &Exclusive<Service>, woken: &Receiver<()>) {
+    let mut wait = Duration::ZERO;
+    loop {
+        match woken.recv_timeout(wait) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        wait = ddns::CHECK_EVERY;
+        let now = match clock::now() {
+            Ok(now) => now,
+            Err(error) => {
+                log_warn!("helper", "dynamic DNS: {error}");
+                continue;
+            }
+        };
+        let plan = match service.claim() {
+            Ok(mut service) => service.ddns_plan(now),
+            Err(broken) => {
+                log_warn!(
+                    "helper",
+                    "dynamic DNS: the helper's state is unusable after a failure: {broken}"
+                );
+                continue;
+            }
+        };
+        let Some(plan) = plan else {
+            continue;
+        };
+        let outcome = ddns::run(&mut ddns::Https::new(), &ddns::system_lookup, &plan);
+        let recorded = match service.claim() {
+            Ok(mut service) => service.record_ddns(now, outcome),
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
+            )),
+        };
+        match recorded {
+            Ok(Some(failure)) => log_warn!("helper", "dynamic DNS: {failure}"),
+            Ok(None) => {}
+            Err(error) => log_warn!("helper", "dynamic DNS: {error}"),
+        }
+    }
+}
+
+/// Keeps Cloudflare's published ranges current on the ports behind
+/// Cloudflare's proxy: loads the list `file` keeps into the firewall at
+/// once, then reads Cloudflare's IPs API at start and every
+/// cloudflare_ranges::CHECK_EVERY after, with the service released. A list
+/// whose etag differs from the one kept is kept, loaded into the firewall,
+/// and `launch` wakes the launch check, so that the web process admits it
+/// too. A read that fails leaves the list in force, and goes to the
+/// container log until a read succeeds or fails otherwise.
+fn keep_cloudflare_ranges(service: &Exclusive<Service>, file: &Path, launch: &Sender<()>) {
+    let mut kept = match crate::cloudflare_ranges::kept(file) {
+        Ok(kept) => kept,
+        Err(error) => {
+            log_warn!(
+                "helper",
+                "the Cloudflare ranges kept are unreadable, so the next read sets them: {error}"
+            );
+            None
+        }
+    };
+    if let Some(ranges) = &kept {
+        admit_cloudflare(service, ranges);
+    }
+    let mut reported: Option<String> = None;
+    loop {
+        match crate::cloudflare_ranges::read() {
+            Ok(read) => {
+                reported = None;
+                let changed = match &kept {
+                    Some(kept) => kept.etag != read.etag,
+                    None => true,
+                };
+                if changed {
+                    if let Err(error) = crate::cloudflare_ranges::keep(file, &read) {
+                        log_warn!(
+                            "helper",
+                            "the Cloudflare ranges could not be kept for a restart: {error}"
+                        );
+                    }
+                    admit_cloudflare(service, &read);
+                    if let Err(stopped) = launch.send(()) {
+                        log_warn!(
+                            "helper",
+                            "the web process admits the new Cloudflare ranges at its next launch check: {stopped}"
+                        );
+                    }
+                    log_note!(
+                        "helper",
+                        "Cloudflare's ranges: {} admitted, list {}",
+                        read.networks.len(),
+                        read.etag
+                    );
+                    kept = Some(read);
+                }
+            }
+            Err(error) => {
+                if reported.as_ref() != Some(&error) {
+                    log_warn!(
+                        "helper",
+                        "Cloudflare's ranges could not be read, so the ports keep those they admit: {error}"
+                    );
+                    reported = Some(error);
+                }
+            }
+        }
+        thread::sleep(crate::cloudflare_ranges::CHECK_EVERY);
+    }
+}
+
+/// Has the firewall admit `ranges` on the ports behind Cloudflare's proxy;
+/// a failure goes to the container log.
+fn admit_cloudflare(service: &Exclusive<Service>, ranges: &crate::cloudflare_ranges::Ranges) {
+    let admitted = ranges
+        .networks()
+        .and_then(|networks| match service.claim() {
+            Ok(mut service) => service.admit_cloudflare(&networks),
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
+            )),
+        });
+    if let Err(error) = admitted {
+        log_warn!(
+            "helper",
+            "the firewall could not admit Cloudflare's ranges: {error}"
+        );
     }
 }
 
@@ -198,13 +497,13 @@ fn serve() -> Result<(), String> {
     if !geteuid().is_root() {
         return Err("the helper must run as root".to_owned());
     }
-    // Every thread started from here holds TERM and INT back, so only the
-    // stop thread takes them. Children start with no signal held, since
+    // Every thread started from here blocks TERM and INT, so only the
+    // stop thread takes them. Children start with no signal blocked, since
     // Command clears the mask they inherit.
     let stops = stop_signals();
-    stops
-        .thread_block()
-        .map_err(|error| format!("TERM and INT could not be held for the stop thread: {error}"))?;
+    stops.thread_block().map_err(|error| {
+        format!("TERM and INT could not be blocked for the stop thread: {error}")
+    })?;
     let settings = crate::host_config::settings()?;
     let config_dir = crate::config::config_dir(&|name: &str| std::env::var_os(name))
         .map_err(|error| error.to_string())?;
@@ -236,10 +535,10 @@ fn serve() -> Result<(), String> {
     match created {
         Bootstrap::Existing => {}
         Bootstrap::FromFile { name } => say(&format!(
-            "panel: first admin '{name}' created as owner with the password from PANEL_ADMIN_PASSWORD_FILE"
+            "first admin '{name}' created as owner with the password from PANEL_ADMIN_PASSWORD_FILE"
         ))?,
         Bootstrap::OneTime { name, password } => say(&format!(
-            "panel: first admin '{name}' created as owner; one-time password: {password} \
+            "first admin '{name}' created as owner; one-time password: {password} \
              (shown only now; it must be replaced at the first sign-in)"
         ))?,
     }
@@ -280,7 +579,11 @@ fn serve() -> Result<(), String> {
     )?;
     let (crowdsec_wake, crowdsec_woken) = mpsc::channel();
     let (location_wake, location_woken) = mpsc::channel();
+    let (ddns_wake, ddns_woken) = mpsc::channel();
+    let (pull_wake, pull_woken) = mpsc::channel();
+    let (stream_wake, stream_woken) = mpsc::channel();
     let (launch_wake, launch_woken) = mpsc::channel();
+    let ranges_wake = launch_wake.clone();
     let locations = location_setup(&settings, &config_dir, location_wake)?;
     let listener = bind_socket(&settings.runtime_dir, account.uid, account.gid)?;
     let location_listener = bind_location_socket(&settings.runtime_dir)?;
@@ -293,7 +596,7 @@ fn serve() -> Result<(), String> {
     );
     for left in crate::backup::clear_leftovers(&backup_places)? {
         say(&format!(
-            "panel: removed {left}, which an interrupted backup or restore left behind"
+            "removed {left}, which an interrupted backup or restore left behind"
         ))?;
     }
     let settings_files = server_settings::Files {
@@ -334,13 +637,41 @@ fn serve() -> Result<(), String> {
     if settings.plain_host {
         match authority.ensure() {
             Ok(true) => say(&format!(
-                "panel: made the CA for VPN users' client certificates, {}",
+                "made the CA for VPN users' client certificates, {}",
                 authority.ca.certificate.display()
             ))?,
             Ok(false) => {}
-            Err(error) => eprintln!(
-                "ocpanel helper: the CA for VPN users' client certificates cannot issue or revoke: {error}"
+            Err(error) => log_warn!(
+                "helper",
+                "the CA for VPN users' client certificates cannot issue or revoke: {error}"
             ),
+        }
+    }
+    if !settings.plain_host {
+        match crate::imageca::Files::of(&settings.certs_dir.join("ca.pem")).finish_retire() {
+            Ok(true) => say("finished retiring the image's old CA")?,
+            Ok(false) => {}
+            Err(error) => log_warn!(
+                "helper",
+                "the retirement of the image's old CA could not be finished: {error}"
+            ),
+        }
+        if settings.own_certificate.is_none() {
+            let tls = settings.data_dir.join("tls");
+            let panel = crate::imageca::Issued {
+                certificate: tls.join("cert.pem"),
+                key: tls.join("key.pem"),
+                marker: Some(tls.join(".generated")),
+                private: true,
+            };
+            match crate::imageca::finish_new_key(&panel) {
+                Ok(true) => say("finished moving the panel to its new key")?,
+                Ok(false) => {}
+                Err(error) => log_warn!(
+                    "helper",
+                    "the panel's move to its new key could not be finished: {error}"
+                ),
+            }
         }
     }
     let mut service = Service::new(
@@ -358,6 +689,7 @@ fn serve() -> Result<(), String> {
             users: Box::new(Ocpasswd {
                 passwd_file: settings.passwd_file.clone(),
                 otp_file: settings.otp_file.clone(),
+                hash_rounds: settings.vpn_password_rounds,
             }),
             history: History::new(settings.history_hours, settings.sample_seconds)?,
             ocserv_config: settings.ocserv_config.clone(),
@@ -450,13 +782,17 @@ fn serve() -> Result<(), String> {
                 &settings.data_dir.join("metrics-tokens.json"),
             )?,
             read_drops: countries::read_drop_counter,
+            join_matrix: crate::alert_send::join_matrix,
             read_neighbors: crate::neighbors::read_table,
             scan_engine: run_scan,
             scan_settings: settings.data_dir.join(crate::scan::SETTINGS_FILE),
             other_ports: crate::config::other_ports(
                 &|name: &str| std::env::var_os(name),
                 settings.port,
-                settings.portal.as_ref().map(|portal| portal.port),
+                settings
+                    .portal
+                    .as_ref()
+                    .map(crate::config::PortalSettings::ports),
                 settings.failover.as_ref(),
             )
             .map_err(|error| error.to_string())?,
@@ -478,13 +814,17 @@ fn serve() -> Result<(), String> {
                 links: crate::onboarding::Links::open(
                     &settings.data_dir.join(crate::onboarding::FILE),
                 )?,
-                portal: settings.portal.as_ref().map(|portal| {
-                    format!(
-                        "https://{}:{}",
-                        settings.vpn_address.host.authority(),
-                        portal.port
-                    )
-                }),
+                portal: settings
+                    .portal
+                    .as_ref()
+                    .map(|portal| match &portal.public_url {
+                        Some(url) => url.clone(),
+                        None => format!(
+                            "https://{}:{}",
+                            settings.vpn_address.host.authority(),
+                            portal.port
+                        ),
+                    }),
                 hello: settings.host.clone(),
                 send: crate::alert_send::send_mail,
             },
@@ -493,21 +833,78 @@ fn serve() -> Result<(), String> {
                 kept: crate::ids::kept_dir(&config_dir),
                 mutes: settings.data_dir.join(crate::ids::MUTES_FILE),
                 groups: crate::ids::Groups::default(),
-                events_page: format!(
-                    "https://{}:{}/events?kind=intrusion",
-                    settings.host.authority(),
-                    settings.port
-                ),
+                events_page: format!("{}/events?kind=intrusion", panel_origin(&settings)),
             },
+            web_apps: crate::webapps::WebApps::open(&settings.data_dir.join(crate::webapps::FILE))?,
+            ssh_hosts: crate::sshhosts::SshHosts::open(
+                &settings.data_dir.join(crate::sshhosts::FILE),
+            )?,
+            known_hosts: crate::sshhosts::KnownHosts::open(
+                &settings.data_dir.join(crate::sshhosts::KNOWN_FILE),
+            )?,
+            vnc_desktops: crate::vncdesktops::VncDesktops::open(
+                &settings.data_dir.join(crate::vncdesktops::FILE),
+            )?,
+            desktop_keys: crate::vncdesktops::DesktopKeys::open(
+                &settings.data_dir.join(crate::vncdesktops::KNOWN_FILE),
+            )?,
+            rdp_desktops: crate::rdpdesktops::RdpDesktops::open(
+                &settings.data_dir.join(crate::rdpdesktops::FILE),
+            )?,
+            desktop_certificates: crate::rdpdesktops::DesktopCertificates::open(
+                &settings.data_dir.join(crate::rdpdesktops::KNOWN_FILE),
+            )?,
+            app_images: crate::applook::Images::new(&settings.data_dir),
+            oidc_keys: crate::oidckeys::SigningKeys::open(
+                &settings.data_dir.join(crate::oidckeys::FILE),
+            )?,
+            oidc_clients: crate::oidcclients::OidcClients::open(
+                &settings.data_dir.join(crate::oidcclients::FILE),
+            )?,
+            oidc_subjects: crate::oidcsubjects::Subjects::open(
+                &settings.data_dir.join(crate::oidcsubjects::FILE),
+            )?,
+            notifications: crate::notifications::Notifications::open(
+                &settings.data_dir.join(crate::notifications::FILE),
+                &settings.data_dir.join(crate::notifications::MARKS_FILE),
+                clock::now()?,
+            )?,
+            admin_views: crate::adminviews::AdminViews::open(
+                &settings.data_dir.join(crate::adminviews::FILE),
+            )?,
+            identity_providers: crate::identities::Providers::open(
+                &settings.data_dir.join(crate::identities::FILE),
+            )?,
+            panel_origin: panel_origin(&settings),
+            panel_public_url: settings.public_url.clone(),
+            panel_host: settings.host.authority(),
+            ddns: ddns::Updater {
+                environment: ddns::environment(&|name: &str| std::env::var_os(name))?,
+                wake: Some(ddns_wake),
+                last: None,
+            },
+            scim: crate::scimdirs::Directories::open(
+                &settings.data_dir.join(crate::scimdirs::FILE),
+            )?,
+            pull_wake: Some(pull_wake),
+            log_destinations: crate::siemdests::Destinations::open(
+                &settings.data_dir.join(crate::siemdests::FILE),
+            )?,
+            stream_wake: Some(stream_wake),
+            api_tokens: crate::apitokens::Tokens::open(
+                &settings.data_dir.join(crate::apitokens::FILE),
+            )?,
         },
     );
+    service.set_access(settings.access.clone());
     service.add_untaken_usage()?;
     let saved_history = settings.data_dir.join(crate::history::SAVED_FILE);
     match crate::history::read_saved(&saved_history) {
         Ok(restored) => {
             if let Some(first) = restored.unreadable.first() {
-                eprintln!(
-                    "ocpanel helper: {}: left out {} saved entries that no longer parse; the first, {first}",
+                log_warn!(
+                    "helper",
+                    "{}: left out {} saved entries that no longer parse; the first, {first}",
                     saved_history.display(),
                     restored.unreadable.len()
                 );
@@ -515,15 +912,26 @@ fn serve() -> Result<(), String> {
             let (samples, events) = service.restore_history(restored, started);
             if samples + events > 0 {
                 say(&format!(
-                    "panel: kept {samples} dashboard samples and {events} Live events from before the last stop"
+                    "kept {samples} dashboard samples and {events} Live events from before the last stop"
                 ))?;
             }
         }
-        Err(error) => eprintln!(
-            "ocpanel helper: the dashboard and Live events start empty, since what the last stop saved cannot be read: {error}"
+        Err(error) => log_warn!(
+            "helper",
+            "the dashboard and Live events start empty, since what the last stop saved cannot be read: {error}"
         ),
     }
-    let service = Arc::new(Mutex::new(service));
+    let views = match publish_views(&settings.runtime_dir, account.gid, &mut service) {
+        Ok(views) => Some(views),
+        Err(error) => {
+            log_warn!(
+                "helper",
+                "the pages' shared views are off, so every poll asks the helper: {error}"
+            );
+            None
+        }
+    };
+    let service = Arc::new(Exclusive::with_release(service, Service::publish));
     let stopped = Arc::clone(&service);
     thread::Builder::new()
         .name("stop".to_owned())
@@ -546,10 +954,7 @@ fn serve() -> Result<(), String> {
     if settings.plain_host {
         let log = OcservLog::of(&settings, Init::of_this_host());
         let followed = Spool::new(spool_dir.clone());
-        say(&format!(
-            "panel: following ocserv's log, {}",
-            log.describe()
-        ))?;
+        say(&format!("following ocserv's log, {}", log.describe()))?;
         thread::Builder::new()
             .name("ocserv-log".to_owned())
             .spawn(move || follow_ocserv_log(&log, &followed))
@@ -573,8 +978,9 @@ fn serve() -> Result<(), String> {
                             format!("the intrusion alert thread could not start: {error}")
                         })?;
                 }
-                Err(error) => eprintln!(
-                    "ocpanel helper: Suricata's alerts cannot be received, so Live events shows none: {error}"
+                Err(error) => log_warn!(
+                    "helper",
+                    "Suricata's alerts cannot be received, so Live events shows none: {error}"
                 ),
             }
         }
@@ -603,6 +1009,33 @@ fn serve() -> Result<(), String> {
         .map_err(|error| {
             format!("the location database download thread could not start: {error}")
         })?;
+    let named = Arc::clone(&service);
+    thread::Builder::new()
+        .name("ddns".to_owned())
+        .spawn(move || keep_dns_current(&named, &ddns_woken))
+        .map_err(|error| format!("the dynamic DNS thread could not start: {error}"))?;
+    if !crate::cloudflare_ranges::ports(&settings).is_empty() {
+        let admitting = Arc::clone(&service);
+        let ranges_file = settings
+            .data_dir
+            .join(crate::cloudflare_ranges::RANGES_FILE);
+        thread::Builder::new()
+            .name("cloudflare".to_owned())
+            .spawn(move || keep_cloudflare_ranges(&admitting, &ranges_file, &ranges_wake))
+            .map_err(|error| format!("the Cloudflare ranges thread could not start: {error}"))?;
+    }
+    let slots = Arc::new(CheckSlots::new()?);
+    let puller = Arc::clone(&service);
+    let pull_slots = Arc::clone(&slots);
+    thread::Builder::new()
+        .name("google-pull".to_owned())
+        .spawn(move || keep_pulling(&puller, &pull_slots, &pull_woken))
+        .map_err(|error| format!("the Google Workspace pull thread could not start: {error}"))?;
+    let streamer = Arc::clone(&service);
+    thread::Builder::new()
+        .name("log-streaming".to_owned())
+        .spawn(move || keep_streaming(&streamer, &stream_woken))
+        .map_err(|error| format!("the log streaming thread could not start: {error}"))?;
     let sender = Arc::clone(&service);
     let hello = settings.host.clone();
     thread::Builder::new()
@@ -623,7 +1056,8 @@ fn serve() -> Result<(), String> {
         .map_err(|error| format!("the location check thread could not start: {error}"))?;
     let web = Arc::new(WebSide {
         settings: settings.clone(),
-        state: Mutex::new(WebState::default()),
+        views,
+        state: Claim::new(WebState::default()),
     });
     let checked = Arc::clone(&web);
     thread::Builder::new()
@@ -631,13 +1065,13 @@ fn serve() -> Result<(), String> {
         .spawn(move || keep_launch_current(&checked, &launch_woken, interval))
         .map_err(|error| format!("the launch check thread could not start: {error}"))?;
     let web_uid = account.uid;
-    let answering = Arc::clone(&web);
+    let serving = Arc::clone(&web);
     let acceptor = thread::Builder::new()
         .name("accept".to_owned())
-        .spawn(move || accept(&listener, &service, web_uid, &answering))
+        .spawn(move || accept(&listener, &service, &slots, web_uid, &serving))
         .map_err(|error| format!("the connection thread could not start: {error}"))?;
     say(&format!(
-        "panel: helper listening on {}",
+        "helper listening on {}",
         settings.runtime_dir.join(SOCKET_NAME).display()
     ))?;
     supervise_web(
@@ -654,7 +1088,9 @@ fn serve() -> Result<(), String> {
 /// message is built from.
 struct WebSide {
     settings: Settings,
-    state: Mutex<WebState>,
+    /// Where this start publishes the views, when it does.
+    views: Option<ViewsLaunch>,
+    state: Claim<WebState>,
 }
 
 /// The web process's ID while it runs and is not reaped, and the launch
@@ -666,11 +1102,8 @@ struct WebState {
 }
 
 impl WebSide {
-    fn state(&self) -> MutexGuard<'_, WebState> {
-        match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    fn state(&self) -> Claimed<'_, WebState> {
+        self.state.claim()
     }
 
     /// The launch message as it is now, with the ocserv version the web
@@ -680,12 +1113,12 @@ impl WebSide {
             Some(served) => served.ocserv_version.clone(),
             None => return Ok(None),
         };
-        launch_message(&self.settings, version).map(Some)
+        launch_message(&self.settings, version, self.views.as_ref()).map(Some)
     }
 
     /// The reply to the web process's launch request after a SIGHUP; what
     /// it replies with is what the web process serves with from then on.
-    fn answer_launch(&self) -> Response {
+    fn reply_to_launch(&self) -> Response {
         match self.launch_now() {
             Ok(Some(launch)) => {
                 self.state().served = Some(launch.clone());
@@ -719,8 +1152,9 @@ fn keep_launch_current(web: &WebSide, woken: &Receiver<()>, interval: Duration) 
             Ok(None) => continue,
             Err(error) => {
                 if reported.as_ref() != Some(&error) {
-                    eprintln!(
-                        "ocpanel helper: the web process keeps what it serves with, since its launch message could not be built: {error}"
+                    log_warn!(
+                        "helper",
+                        "the web process keeps what it serves with, since its launch message could not be built: {error}"
                     );
                     reported = Some(error);
                 }
@@ -733,8 +1167,9 @@ fn keep_launch_current(web: &WebSide, woken: &Receiver<()>, interval: Duration) 
             && *served != fresh
             && let Err(error) = kill(pid, Signal::SIGHUP)
         {
-            eprintln!(
-                "ocpanel helper: the web process could not be told to load its launch message again: {error}"
+            log_warn!(
+                "helper",
+                "the web process could not be told to load its launch message again: {error}"
             );
         }
     }
@@ -755,7 +1190,7 @@ fn wait_unreaped(pid: Pid) -> Result<(), String> {
     }
 }
 
-/// Without waitid the web process is not signaled: its ID is given up as it
+/// Without waitid the web process is not signaled: its ID is not kept once it
 /// starts, and it serves the launch message it starts with.
 #[cfg(not(target_os = "linux"))]
 fn wait_unreaped(_pid: Pid) -> Result<(), String> {
@@ -785,13 +1220,21 @@ fn failover_setup(
         port: chosen.port,
         host: chosen.host.clone(),
         data_dir: settings.data_dir.clone(),
-        places: Places {
-            config_dir: config_dir.to_owned(),
-            data_dir: settings.data_dir.clone(),
-            passwd_file: settings.passwd_file.clone(),
-            otp_file: settings.otp_file.clone(),
+        places: {
+            let places = Places::in_config_dir(
+                config_dir.to_owned(),
+                settings.data_dir.clone(),
+                settings.passwd_file.clone(),
+                settings.otp_file.clone(),
+            );
+            match settings.plain_host {
+                true => places.on_host(&settings.ocserv_config)?,
+                false => places,
+            }
         },
-        certificates: Box::new(crate::cluster::System),
+        certificates: Box::new(crate::cluster::System {
+            key_type: chosen.key_type,
+        }),
         started: now,
         timings: chosen.timings,
         member,
@@ -808,6 +1251,59 @@ fn time_zone() -> Result<Option<String>, String> {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(zone)) => Err(format!("TZ is not UTF-8: {zone:?}")),
     }
+}
+
+/// What the directories of the views each start publishes are named after,
+/// with the helper's process ID.
+const VIEWS_PREFIX: &str = "views-";
+
+/// Makes this start's directory for the views in `runtime_dir`, owned by
+/// root and readable by the web account's group `gid` alone, after removing
+/// those of earlier starts, which a web process still running may keep
+/// reading until it exits; and has `service` publish into it. What the web
+/// process's launch message names.
+fn publish_views(
+    runtime_dir: &Path,
+    gid: Gid,
+    service: &mut Service,
+) -> Result<ViewsLaunch, String> {
+    let listed =
+        fs::read_dir(runtime_dir).map_err(|error| format!("{}: {error}", runtime_dir.display()))?;
+    for entry in listed {
+        let entry = entry.map_err(|error| format!("{}: {error}", runtime_dir.display()))?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(VIEWS_PREFIX.as_bytes())
+        {
+            fs::remove_dir_all(entry.path())
+                .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+        }
+    }
+    let dir = runtime_dir.join(format!("{VIEWS_PREFIX}{}", std::process::id()));
+    let shown = |error: &dyn std::fmt::Display, path: &Path| format!("{}: {error}", path.display());
+    fs::create_dir(&dir).map_err(|error| shown(&error, &dir))?;
+    chown(&dir, Some(Uid::from_raw(0)), Some(gid)).map_err(|error| shown(&error, &dir))?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o750))
+        .map_err(|error| shown(&error, &dir))?;
+    for name in crate::views::FILES {
+        let path = dir.join(name);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(&path)
+            .map_err(|error| shown(&error, &path))?;
+        chown(&path, Some(Uid::from_raw(0)), Some(gid)).map_err(|error| shown(&error, &path))?;
+        fs::set_permissions(&path, Permissions::from_mode(0o640))
+            .map_err(|error| shown(&error, &path))?;
+    }
+    let history = service.history_capacity();
+    service.publish_into(crate::views::Writer::reset(&dir, history)?);
+    Ok(ViewsLaunch {
+        dir: dir.display().to_string(),
+        history,
+    })
 }
 
 fn bind_socket(runtime_dir: &Path, uid: Uid, gid: Gid) -> Result<UnixListener, String> {
@@ -833,7 +1329,8 @@ fn bind_socket(runtime_dir: &Path, uid: Uid, gid: Gid) -> Result<UnixListener, S
 
 fn accept(
     listener: &UnixListener,
-    service: &Arc<Mutex<Service>>,
+    service: &Arc<Exclusive<Service>>,
+    slots: &Arc<CheckSlots>,
     web_uid: Uid,
     web: &Arc<WebSide>,
 ) {
@@ -841,15 +1338,16 @@ fn accept(
         match connection {
             Ok(stream) => {
                 let service = Arc::clone(service);
+                let slots = Arc::clone(slots);
                 let web = Arc::clone(web);
                 let started = thread::Builder::new()
                     .name("connection".to_owned())
-                    .spawn(move || serve_connection(stream, &service, web_uid, &web));
+                    .spawn(move || serve_connection(stream, &service, &slots, web_uid, &web));
                 if let Err(error) = started {
-                    eprintln!("ocpanel helper: a connection thread could not start: {error}");
+                    log_warn!("helper", "a connection thread could not start: {error}");
                 }
             }
-            Err(error) => eprintln!("ocpanel helper: a connection could not be accepted: {error}"),
+            Err(error) => log_warn!("helper", "a connection could not be accepted: {error}"),
         }
     }
 }
@@ -872,7 +1370,7 @@ fn bind_location_socket(runtime_dir: &Path) -> Result<UnixListener, String> {
 
 /// Replies to the VPN sign-in location checks ocserv's session script requests
 /// for, one a connection.
-fn accept_location_checks(listener: &UnixListener, service: &Arc<Mutex<Service>>) {
+fn accept_location_checks(listener: &UnixListener, service: &Arc<Exclusive<Service>>) {
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
@@ -881,11 +1379,12 @@ fn accept_location_checks(listener: &UnixListener, service: &Arc<Mutex<Service>>
                     .name("location-check".to_owned())
                     .spawn(move || check_location(stream, &service));
                 if let Err(error) = started {
-                    eprintln!("ocpanel helper: a location check thread could not start: {error}");
+                    log_warn!("helper", "a location check thread could not start: {error}");
                 }
             }
-            Err(error) => eprintln!(
-                "ocpanel helper: a location check connection could not be accepted: {error}"
+            Err(error) => log_warn!(
+                "helper",
+                "a location check connection could not be accepted: {error}"
             ),
         }
     }
@@ -894,19 +1393,23 @@ fn accept_location_checks(listener: &UnixListener, service: &Arc<Mutex<Service>>
 /// Replies to one location check. A peer that is not root, or whose request
 /// cannot be read, is disconnected without a reply, and the session
 /// script lets its client in unchecked.
-fn check_location(mut stream: UnixStream, service: &Mutex<Service>) {
+fn check_location(mut stream: UnixStream, service: &Exclusive<Service>) {
     match getsockopt(&stream, PeerCredentials) {
         Ok(credentials) if credentials.uid() == 0 => {}
         Ok(credentials) => {
-            eprintln!(
-                "ocpanel helper: refused a location check from uid {} pid {}",
+            log_warn!(
+                "helper",
+                "refused a location check from uid {} pid {}",
                 credentials.uid(),
                 credentials.pid()
             );
             return;
         }
         Err(error) => {
-            eprintln!("ocpanel helper: a location check's credentials could not be read: {error}");
+            log_warn!(
+                "helper",
+                "a location check's credentials could not be read: {error}"
+            );
             return;
         }
     }
@@ -923,16 +1426,17 @@ fn check_location(mut stream: UnixStream, service: &Mutex<Service>) {
     let sign_in = match read {
         Ok(sign_in) => sign_in,
         Err(error) => {
-            eprintln!("ocpanel helper: a location check could not be read: {error}");
+            log_warn!("helper", "a location check could not be read: {error}");
             return;
         }
     };
-    let mut service = match service.lock() {
+    let mut service = match service.claim() {
         Ok(service) => service,
-        Err(poisoned) => {
-            eprintln!(
-                "ocpanel helper: the location check of {}'s VPN sign-in could not run: the \
-                 helper's state is unusable after a failure: {poisoned}",
+        Err(broken) => {
+            log_warn!(
+                "helper",
+                "the location check of {}'s VPN sign-in could not run: the \
+                 helper's state is unusable after a failure: {broken}",
                 sign_in.user
             );
             return;
@@ -941,8 +1445,9 @@ fn check_location(mut stream: UnixStream, service: &Mutex<Service>) {
     let now = match clock::now() {
         Ok(now) => now,
         Err(error) => {
-            eprintln!(
-                "ocpanel helper: the location check of {}'s VPN sign-in could not run: {error}",
+            log_warn!(
+                "helper",
+                "the location check of {}'s VPN sign-in could not run: {error}",
                 sign_in.user
             );
             return;
@@ -953,15 +1458,17 @@ fn check_location(mut stream: UnixStream, service: &Mutex<Service>) {
     });
     drop(service);
     match checked {
-        VpnCheck::Answered {
+        VpnCheck::Delivered {
             unsaved: Some(problem),
-        } => eprintln!(
-            "ocpanel helper: what {}'s VPN sign-in showed could not be saved: {problem}",
+        } => log_warn!(
+            "helper",
+            "what {}'s VPN sign-in showed could not be saved: {problem}",
             sign_in.user
         ),
-        VpnCheck::Answered { unsaved: None } => {}
-        VpnCheck::Undelivered { problem } => eprintln!(
-            "ocpanel helper: the result of the location check of {}'s VPN sign-in did not reach \
+        VpnCheck::Delivered { unsaved: None } => {}
+        VpnCheck::Undelivered { problem } => log_warn!(
+            "helper",
+            "the result of the location check of {}'s VPN sign-in did not reach \
              the session script, so the client connects unchecked: {problem}",
             sign_in.user
         ),
@@ -971,19 +1478,29 @@ fn check_location(mut stream: UnixStream, service: &Mutex<Service>) {
 /// Replies to requests on one connection until the peer closes it: a launch
 /// request from `web`, every other one from the service. A peer that is not
 /// the panel's account is disconnected without a reply.
-fn serve_connection(mut stream: UnixStream, service: &Mutex<Service>, web_uid: Uid, web: &WebSide) {
+fn serve_connection(
+    mut stream: UnixStream,
+    service: &Exclusive<Service>,
+    slots: &CheckSlots,
+    web_uid: Uid,
+    web: &WebSide,
+) {
     match getsockopt(&stream, PeerCredentials) {
         Ok(credentials) if credentials.uid() == web_uid.as_raw() => {}
         Ok(credentials) => {
-            eprintln!(
-                "ocpanel helper: refused a connection from uid {} pid {}",
+            log_warn!(
+                "helper",
+                "refused a connection from uid {} pid {}",
                 credentials.uid(),
                 credentials.pid()
             );
             return;
         }
         Err(error) => {
-            eprintln!("ocpanel helper: a connection's credentials could not be read: {error}");
+            log_warn!(
+                "helper",
+                "a connection's credentials could not be read: {error}"
+            );
             return;
         }
     }
@@ -992,55 +1509,88 @@ fn serve_connection(mut stream: UnixStream, service: &Mutex<Service>, web_uid: U
             Ok(Some(message)) => Zeroizing::new(message),
             Ok(None) => return,
             Err(error) => {
-                eprintln!("ocpanel helper: {error}");
+                log_warn!("helper", "{error}");
                 return;
             }
         };
         let response = match protocol::decode::<Request>(&message) {
-            Ok(Request::Launch) => web.answer_launch(),
-            Ok(request) => handle(service, request),
+            Ok(Request::Launch) => web.reply_to_launch(),
+            Ok(request) => handle(service, slots, request),
             Err(message) => Response::Invalid { message },
         };
         drop(message);
         let sent = protocol::encode(&response)
             .and_then(|bytes| protocol::write_message(&mut stream, &bytes));
         if let Err(error) = sent {
-            eprintln!("ocpanel helper: {error}");
+            log_warn!("helper", "{error}");
             return;
         }
     }
 }
 
-/// The certificates the Certificates page shows besides the VPN server's:
-/// in the image, its CA in CONFIG_DIR/certs and the panel's own; on a plain
-/// host, which has no such CA and whose panel serves ocserv's certificate,
-/// the panel's only when PANEL_CERT names one; and the user portal's when it
-/// has one of its own.
-fn certificate_files(settings: &Settings) -> Result<Vec<(String, PathBuf)>, String> {
+/// The certificates the Keys and certificates page shows besides the VPN
+/// server's and the failover cluster's: in the image, its CA in
+/// CONFIG_DIR/certs and the panel's own; on a plain host, which has no such
+/// CA and whose panel serves ocserv's certificate, the panel's only when
+/// PANEL_CERT names one; the user portal's when it has one of its own; and
+/// the CA of VPN users' certificates.
+fn certificate_files(settings: &Settings) -> Result<Vec<CertificateFile>, String> {
     let config_dir = settings
         .data_dir
         .parent()
         .ok_or_else(|| format!("{} has no parent", settings.data_dir.display()))?;
     let mut files = Vec::new();
     if !settings.plain_host {
-        files.push((
-            "Certificate authority".to_owned(),
-            config_dir.join("certs").join("ca.pem"),
-        ));
+        files.push(CertificateFile {
+            slot: Slot::ImageCa,
+            path: config_dir.join("certs").join("ca.pem"),
+            maker: Maker::Ours,
+        });
+        files.push(CertificateFile {
+            slot: Slot::ImageCaNext,
+            path: config_dir.join("certs").join("ca-next.pem"),
+            maker: Maker::Ours,
+        });
     }
     match (&settings.own_certificate, settings.plain_host) {
-        (Some((cert, _key)), _) => files.push(("Admin panel".to_owned(), cert.clone())),
+        (Some((cert, _key)), _) => files.push(CertificateFile {
+            slot: Slot::Panel,
+            path: cert.clone(),
+            maker: Maker::Admin,
+        }),
         (None, true) => {}
-        (None, false) => files.push((
-            "Admin panel".to_owned(),
-            settings.data_dir.join("tls").join("cert.pem"),
-        )),
+        (None, false) => {
+            let tls = settings.data_dir.join("tls");
+            files.push(CertificateFile {
+                slot: Slot::Panel,
+                path: tls.join("cert.pem"),
+                maker: Maker::Marked(tls.join(".generated")),
+            });
+        }
     }
     if let Some(portal) = &settings.portal
         && let Some((cert, _key)) = &portal.own_certificate
     {
-        files.push(("User portal".to_owned(), cert.clone()));
+        files.push(CertificateFile {
+            slot: Slot::Portal,
+            path: cert.clone(),
+            maker: Maker::Admin,
+        });
     }
+    let client_ca = clientcerts::CaFiles::of(&settings.certs_dir, settings.client_ca.as_ref());
+    files.push(CertificateFile {
+        slot: Slot::ClientCa,
+        path: client_ca.certificate,
+        maker: match client_ca.own {
+            true => Maker::Ours,
+            false => Maker::Admin,
+        },
+    });
+    files.push(CertificateFile {
+        slot: Slot::ClientCaNext,
+        path: client_ca.next_certificate,
+        maker: Maker::Ours,
+    });
     Ok(files)
 }
 
@@ -1060,22 +1610,29 @@ fn docker_hosts(settings: &Settings) -> Result<Vec<IpAddr>, String> {
 
 /// Samples the VPN server into the dashboard's history every `interval`; a
 /// failed sample is reported in the container log and sampling goes on.
-fn sample_every(service: &Mutex<Service>, interval: Duration) {
+fn sample_every(service: &Exclusive<Service>, interval: Duration) {
     loop {
         thread::sleep(interval);
-        let sampled = clock::now().and_then(|now| match service.lock() {
+        let sampled = clock::now().and_then(|now| match service.claim() {
             Ok(mut service) => {
                 if let Err(error) = service.expire_blocks(now) {
-                    eprintln!("ocpanel helper: a block whose time ran out stays: {error}");
+                    log_warn!("helper", "a block whose time ran out stays: {error}");
                 }
-                service.sample(now)
+                let sampled = service.sample(now);
+                if let Err(error) = service.notice_attention(now) {
+                    log_warn!(
+                        "helper",
+                        "new Needs attention problems could not be checked for notifications: {error}"
+                    );
+                }
+                sampled
             }
-            Err(poisoned) => Err(format!(
-                "the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
             )),
         });
         if let Err(error) = sampled {
-            eprintln!("ocpanel helper: the VPN server could not be sampled: {error}");
+            log_warn!("helper", "the VPN server could not be sampled: {error}");
         }
     }
 }
@@ -1087,18 +1644,19 @@ const REVOCATION_LIST_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Writes the client CA's revocation list again every
 /// `REVOCATION_LIST_EVERY` on a plain host, where no entrypoint does; a
 /// failure is reported in ocpanel's log and the next day tries again.
-fn keep_revocation_list_current(service: &Mutex<Service>) {
+fn keep_revocation_list_current(service: &Exclusive<Service>) {
     loop {
         thread::sleep(REVOCATION_LIST_EVERY);
-        let written = match service.lock() {
+        let written = match service.claim() {
             Ok(mut service) => service.refresh_revocation_list(),
-            Err(poisoned) => Err(format!(
-                "the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
             )),
         };
         if let Err(error) = written {
-            eprintln!(
-                "ocpanel helper: the revocation list of VPN users' certificates could not be written again, and certificate sign-in stops when the one in place expires: {error}"
+            log_warn!(
+                "helper",
+                "the revocation list of VPN users' certificates could not be written again, and certificate sign-in stops when the one in place expires: {error}"
             );
         }
     }
@@ -1108,30 +1666,31 @@ fn keep_revocation_list_current(service: &Mutex<Service>) {
 /// naming the user behind each firewall match and intrusion alert from the
 /// sessions occtl lists then. A file or a step that fails is reported in the
 /// container log, and collecting goes on.
-fn collect_events(service: &Mutex<Service>, spool: &Spool) {
+fn collect_events(service: &Exclusive<Service>, spool: &Spool) {
     loop {
         thread::sleep(EVENT_POLL);
         let drained = spool.drain();
         for problem in &drained.problems {
-            eprintln!("ocpanel helper: an event file: {problem}");
+            log_warn!("helper", "an event file: {problem}");
         }
         let mut found = drained.events;
         if events::names_wanted(&found) {
             match Occtl.sessions() {
                 Ok(sessions) => events::name_users(&mut found, &sessions),
-                Err(error) => eprintln!(
-                    "ocpanel helper: firewall matches and intrusion alerts were recorded without their users, since occtl did not list the sessions: {error}"
+                Err(error) => log_warn!(
+                    "helper",
+                    "firewall matches and intrusion alerts were recorded without their users, since occtl did not list the sessions: {error}"
                 ),
             }
         }
-        let recorded = clock::now().and_then(|now| match service.lock() {
+        let recorded = clock::now().and_then(|now| match service.claim() {
             Ok(mut service) => service.record_events(now, found),
-            Err(poisoned) => Err(format!(
-                "the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
             )),
         });
         if let Err(error) = recorded {
-            eprintln!("ocpanel helper: the live events could not be updated: {error}");
+            log_warn!("helper", "the live events could not be updated: {error}");
         }
     }
 }
@@ -1204,13 +1763,15 @@ fn follow_ocserv_log(log: &OcservLog, spool: &Spool) {
             delay = FIRST_RESTART_DELAY;
         }
         match ended {
-            Ok(status) => eprintln!(
-                "ocpanel helper: following ocserv's log, {}, ended ({status}); following it again in {} s",
+            Ok(status) => log_warn!(
+                "helper",
+                "following ocserv's log, {}, ended ({status}); following it again in {} s",
                 log.describe(),
                 delay.as_secs()
             ),
-            Err(error) => eprintln!(
-                "ocpanel helper: ocserv's log, {}, cannot be followed ({error}); trying again in {} s",
+            Err(error) => log_warn!(
+                "helper",
+                "ocserv's log, {}, cannot be followed ({error}); trying again in {} s",
                 log.describe(),
                 delay.as_secs()
             ),
@@ -1243,7 +1804,7 @@ fn follow_once(log: &OcservLog, spool: &Spool) -> Result<std::process::ExitStatu
                 if let Some(message) = log.message(text.trim_end())
                     && let Err(error) = events::record_log_line(message, spool, clock::now)
                 {
-                    eprintln!("ocpanel helper: a line of ocserv's log: {error}");
+                    log_warn!("helper", "a line of ocserv's log: {error}");
                 }
             }
             Err(error) => break Err(format!("its follower's output could not be read: {error}")),
@@ -1276,11 +1837,11 @@ fn firewall_log(spool: &Spool) {
             })
         });
         if let Err(error) = recorded {
-            eprintln!("ocpanel helper: a firewall log entry: {error}");
+            log_warn!("helper", "a firewall log entry: {error}");
         }
     });
     if let Err(error) = ended {
-        eprintln!("ocpanel helper: the firewall log stopped: {error}");
+        log_warn!("helper", "the firewall log stopped: {error}");
     }
 }
 
@@ -1293,7 +1854,7 @@ fn intrusion_log(socket: &std::os::unix::net::UnixDatagram, spool: &Spool) {
         let datagram = match crate::ids::receive(socket) {
             Ok(datagram) => datagram,
             Err(error) => {
-                eprintln!("ocpanel helper: Suricata's alerts stopped arriving: {error}");
+                log_warn!("helper", "Suricata's alerts stopped arriving: {error}");
                 return;
             }
         };
@@ -1305,7 +1866,7 @@ fn intrusion_log(socket: &std::os::unix::net::UnixDatagram, spool: &Spool) {
             Err(problem) => Err(problem),
         };
         if let Err(error) = recorded {
-            eprintln!("ocpanel helper: an alert from Suricata: {error}");
+            log_warn!("helper", "an alert from Suricata: {error}");
         }
     }
 }
@@ -1318,9 +1879,9 @@ fn intrusion_log(socket: &std::os::unix::net::UnixDatagram, spool: &Spool) {
 /// wakes it for a key
 /// an admin saved or removed, and again at once after a job that worked, so
 /// a job that follows it, as DB-IP's copy after a key's removal, does not
-/// wait; one that failed waits for the next check. Downloads run outside the service's lock; what each did goes to
+/// wait; one that failed waits for the next check. Downloads run with the service released; what each did goes to
 /// the service, which shows it on the Bans page, and to the container log.
-fn keep_geoip_current(service: &Mutex<Service>, woken: &Receiver<()>, config_dir: &Path) {
+fn keep_geoip_current(service: &Exclusive<Service>, woken: &Receiver<()>, config_dir: &Path) {
     let mut wait = if countries::database_path(config_dir).is_ok() {
         geoip::FIRST_CHECK
     } else {
@@ -1332,10 +1893,10 @@ fn keep_geoip_current(service: &Mutex<Service>, woken: &Receiver<()>, config_dir
             Err(RecvTimeoutError::Disconnected) => return,
         }
         wait = geoip::CHECK_EVERY;
-        let job = clock::now().and_then(|now| match service.lock() {
+        let job = clock::now().and_then(|now| match service.claim() {
             Ok(mut service) => service.take_geoip_job(now),
-            Err(poisoned) => Err(format!(
-                "the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
             )),
         });
         let reread =
@@ -1363,22 +1924,22 @@ fn keep_geoip_current(service: &Mutex<Service>, woken: &Receiver<()>, config_dir
                 Err(why) => (Err(why), None),
             },
             Err(error) => {
-                eprintln!("ocpanel helper: the country database: {error}");
+                log_warn!("helper", "the country database: {error}");
                 continue;
             }
         };
         if let Err(why) = &outcome {
-            eprintln!("ocpanel helper: the country database download failed: {why}");
+            log_warn!("helper", "the country database download failed: {why}");
         }
         let worked = outcome.is_ok();
-        let finished = clock::now().and_then(|now| match service.lock() {
+        let finished = clock::now().and_then(|now| match service.claim() {
             Ok(mut service) => service.finish_geoip(now, outcome, database),
-            Err(poisoned) => Err(format!(
-                "the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => Err(format!(
+                "the helper's state is unusable after a failure: {broken}"
             )),
         });
         if let Err(error) = finished {
-            eprintln!("ocpanel helper: the country database: {error}");
+            log_warn!("helper", "the country database: {error}");
         }
         if worked {
             wait = Duration::ZERO;
@@ -1466,17 +2027,18 @@ fn crowdsec_drop_rules() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `step` on the CrowdSec bouncer under the service's lock; none when
+/// Runs `step` on the CrowdSec bouncer while it holds the service; none when
 /// the service is unusable, which the container log then says.
 fn with_bouncer<T>(
-    service: &Mutex<Service>,
+    service: &Exclusive<Service>,
     step: impl FnOnce(&mut crate::crowdsec::Bouncer) -> T,
 ) -> Option<T> {
-    match service.lock() {
+    match service.claim() {
         Ok(mut service) => Some(step(service.crowdsec())),
-        Err(poisoned) => {
-            eprintln!(
-                "ocpanel helper: the CrowdSec bouncer stopped, since the helper's state is unusable after a failure: {poisoned}"
+        Err(broken) => {
+            log_warn!(
+                "helper",
+                "the CrowdSec bouncer stopped, since the helper's state is unusable after a failure: {broken}"
             );
             None
         }
@@ -1486,11 +2048,11 @@ fn with_bouncer<T>(
 /// Pulls CrowdSec's decisions into the firewall's sets while the bouncer
 /// has settings: at once, then every poll interval, sooner when a wider ban
 /// that hides a longer one ends, and when the service wakes it for new
-/// settings or a report. Calls to the LAPI and nft run outside the
-/// service's lock; what each did goes to the service, which shows it on the
+/// settings or a report. Calls to the LAPI and nft run with the service
+/// released; what each did goes to the service, which shows it on the
 /// Bans page, and a change between working and failing to the container
 /// log.
-fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
+fn keep_crowdsec(service: &Exclusive<Service>, woken: &Receiver<()>) {
     let mut wait = Some(Duration::ZERO);
     let mut client: Option<(crate::crowdsec::Settings, crate::crowdsec::Lapi)> = None;
     let mut failing: Option<String> = None;
@@ -1511,7 +2073,7 @@ fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
         let now = match clock::now() {
             Ok(now) => now,
             Err(error) => {
-                eprintln!("ocpanel helper: the CrowdSec bouncer has no clock: {error}");
+                log_warn!("helper", "the CrowdSec bouncer has no clock: {error}");
                 wait = Some(Duration::from_secs(crate::crowdsec::DEFAULT_POLL));
                 continue;
             }
@@ -1523,9 +2085,7 @@ fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
                 if let Some(firewall) = clear {
                     let outcome = load_crowdsec_sets(&crate::crowdsec::clear(firewall), firewall);
                     if let Err(error) = &outcome {
-                        eprintln!(
-                            "ocpanel helper: the CrowdSec sets could not be emptied: {error}"
-                        );
+                        log_warn!("helper", "the CrowdSec sets could not be emptied: {error}");
                     }
                     if with_bouncer(service, |bouncer| bouncer.cleared(now, outcome)).is_none() {
                         return;
@@ -1550,7 +2110,7 @@ fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
                 Err(error) => {
                     let said = format!("the CrowdSec bouncer cannot reach its LAPI: {error}");
                     if failing.as_deref() != Some(said.as_str()) {
-                        eprintln!("ocpanel helper: {said}");
+                        log_warn!("helper", "{said}");
                     }
                     failing = Some(said);
                     if with_bouncer(service, |bouncer| bouncer.unpulled(now, error)).is_none() {
@@ -1575,12 +2135,12 @@ fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
         match &pulled {
             Ok(_pulled) => {
                 if failing.take().is_some() {
-                    eprintln!("ocpanel helper: the CrowdSec LAPI answers again");
+                    log_note!("helper", "the CrowdSec LAPI responds again");
                 }
             }
             Err(error) => {
                 if failing.as_deref() != Some(error.as_str()) {
-                    eprintln!("ocpanel helper: CrowdSec: {error}");
+                    log_warn!("helper", "CrowdSec: {error}");
                 }
                 failing = Some(error.clone());
             }
@@ -1603,7 +2163,7 @@ fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
             }
             None => return,
         };
-        let (outcome, holding) = match &load.commands {
+        let (outcome, contents) = match &load.commands {
             None => (Ok(load.summary.clone()), load.after),
             Some(commands) => match load_crowdsec_sets(commands, firewall) {
                 Ok(()) => (Ok(load.summary.clone()), load.after),
@@ -1623,7 +2183,7 @@ fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
             },
         };
         if let Err(error) = &outcome {
-            eprintln!("ocpanel helper: {error}");
+            log_warn!("helper", "{error}");
         }
         let until_change = load
             .next_change
@@ -1632,14 +2192,14 @@ fn keep_crowdsec(service: &Mutex<Service>, woken: &Receiver<()>) {
             Some(until_change) => until_change.min(poll),
             None => poll,
         });
-        if with_bouncer(service, |bouncer| bouncer.loaded(now, holding, outcome)).is_none() {
+        if with_bouncer(service, |bouncer| bouncer.loaded(now, contents, outcome)).is_none() {
             return;
         }
     }
 }
 
-fn handle(service: &Mutex<Service>, request: Request) -> Response {
-    service::answer(service, request)
+fn handle(service: &Exclusive<Service>, slots: &CheckSlots, request: Request) -> Response {
+    service::respond(service, slots, request)
 }
 
 /// The file the image build writes the ocserv version into.
@@ -1656,7 +2216,7 @@ fn ocserv_version(settings: &Settings) -> Result<String, String> {
         true => match crate::host_config::ocserv_version() {
             Ok(version) => Ok(version),
             Err(error) => {
-                eprintln!("ocpanel helper: the sidebar names no ocserv version: {error}");
+                log_warn!("helper", "the sidebar names no ocserv version: {error}");
                 Ok("unknown".to_owned())
             }
         },
@@ -1684,18 +2244,19 @@ fn supervise_web(
         }
         let started = Instant::now();
         let status = ocserv_version(settings)
-            .and_then(|version| launch_message(settings, version))
+            .and_then(|version| launch_message(settings, version, web.views.as_ref()))
             .and_then(|launch| run_web(&program, socket, uid, gid, &launch, web));
         if started.elapsed() >= STABLE_RUN {
             delay = FIRST_RESTART_DELAY;
         }
         match status {
             Ok(status) => say(&format!(
-                "panel: the web process exited ({status}); starting it again in {} s",
+                "the web process exited ({status}); starting it again in {} s",
                 delay.as_secs()
             ))?,
-            Err(error) => eprintln!(
-                "ocpanel helper: the web process could not start ({error}); trying again in {} s",
+            Err(error) => log_warn!(
+                "helper",
+                "the web process could not start ({error}); trying again in {} s",
                 delay.as_secs()
             ),
         }
@@ -1705,7 +2266,7 @@ fn supervise_web(
 }
 
 /// Starts the web process, writes the launch message to its standard input,
-/// closes it, and waits for the process to end. While it runs, `web` holds
+/// closes it, and waits for the process to end. While it runs, `web` has
 /// its ID and the launch message, for the launch check.
 fn run_web(
     program: &Path,
@@ -1720,6 +2281,7 @@ fn run_web(
         .arg("web")
         .arg(socket)
         .env_clear()
+        .envs(crate::console::environment())
         .current_dir("/")
         .gid(gid.as_raw())
         .uid(uid.as_raw())
@@ -1731,8 +2293,9 @@ fn run_web(
         state.pid = match i32::try_from(child.id()) {
             Ok(raw) => Some(Pid::from_raw(raw)),
             Err(error) => {
-                eprintln!(
-                    "ocpanel helper: the web process's ID {} cannot be signaled, so it serves its first launch message until it ends: {error}",
+                log_warn!(
+                    "helper",
+                    "the web process's ID {} cannot be signaled, so it serves its first launch message until it ends: {error}",
                     child.id()
                 );
                 None
@@ -1747,14 +2310,14 @@ fn run_web(
         None => Err("the web process has no standard input".to_owned()),
     };
     if let Err(error) = written {
-        eprintln!("ocpanel helper: {error}");
+        log_warn!("helper", "{error}");
     }
     let running = web.state().pid;
     if let Some(pid) = running {
         let waited = wait_unreaped(pid);
         web.state().pid = None;
         if let Err(error) = waited {
-            eprintln!("ocpanel helper: {error}");
+            log_warn!("helper", "{error}");
         }
     }
     child
@@ -1767,7 +2330,11 @@ fn run_web(
 /// check. On a plain host the panel serves the certificate ocserv.conf gives
 /// ocserv unless PANEL_CERT names its own, takes client certificates from
 /// ocserv's CA, and opens the metrics port the Settings page stored.
-fn launch_message(settings: &Settings, ocserv_version: String) -> Result<Launch, String> {
+fn launch_message(
+    settings: &Settings,
+    ocserv_version: String,
+    views: Option<&ViewsLaunch>,
+) -> Result<Launch, String> {
     let config_dir = settings
         .data_dir
         .parent()
@@ -1797,12 +2364,26 @@ fn launch_message(settings: &Settings, ocserv_version: String) -> Result<Launch,
     let client_ca_pem = match (settings.require_client_cert, &host) {
         (false, _) => None,
         (true, Some(config)) => Some(read_text(&crate::host_config::client_ca(config)?)?),
-        (true, None) => Some(read_text(&ca_path)?),
+        (true, None) => {
+            let mut trusted = read_text(&ca_path)?;
+            if let Some(next) =
+                crate::serverkey::read_optional(&ca_path.with_file_name("ca-next.pem"))?
+            {
+                trusted.push('\n');
+                trusted.push_str(&next);
+            }
+            Some(trusted)
+        }
     };
-    let allowed = exposure::on_this_host(settings)?
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let cloudflare = crate::cloudflare_ranges::in_force(settings)?;
+    let behind_proxy = crate::cloudflare_ranges::ports(settings);
+    let admitted = |mut networks: Vec<crate::net::Network>, port: u16| -> Vec<String> {
+        if behind_proxy.contains(&port) {
+            networks.extend(cloudflare.iter().copied());
+        }
+        networks.iter().map(ToString::to_string).collect()
+    };
+    let allowed = admitted(exposure::on_this_host(settings)?, settings.port);
     let portal = match &settings.portal {
         None => None,
         Some(portal) => {
@@ -1812,11 +2393,18 @@ fn launch_message(settings: &Settings, ocserv_version: String) -> Result<Launch,
             };
             Some(PortalLaunch {
                 port: portal.port,
+                apps_port: portal.apps_port,
                 host: settings.vpn_address.host.authority(),
-                allowed: portal.networks.iter().map(ToString::to_string).collect(),
+                allowed: admitted(exposure::portal_on_this_host(settings)?, portal.port),
                 chain_pem: portal_chain,
                 key_pem: portal_key,
                 passkeys: matches!(settings.vpn_address.host, crate::config::Host::Name(_)),
+                access: settings
+                    .access
+                    .as_ref()
+                    .is_some_and(|access| access.portal_aud.is_some()),
+                public_url: portal.public_url.clone(),
+                apps_public_url: portal.apps_public_url.clone(),
             })
         }
     };
@@ -1826,7 +2414,10 @@ fn launch_message(settings: &Settings, ocserv_version: String) -> Result<Launch,
                 &settings.data_dir.join("settings.env"),
             )?),
             settings.port,
-            settings.portal.as_ref().map(|portal| portal.port),
+            settings
+                .portal
+                .as_ref()
+                .map(crate::config::PortalSettings::ports),
             settings.failover.as_ref(),
         )
         .map_err(|error| error.to_string())?,
@@ -1839,15 +2430,22 @@ fn launch_message(settings: &Settings, ocserv_version: String) -> Result<Launch,
         chain_pem,
         key_pem: read_text(&key_path)?,
         client_ca_pem,
+        fips_mode: crate::tls::fips_approved(),
         ocserv_version,
         image_version: crate::peer::image_version().to_owned(),
+        config_dir: config_dir.display().to_string(),
         instance: read_text(Path::new(HOST_NAME_FILE))?.trim().to_owned(),
         min_password_length: settings.min_password_length,
+        access: settings
+            .access
+            .as_ref()
+            .is_some_and(|access| access.panel_aud.is_some()),
         portal,
         metrics: metrics.map(|metrics| MetricsLaunch {
             port: metrics.port,
             allowed: metrics.networks.iter().map(ToString::to_string).collect(),
         }),
+        views: views.cloned(),
     })
 }
 
@@ -1862,18 +2460,19 @@ fn read_text(path: &Path) -> Result<String, String> {
 fn run_scan(
     mut plan: crate::scan::Plan,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    progress: Arc<Mutex<crate::scan::Progress>>,
+    progress: Arc<Exclusive<crate::scan::Progress>>,
 ) {
     use crate::scan::{State, Step};
     let network = plan.network;
     let record = |step: Step| {
         if let Step::Problem(problem) = &step {
-            eprintln!("ocpanel helper: scan of {network}: {problem}");
+            log_warn!("helper", "scan of {network}: {problem}");
         }
-        match progress.lock() {
+        match progress.claim() {
             Ok(mut progress) => progress.step(step),
-            Err(poisoned) => eprintln!(
-                "ocpanel helper: scan of {network}: its progress is unusable after a failure: {poisoned}"
+            Err(broken) => log_warn!(
+                "helper",
+                "scan of {network}: its progress is unusable after a failure: {broken}"
             ),
         }
     };
@@ -1890,14 +2489,15 @@ fn run_scan(
         Ok(()) if stop.load(std::sync::atomic::Ordering::Relaxed) => State::Stopped,
         Ok(()) => State::Finished,
         Err(error) => {
-            eprintln!("ocpanel helper: scan of {network} ended early: {error}");
+            log_warn!("helper", "scan of {network} ended early: {error}");
             State::Failed(error)
         }
     };
-    match progress.lock() {
+    match progress.claim() {
         Ok(mut progress) => progress.state = state,
-        Err(poisoned) => eprintln!(
-            "ocpanel helper: scan of {network}: its progress is unusable after a failure: {poisoned}"
+        Err(broken) => log_warn!(
+            "helper",
+            "scan of {network}: its progress is unusable after a failure: {broken}"
         ),
     }
 }
@@ -1907,15 +2507,16 @@ fn run_scan(
 fn run_scan(
     _plan: crate::scan::Plan,
     _stop: Arc<std::sync::atomic::AtomicBool>,
-    progress: Arc<Mutex<crate::scan::Progress>>,
+    progress: Arc<Exclusive<crate::scan::Progress>>,
 ) {
-    match progress.lock() {
+    match progress.claim() {
         Ok(mut progress) => {
             progress.state = crate::scan::State::Failed("scans run only on Linux".to_owned());
         }
-        Err(poisoned) => {
-            eprintln!(
-                "ocpanel helper: the scan's progress is unusable after a failure: {poisoned}"
+        Err(broken) => {
+            log_warn!(
+                "helper",
+                "the scan's progress is unusable after a failure: {broken}"
             );
         }
     }
@@ -1930,36 +2531,47 @@ fn keep_at_stop(service: &mut Service, saved: &Path, signal: Signal) -> i32 {
     match clock::now() {
         Ok(now) => {
             if let Err(error) = service.fold_drops(now, countries::reset_drop_counter()) {
-                eprintln!(
-                    "ocpanel helper: stopping on {signal} without keeping the country rules' latest drops: {error}"
+                log_warn!(
+                    "helper",
+                    "stopping on {signal} without keeping the country rules' latest drops: {error}"
                 );
                 failed = true;
             }
             if let Err(error) = service.save_usage_at_stop(now) {
-                eprintln!(
-                    "ocpanel helper: stopping on {signal} without writing the latest usage: {error}"
+                log_warn!(
+                    "helper",
+                    "stopping on {signal} without writing the latest usage: {error}"
                 );
                 failed = true;
             }
         }
         Err(error) => {
-            eprintln!(
-                "ocpanel helper: stopping on {signal} without keeping the latest drops and usage, since the clock could not be read: {error}"
+            log_warn!(
+                "helper",
+                "stopping on {signal} without keeping the latest drops and usage, since the clock could not be read: {error}"
             );
             failed = true;
         }
     }
+    if let Err(error) = service.save_openings() {
+        log_warn!(
+            "helper",
+            "stopping on {signal} without saving the latest app openings: {error}"
+        );
+        failed = true;
+    }
     match service.save_history(saved) {
         Ok(()) => {
             if let Err(error) = say(&format!(
-                "panel: helper stopping on {signal}; the dashboard and Live events are saved for the next start"
+                "helper stopping on {signal}; the dashboard and Live events are saved for the next start"
             )) {
-                eprintln!("ocpanel helper: {error}");
+                log_warn!("helper", "{error}");
             }
         }
         Err(error) => {
-            eprintln!(
-                "ocpanel helper: stopping on {signal} without saving the dashboard and Live events: {error}"
+            log_warn!(
+                "helper",
+                "stopping on {signal} without saving the dashboard and Live events: {error}"
             );
             failed = true;
         }
@@ -1978,23 +2590,25 @@ fn stop_signals() -> SigSet {
     signals
 }
 
-/// Waits for one of `signals`, which every other thread holds back, then
+/// Waits for one of `signals`, which every other thread blocks, then
 /// keeps what keep_at_stop keeps and ends the helper, which sends the web
 /// process TERM. The helper ends with failure when any of it could not be
 /// kept.
-fn stop_on_signal(signals: &SigSet, service: &Mutex<Service>, saved: &Path) {
+fn stop_on_signal(signals: &SigSet, service: &Exclusive<Service>, saved: &Path) {
     let status = match signals.wait() {
         Err(error) => {
-            eprintln!(
-                "ocpanel helper: waiting for a stop failed, so the helper stops now: {error}"
+            log_warn!(
+                "helper",
+                "waiting for a stop failed, so the helper stops now: {error}"
             );
             1
         }
-        Ok(signal) => match service.lock() {
+        Ok(signal) => match service.claim() {
             Ok(mut service) => keep_at_stop(&mut service, saved, signal),
-            Err(poisoned) => {
-                eprintln!(
-                    "ocpanel helper: stopping on {signal} without saving the dashboard and Live events, since the helper's state is unusable after a failure: {poisoned}"
+            Err(broken) => {
+                log_warn!(
+                    "helper",
+                    "stopping on {signal} without saving the dashboard and Live events, since the helper's state is unusable after a failure: {broken}"
                 );
                 1
             }
@@ -2003,8 +2617,7 @@ fn stop_on_signal(signals: &SigSet, service: &Mutex<Service>, saved: &Path) {
     std::process::exit(status);
 }
 
-/// Writes a line to standard output, the container log.
+/// Writes an INFO line from the panel to standard output, the container log.
 fn say(line: &str) -> Result<(), String> {
-    writeln!(std::io::stdout(), "{line}")
-        .map_err(|error| format!("standard output could not be written: {error}"))
+    console::info("panel", line)
 }

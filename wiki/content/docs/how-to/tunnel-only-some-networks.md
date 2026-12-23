@@ -3,7 +3,7 @@ title: Tunnel Only Some Networks
 weight: 3
 ---
 
-ocserv.conf's `route` lines decide which client packets go through the VPN: `route = default` sends every one. To reach only your home network through it and leave the rest of the client's traffic alone, list only that network, in the [admin panel](../use-the-admin-panel/) or in ocserv.conf.
+ocserv.conf's `route` lines determine which client packets go through the VPN: `route = default` sends every one. To reach only your home network through it and leave the rest of the client's traffic alone, list only that network, in the [admin panel](../use-the-admin-panel/) or in ocserv.conf.
 
 ## Send only some networks through the VPN
 

@@ -41,6 +41,8 @@ pub(super) struct Waiting {
     pub(super) remove_missing: bool,
     pub(super) keep_replaced: bool,
     pub(super) location_databases: bool,
+    /// Whether it contains ocserv's files from outside CONFIG_DIR.
+    pub(super) ocserv_files: bool,
 }
 
 /// What made a backup, from the versions it records.
@@ -63,22 +65,23 @@ fn waiting(restore: WaitingRestore) -> Waiting {
         remove_missing: restore.remove_missing,
         keep_replaced: restore.keep_replaced,
         location_databases: restore.location_databases,
+        ocserv_files: restore.ocserv_files,
     }
 }
 
 /// The Backups tab's cards, from the helper's reply; else the page to
 /// respond with instead.
 pub(super) async fn card(app: &App, who: &Who) -> Result<BackupsCard, Box<Response>> {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Backups {
+        .call(Call::Backups {
             session: who.session.clone(),
         })
         .await;
-    let view = match answer {
-        Ok(Answer::Backups { view }) => view,
-        Ok(Answer::Denied) => return Err(Box::new(see_other("/login", &[]))),
-        Ok(Answer::Invalid { message }) => {
+    let view = match reply {
+        Ok(Reply::Backups { view }) => view,
+        Ok(Reply::Denied) => return Err(Box::new(see_other("/login", &[]))),
+        Ok(Reply::Invalid { message }) => {
             return Err(Box::new(plain(StatusCode::FORBIDDEN, &sentence(&message))));
         }
         Ok(other) => {
@@ -131,9 +134,9 @@ pub(super) async fn download(
         location_databases,
     } = form;
     let passphrase = Zeroizing::new(passphrase);
-    let answer = app
+    let reply = app
         .bulk
-        .call(Ask::MakeBackup {
+        .call(Call::MakeBackup {
             session: who.session.clone(),
             csrf,
             passphrase: plain.is_none().then(|| passphrase.to_string()),
@@ -141,15 +144,15 @@ pub(super) async fn download(
         })
         .await;
     drop(passphrase);
-    match answer {
-        Ok(Answer::BackupMade {
+    match reply {
+        Ok(Reply::BackupMade {
             id,
             size,
             made,
             sealed,
         }) => send_backup(app, who.session, id, size, made, sealed),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => refused(&app, &who, &message).await,
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => refused(&app, &who, &message).await,
         Ok(other) => failure(&format!(
             "the helper replied to a request for a backup with {other:?}"
         )),
@@ -179,13 +182,13 @@ fn send_backup(
     };
     let pieces = futures_util::stream::unfold(Some(reading), |state| async move {
         let mut reading = state?;
-        let request = Ask::ReadBackup {
+        let request = Call::ReadBackup {
             session: reading.unread.session.clone(),
             id: reading.unread.id.clone(),
             offset: reading.offset,
         };
         let piece = match reading.unread.helper.call(request).await {
-            Ok(Answer::BackupPart { bytes, last }) => BASE64
+            Ok(Reply::BackupPart { bytes, last }) => BASE64
                 .decode(bytes.as_bytes())
                 .map(|piece| (piece, last))
                 .map_err(|error| format!("a piece of the backup is not base64: {error}")),
@@ -207,7 +210,7 @@ fn send_backup(
                 Err(error) => Some((Err(std::io::Error::other(error)), None)),
             },
             Err(error) => {
-                eprintln!("ocpanel web: a backup's download stopped: {error}");
+                crate::console::log_warn!("web", "a backup's download stopped: {error}");
                 Some((Err(std::io::Error::other(error)), None))
             }
         }
@@ -251,7 +254,7 @@ impl Drop for Unread {
             return;
         }
         let helper = self.helper.clone();
-        let request = Ask::DropBackup {
+        let request = Call::DropBackup {
             session: self.session.clone(),
             id: self.id.clone(),
         };
@@ -259,21 +262,23 @@ impl Drop for Unread {
             Ok(runtime) => {
                 runtime.spawn(async move {
                     match helper.call(request).await {
-                        Ok(Answer::Done) => {}
-                        Ok(other) => eprintln!(
-                            "ocpanel web: the helper replied to dropping an unread backup with \
+                        Ok(Reply::Done) => {}
+                        Ok(other) => crate::console::log_warn!(
+                            "web",
+                            "the helper replied to dropping an unread backup with \
                              {other:?}"
                         ),
                         Err(error) => {
-                            eprintln!(
-                                "ocpanel web: an unread backup could not be dropped: {error}"
+                            crate::console::log_warn!(
+                                "web",
+                                "an unread backup could not be dropped: {error}"
                             );
                         }
                     }
                 });
             }
             Err(error) => {
-                eprintln!("ocpanel web: an unread backup could not be dropped: {error}");
+                crate::console::log_warn!("web", "an unread backup could not be dropped: {error}");
             }
         }
     }
@@ -317,7 +322,7 @@ async fn receive(app: &App, who: &Who, form: &mut Multipart) -> Result<Response,
             Some("backup") => {
                 let Some(csrf) = csrf.as_deref() else {
                     return Ok(bad_request(
-                        "the restore form carried no CSRF token before its file",
+                        "the restore form had no CSRF token before its file",
                     ));
                 };
                 if field.file_name().is_none_or(str::is_empty) {
@@ -337,14 +342,14 @@ async fn receive(app: &App, who: &Who, form: &mut Multipart) -> Result<Response,
         }
     }
     let Some(csrf) = csrf else {
-        return Ok(bad_request("the restore form carried no CSRF token"));
+        return Ok(bad_request("the restore form had no CSRF token"));
     };
     let Some(id) = upload else {
         return Ok(refused(app, who, "choose the backup to restore").await);
     };
-    let answer = app
+    let reply = app
         .bulk
-        .call(Ask::CheckRestore {
+        .call(Call::CheckRestore {
             session: who.session.clone(),
             csrf: csrf.to_string(),
             id,
@@ -353,10 +358,10 @@ async fn receive(app: &App, who: &Who, form: &mut Multipart) -> Result<Response,
             keep_replaced,
         })
         .await?;
-    Ok(match answer {
-        Answer::RestoreStaged { .. } => see_other("/settings/backups?done=restore-staged", &[]),
-        Answer::Denied => see_other("/login", &[]),
-        Answer::Invalid { message } => refused(app, who, &message).await,
+    Ok(match reply {
+        Reply::RestoreStaged { .. } => see_other("/settings/backups?done=restore-staged", &[]),
+        Reply::Denied => see_other("/login", &[]),
+        Reply::Invalid { message } => refused(app, who, &message).await,
         other => failure(&format!(
             "the helper replied to a restore's check with {other:?}"
         )),
@@ -393,15 +398,15 @@ async fn send_upload(
 ) -> Result<Result<String, Response>, String> {
     let begun = app
         .bulk
-        .call(Ask::BeginRestore {
+        .call(Call::BeginRestore {
             session: who.session.clone(),
             csrf: csrf.to_owned(),
         })
         .await?;
     let id = match begun {
-        Answer::RestoreBegun { id } => id,
-        Answer::Denied => return Ok(Err(see_other("/login", &[]))),
-        Answer::Invalid { message } => return Ok(Err(refused(app, who, &message).await)),
+        Reply::RestoreBegun { id } => id,
+        Reply::Denied => return Ok(Err(see_other("/login", &[]))),
+        Reply::Invalid { message } => return Ok(Err(refused(app, who, &message).await)),
         other => {
             return Err(format!(
                 "the helper replied to a restore's start with {other:?}"
@@ -421,18 +426,18 @@ async fn send_upload(
         while piece.len() >= BACKUP_PIECE || (finished && !piece.is_empty()) {
             let rest = piece.split_off(piece.len().min(BACKUP_PIECE));
             let sent = std::mem::replace(&mut piece, rest);
-            let answer = app
+            let reply = app
                 .bulk
-                .call(Ask::RestorePart {
+                .call(Call::RestorePart {
                     session: who.session.clone(),
                     id: id.clone(),
                     bytes: BASE64.encode(&sent),
                 })
                 .await?;
-            match answer {
-                Answer::Done => {}
-                Answer::Denied => return Ok(Err(see_other("/login", &[]))),
-                Answer::Invalid { message } => return Ok(Err(refused(app, who, &message).await)),
+            match reply {
+                Reply::Done => {}
+                Reply::Denied => return Ok(Err(see_other("/login", &[]))),
+                Reply::Invalid { message } => return Ok(Err(refused(app, who, &message).await)),
                 other => {
                     return Err(format!(
                         "the helper replied to a piece of a restore with {other:?}"
@@ -462,17 +467,17 @@ pub(super) async fn cancel(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::CancelRestore {
+        .call(Call::CancelRestore {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/settings/backups?done=restore-cancelled", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => refused(&app, &who, &message).await,
+    match reply {
+        Ok(Reply::Done) => see_other("/settings/backups?done=restore-cancelled", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => refused(&app, &who, &message).await,
         Ok(other) => failure(&format!(
             "the helper replied to a restore's cancel with {other:?}"
         )),

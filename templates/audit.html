@@ -1,9 +1,20 @@
 {% extends "shell.html" %}
 {% block content %}
 <div class="page-h"><div><h1 class="h1">Audit log</h1><p class="sub">Every sign-in, refusal and change in this panel and the user portal, newest first</p></div></div>
+<form class="card audit-filter" method="get" action="/audit" aria-label="Filter the audit log">
+<div class="card-b audit-fields">
+<div class="audit-text"><div class="field"><label class="label" for="audit-q">Search</label><input class="input" id="audit-q" name="q" type="search" value="{{ q }}"></div><div class="field"><label class="label" for="audit-pattern">Pattern</label><input class="input mono" id="audit-pattern" name="pattern" type="search" value="{{ pattern }}" spellcheck="false" autocomplete="off" aria-describedby="audit-pattern-hint"{% if pattern_error.is_some() %} aria-invalid="true"{% endif %}>{% if let Some(error) = pattern_error %}<p class="hint audit-pattern-error" role="alert">{{ error }}</p>{% endif %}<p class="hint" id="audit-pattern-hint">For example <span class="mono">\I{in:10.0.0.0/8}</span>, <span class="mono">\T{age&lt;24h}</span> or <span class="mono">\{member}{name=server}</span>. <a href="{{ pattern_guide }}" target="_blank" rel="noopener">Pattern syntax</a></p></div></div>
+<div class="field"><label class="label" for="audit-who">Who</label><input class="input" id="audit-who" name="who" list="audit-actors" value="{{ who }}" autocomplete="off"><datalist id="audit-actors">{% for actor in actors %}<option value="{{ actor }}"></option>{% endfor %}</datalist></div>
+<div class="field"><label class="label" for="audit-action">Action</label><select class="input" id="audit-action" name="action"><option value="">Any</option>{% for each in actions %}<option value="{{ each }}"{% if each.as_str() == action.as_str() %} selected{% endif %}>{{ each }}</option>{% endfor %}</select></div>
+<div class="field"><label class="label" for="audit-result">Result</label><select class="input" id="audit-result" name="result"><option value="">Any</option><option value="allowed"{% if result == "allowed" %} selected{% endif %}>Allowed</option><option value="denied"{% if result == "denied" %} selected{% endif %}>Denied</option></select></div>
+<div class="field"><label class="label" for="audit-from">From (UTC)</label><input class="input" id="audit-from" name="from" type="date" value="{{ from }}"></div>
+<div class="field"><label class="label" for="audit-to">To (UTC)</label><input class="input" id="audit-to" name="to" type="date" value="{{ to }}"></div>
+</div>
+<div class="card-f audit-actions"><span class="cell-sub" role="status">{{ matching }}</span>{% if filtered %}<a class="btn btn-sm btn-icon" href="/audit" aria-label="Clear the filters" data-tip="Clear the filters"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ERASER }}"></path></svg></a>{% endif %}<a class="btn btn-sm btn-icon" href="{{ csv }}" download aria-label="Export as CSV" data-tip="Export as CSV"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DOWNLOAD_SIMPLE }}"></path></svg></a><button class="btn btn-sm btn-primary btn-icon" type="submit" aria-label="Apply the filters" data-tip="Apply the filters"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg></button></div>
+</form>
 <section class="card">
 {% if rows.is_empty() %}
-<p class="card-b empty">Nothing is recorded yet.</p>
+<p class="card-b empty">{% if filtered %}No line matches the filter.{% else %}Nothing is recorded yet.{% endif %}</p>
 {% else %}
 <div class="table-wrap">
 <table class="t">
@@ -25,5 +36,5 @@
 {% endif %}
 </section>
 {% if newer.is_some() || older.is_some() %}<nav class="pager" aria-label="Audit log pages">{% if let Some(newer) = newer %}<a class="btn btn-sm btn-icon" href="{{ newer }}" aria-label="Newest entries" data-tip="Newest entries"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_DOUBLE_LEFT }}"></path></svg></a>{% endif %}{% if let Some(older) = older %}<a class="btn btn-sm btn-icon" href="{{ older }}" aria-label="Older entries" data-tip="Older entries"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></a>{% endif %}</nav>{% endif %}
-<p class="hint">Each entry is saved to /config/panel/audit.log and copied to the container log. The Who column shows the admin or VPN user who acted, or the name typed at a sign-in. Times are in your browser's time zone.</p>
+<p class="hint">Each entry is saved to {{ shell.config_dir }}/panel/audit.log and copied to {% if shell.on_host %}the system log{% else %}the container log{% endif %}. The Who column shows the admin or VPN user who acted, or the name typed at a sign-in. Times are in your browser's time zone.</p>
 {% endblock %}

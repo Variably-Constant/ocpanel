@@ -1,0 +1,14 @@
+{% extends "shell.html" %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">Notifications</h1><p class="sub">Alerts and new problems, kept 30 days</p></div>
+<nav class="seg" aria-label="Notifications">{% for tab in tabs %}<a class="seg-item{% if tab.current %} on{% endif %}" href="{{ tab.href }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>{% endfor %}</nav></div>
+<section class="card" aria-labelledby="notify-list-title">
+<div class="card-h"><h2 class="card-t" id="notify-list-title">{{ heading }}</h2>{% if !open.is_empty() %}<form method="post" action="/notifications/archive"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="back" value="{{ back }}">{% for number in open %}<input type="hidden" name="number" value="{{ number }}">{% endfor %}<button class="btn btn-sm btn-icon" type="submit" aria-label="Archive all" data-tip="Archive all"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARCHIVE }}"></path></svg></button></form>{% endif %}</div>
+{% if rows.is_empty() %}<p class="card-b empty">{{ empty }}</p>{% else %}
+<ul class="notify-list notify-page">{% for row in rows %}<li class="notify-row{% if !row.seen && !row.archived %} unseen{% endif %}">
+<span class="notify-ic" aria-hidden="true"><svg class="ic" viewBox="0 0 256 256"><path d="{{ row.icon }}"></path></svg></span>
+<div class="notify-body"><div class="notify-title">{{ row.title }}{% if row.archived %} <span class="pill pill-mute">Archived</span>{% endif %}</div><div class="notify-text">{{ row.text }}</div><div class="notify-meta"><time datetime="{{ row.iso }}" data-local-time="date">{{ row.when }} UTC</time><a href="{{ row.href }}">{{ row.link }}</a></div></div>
+{% if !row.archived %}<form method="post" action="/notifications/archive"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="back" value="{{ back }}"><input type="hidden" name="number" value="{{ row.number }}"><button class="btn btn-ghost btn-sm btn-icon" type="submit" aria-label="Archive" data-tip="Archive"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::X }}"></path></svg></button></form>{% endif %}
+</li>{% endfor %}</ul>{% endif %}
+</section>
+{% endblock %}

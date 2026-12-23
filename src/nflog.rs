@@ -123,7 +123,7 @@ pub fn messages(buffer: &[u8]) -> Result<Vec<&[u8]>, String> {
         let length = u32::from_ne_bytes(take(buffer, at)?) as usize;
         if length < HEADER || at + length > buffer.len() {
             return Err(format!(
-                "a netlink message says it holds {length} bytes, but {} were read from where it starts",
+                "a netlink message says it has {length} bytes, but {} were read from where it starts",
                 buffer.len() - at
             ));
         }
@@ -153,7 +153,7 @@ pub fn read(message: &[u8]) -> Result<Message, String> {
         let attribute = u16::from_ne_bytes(take(message, at + 2)?) & ATTR_TYPE_MASK;
         if length < 4 || at + length > message.len() {
             return Err(format!(
-                "an NFLOG attribute says it holds {length} bytes, past the message's end"
+                "an NFLOG attribute says it has {length} bytes, past the message's end"
             ));
         }
         let value = &message[at + 4..at + length];
@@ -170,7 +170,7 @@ pub fn read(message: &[u8]) -> Result<Message, String> {
     let Some((rule, allowed)) = rule_of(prefix)? else {
         return Ok(Message::Other);
     };
-    let payload = payload.ok_or_else(|| format!("rule {rule}'s log entry carries no packet"))?;
+    let payload = payload.ok_or_else(|| format!("rule {rule}'s log entry has no packet"))?;
     let (from, to, protocol, port) = packet(payload)?;
     Ok(Message::Matched(Matched {
         rule,
@@ -249,8 +249,8 @@ fn packet(payload: &[u8]) -> Result<(IpAddr, IpAddr, u8, Option<u16>), String> {
     }
 }
 
-/// A request that configures NFLOG's `group`, numbered `sequence`, carrying
-/// one attribute of type `attribute` holding `value`.
+/// A request that configures NFLOG's `group`, numbered `sequence`, with
+/// one attribute of type `attribute` containing `value`.
 fn config(sequence: u32, group: u16, attribute: u16, value: &[u8]) -> Result<Vec<u8>, String> {
     let attribute_length = u16::try_from(4 + value.len())
         .map_err(|error| format!("an NFLOG attribute is too long: {error}"))?;
@@ -318,7 +318,7 @@ pub fn listen(group: u16, mut found: impl FnMut(Result<Matched, String>)) -> Res
             Err(Errno::EINTR) => continue,
             Err(Errno::ENOBUFS) => {
                 found(Err(
-                    "the kernel dropped logged matches the socket could not hold".to_owned(),
+                    "the kernel dropped logged matches the socket had no room for".to_owned(),
                 ));
                 continue;
             }
@@ -351,7 +351,7 @@ pub fn listen(group: u16, mut found: impl FnMut(Result<Matched, String>)) -> Res
 mod tests {
     use super::*;
 
-    /// A netlink message of `kind` holding `body`.
+    /// A netlink message of `kind` containing `body`.
     fn message(kind: u16, body: &[u8]) -> Vec<u8> {
         let mut message = Vec::new();
         message.extend_from_slice(&((HEADER + body.len()) as u32).to_ne_bytes());

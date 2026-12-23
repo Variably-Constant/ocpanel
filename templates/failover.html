@@ -7,17 +7,17 @@
 {% if let Some(token) = token %}
 <section class="card" aria-labelledby="token-title">
 <div class="card-h"><h2 class="card-t" id="token-title">Join token for {{ token.kind }}</h2><span class="pill pill-warn">Shown only now</span></div>
-<div class="card-b stack"><p class="empty">Start {{ token.kind }} with these settings before <time datetime="{{ token.expires.iso }}" data-local-time="date">{{ token.expires.text }} UTC</time>. The token works once. {{ token.naming }}</p>
+<div class="card-b stack"><p class="empty">{{ token.start }} <time datetime="{{ token.expires.iso }}" data-local-time="date">{{ token.expires.text }} UTC</time>. The token works once. {{ token.naming }}</p>
 <div class="copy-row"><pre class="code" id="join-settings">{{ token.environment }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="join-settings" aria-label="Copy the settings" data-tip="Copy the settings" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy }}"></path></svg></button></div></div>
 </section>
 {% endif %}
 {% if !enabled %}
-<section class="card"><p class="card-b empty">Failover is off on this server. To create a cluster here or join one, start the container with FAILOVER_ENABLED=true.</p></section>
+<section class="card"><p class="card-b empty">Failover is off on this server. To create a cluster here or join one, {% if shell.on_host %}add FAILOVER_ENABLED=true to /etc/ocpanel/ocpanel.env and run ocpanel setup{% else %}start the container with FAILOVER_ENABLED=true{% endif %}.</p></section>
 {% else %}
 {% if let Some(cluster) = cluster %}
 <section class="card" aria-labelledby="this-title">
 <div class="card-h"><h2 class="card-t" id="this-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>{{ cluster.name }}</h2><span class="pill {{ cluster.role_class }}">{{ cluster.role }}</span></div>
-<div class="card-b"><dl class="kv"><dt>Primary</dt><dd>{{ cluster.primary }}, term {{ cluster.term }}</dd><dt>How</dt><dd>{{ cluster.promotion }}</dd><dt>Accepts changes</dt><dd>{{ cluster.changes }}</dd>{% if let Some(step) = cluster.in_step %}<dt>In step</dt><dd>{% if let Some(since) = step %}Since <time datetime="{{ since.iso }}" data-local-time="">{{ since.text }} UTC</time>{% else %}Not yet{% endif %}</dd>{% endif %}{% if let Some(underway) = cluster.underway %}<dt>Under way</dt><dd>{{ underway }}</dd>{% endif %}</dl></div>
+<div class="card-b"><dl class="kv"><dt>Primary</dt><dd>{{ cluster.primary }}, term {{ cluster.term }}</dd><dt>How</dt><dd>{{ cluster.promotion }}</dd><dt>Accepts changes</dt><dd>{{ cluster.changes }}</dd>{% if let Some(step) = cluster.in_step %}<dt>In step</dt><dd>{% if let Some(since) = step %}Since <time datetime="{{ since.iso }}" data-local-time="">{{ since.text }} UTC</time>{% else %}Not yet{% endif %}</dd>{% endif %}{% if let Some(underway) = cluster.underway %}<dt>Under way</dt><dd>{{ underway }}</dd>{% endif %}{% if let Some(rotation) = cluster.rotation %}<dt>Failover CA</dt><dd>Being replaced since <time datetime="{{ rotation.started.iso }}" data-local-time="">{{ rotation.started.text }} UTC</time>, by {{ rotation.by }}. {{ rotation.summary }}</dd>{% endif %}</dl></div>
 {% if !cluster.is_primary %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="promote-dialog" command="show-modal" aria-label="Promote this server" data-tip="Promote this server"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CROWN }}"></path></svg></button>
 <dialog class="card modal" id="promote-dialog" aria-labelledby="promote-title">
 <form method="post" action="/failover/promote"><input type="hidden" name="csrf" value="{{ csrf }}">
@@ -35,7 +35,7 @@
 <tbody>
 {% for member in cluster.members %}
 <tr>
-<td><div>{{ member.name }}{% if member.this %} (this server){% endif %}</div><div class="cell-sub">{{ member.kind }}, joined <time datetime="{{ member.joined.iso }}" data-local-time="date">{{ member.joined.text }} UTC</time></div></td>
+<td><div>{{ member.name }}{% if member.this %} (this server){% endif %}</div><div class="cell-sub">{{ member.kind }}, joined <time datetime="{{ member.joined.iso }}" data-local-time="date">{{ member.joined.text }} UTC</time></div>{% if let Some(renewal) = member.renewal %}<div class="cell-sub">{{ renewal }}</div>{% endif %}</td>
 <td data-label="Address">{% if member.address.is_empty() %}<span class="cell-sub">Not known yet</span>{% else %}<span class="mono">{{ member.address }}</span>{% endif %}</td>
 <td data-label="Last heard">{% if member.this %}<span class="cell-sub">This server</span>{% else %}{% if let Some(heard) = member.heard %}<time datetime="{{ heard.iso }}" data-local-time="">{{ heard.text }} UTC</time>{% else %}<span class="cell-sub">Not since the panel started</span>{% endif %}{% endif %}{% if let Some(problem) = member.problem %}<div class="cell-sub member-problem">{{ problem }}</div>{% endif %}</td>
 {% if cluster.can_remove %}<td class="actions">{% if !member.this %}<button class="btn btn-sm btn-icon" type="button" commandfor="remove-{{ loop.index }}-dialog" command="show-modal" aria-label="Remove {{ member.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
@@ -55,7 +55,9 @@
 {% if cluster.is_primary %}
 <section class="card" aria-labelledby="tokens-title">
 <div class="card-h"><h2 class="card-t" id="tokens-title">Join tokens</h2></div>
-{% if cluster.tokens.is_empty() %}
+{% if cluster.rotation.is_some() %}
+<p class="card-b empty">No join tokens while the failover CA is being replaced.</p>
+{% else if cluster.tokens.is_empty() %}
 <p class="card-b empty">No valid join tokens. Make one for each server or witness that joins.</p>
 {% else %}
 <div class="table-wrap">
@@ -81,7 +83,7 @@
 </table>
 </div>
 {% endif %}
-{% if shell.accepts_changes() %}<div class="card-f">{% include "failover_add.html" %}</div>{% endif %}
+{% if shell.accepts_changes() && cluster.rotation.is_none() %}<div class="card-f">{% include "failover_add.html" %}</div>{% endif %}
 </section>
 {% endif %}
 {% if !cluster.kept.is_empty() %}

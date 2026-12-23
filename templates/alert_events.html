@@ -1,0 +1,14 @@
+<fieldset class="field field-span"><legend class="label">Live events</legend>
+<div class="choices event-choices">
+{% for tick in ticks.live %}<label class="choice"><input type="checkbox" name="live" value="{{ tick.key }}"{% if tick.checked %} checked{% endif %}><span>{{ tick.label }}</span></label>
+{% endfor %}</div>
+</fieldset>
+{% if !ticks.areas.is_empty() %}<fieldset class="field field-span"><legend class="label">Audit log</legend>
+<div class="event-areas">
+{% for area in ticks.areas %}<details class="event-area"><summary>{{ area.words }} <span class="cell-sub">{{ area.ticked }} of {{ area.actions.len() }}</span></summary>
+<div class="choices event-choices">{% for action in area.actions %}<label class="choice"><input type="checkbox" name="action" value="{{ action.key }}"{% if action.checked %} checked{% endif %}><span class="mono">{{ action.key }}</span></label>
+{% endfor %}</div>
+</details>
+{% endfor %}</div>
+<p class="hint">Each line of a ticked action, refused ones included.</p>
+</fieldset>{% endif %}

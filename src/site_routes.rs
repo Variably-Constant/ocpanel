@@ -18,7 +18,7 @@ use crate::sites::End;
 
 /// Who a rule gives routes: the server's routes, or a user or a group.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Holder {
+pub enum Recipient {
     Server,
     File(Owner, String),
 }
@@ -35,20 +35,23 @@ pub struct Sources<'a> {
     pub own_routes: &'a [(Owner, String)],
 }
 
-/// The networks each holder needs routes to so that the rules' sources can
-/// reach their destinations. A holder never gets a route to a network it
+/// The networks each recipient needs routes to so that the rules' sources can
+/// reach their destinations. A recipient never gets a route to a network it
 /// publishes itself.
-pub fn derive(sources: &Sources) -> BTreeMap<Holder, BTreeSet<Network>> {
-    let mut routes: BTreeMap<Holder, BTreeSet<Network>> = BTreeMap::new();
+pub fn derive(sources: &Sources) -> BTreeMap<Recipient, BTreeSet<Network>> {
+    let mut routes: BTreeMap<Recipient, BTreeSet<Network>> = BTreeMap::new();
     for (from, to) in sources.rules {
         let destinations = destinations(to, sources.group_pools);
         if destinations.is_empty() {
             continue;
         }
-        for holder in holders(from, sources) {
+        for recipient in recipients(from, sources) {
             for network in &destinations {
-                if !publishes(&holder, network, sources.published) {
-                    routes.entry(holder.clone()).or_default().insert(*network);
+                if !publishes(&recipient, network, sources.published) {
+                    routes
+                        .entry(recipient.clone())
+                        .or_default()
+                        .insert(*network);
                 }
             }
         }
@@ -64,7 +67,7 @@ pub fn server_routes(rules: &[(End, End)], group_pools: &[(String, Network)]) ->
         group_pools,
         own_routes: &[],
     });
-    match derived.remove(&Holder::Server) {
+    match derived.remove(&Recipient::Server) {
         Some(networks) => networks.into_iter().collect(),
         None => Vec::new(),
     }
@@ -77,7 +80,7 @@ pub fn server_routes(rules: &[(End, End)], group_pools: &[(String, Network)]) ->
 /// files when it sets none. A file gets only the derived routes when it, or
 /// for a user their first group's file, sets routes of its own, since ocserv
 /// adds those up; any other user's file also gets the server's routes,
-/// which a route written into it would stand in for. A holder that sends
+/// which a route written into it would stand in for. A recipient that sends
 /// every network through the tunnel needs none. How many files changed.
 pub fn sync_files(
     rules: &[(End, End)],
@@ -112,8 +115,8 @@ pub fn sync_files(
         own_routes: &own_routes,
     });
     let mut needs: BTreeMap<(Owner, String), BTreeSet<Network>> = BTreeMap::new();
-    for (holder, networks) in &derived {
-        let Holder::File(owner, name) = holder else {
+    for (recipient, networks) in &derived {
+        let Recipient::File(owner, name) = recipient else {
             continue;
         };
         let files: Vec<(Owner, String)> =
@@ -130,11 +133,11 @@ pub fn sync_files(
             if directories.of_owner(file_owner).is_none() {
                 continue;
             }
-            let holder = Holder::File(file_owner, file_name.clone());
-            let held = needs.entry((file_owner, file_name)).or_default();
+            let recipient = Recipient::File(file_owner, file_name.clone());
+            let wanted = needs.entry((file_owner, file_name)).or_default();
             for network in networks {
-                if !publishes(&holder, network, &published) {
-                    held.insert(*network);
+                if !publishes(&recipient, network, &published) {
+                    wanted.insert(*network);
                 }
             }
         }
@@ -164,7 +167,7 @@ pub fn sync_files(
     Ok(changed)
 }
 
-/// The routes a file's block starts from, or none when the holder sends
+/// The routes a file's block starts from, or none when the recipient sends
 /// every network through the tunnel already. A file that sets routes of its
 /// own, or a user whose first group's file does, starts from none, since
 /// ocserv adds those routes to the block's; any other file starts from the
@@ -206,32 +209,32 @@ fn destinations(to: &End, group_pools: &[(String, Network)]) -> Vec<Network> {
     }
 }
 
-/// The holders whose routes a rule's source takes.
-fn holders(from: &End, sources: &Sources) -> Vec<Holder> {
-    let mut holders = Vec::new();
+/// The recipients whose routes a rule's source takes.
+fn recipients(from: &End, sources: &Sources) -> Vec<Recipient> {
+    let mut recipients = Vec::new();
     match from {
         End::Clients => {
-            holders.push(Holder::Server);
-            holders.extend(
+            recipients.push(Recipient::Server);
+            recipients.extend(
                 sources
                     .own_routes
                     .iter()
-                    .map(|(owner, name)| Holder::File(*owner, name.clone())),
+                    .map(|(owner, name)| Recipient::File(*owner, name.clone())),
             );
         }
-        End::Group(group) => holders.push(Holder::File(Owner::Group, group.clone())),
-        End::User(user) => holders.push(Holder::File(Owner::User, user.clone())),
-        End::Network(network) => holders.extend(
+        End::Group(group) => recipients.push(Recipient::File(Owner::Group, group.clone())),
+        End::User(user) => recipients.push(Recipient::File(Owner::User, user.clone())),
+        End::Network(network) => recipients.extend(
             sources
                 .published
                 .iter()
                 .filter(|(_owner, _name, published)| within(network, published))
-                .map(|(owner, name, _published)| Holder::File(*owner, name.clone())),
+                .map(|(owner, name, _published)| Recipient::File(*owner, name.clone())),
         ),
     }
-    holders.sort();
-    holders.dedup();
-    holders
+    recipients.sort();
+    recipients.dedup();
+    recipients
 }
 
 /// Whether `inner` lies inside `outer`.
@@ -240,14 +243,18 @@ fn within(inner: &Network, outer: &Network) -> bool {
     outer.contains(first) && outer.contains(last)
 }
 
-/// Whether the holder's own file publishes `network`, or a network that
+/// Whether the recipient's own file publishes `network`, or a network that
 /// contains it.
-fn publishes(holder: &Holder, network: &Network, published: &[(Owner, String, Network)]) -> bool {
-    match holder {
-        Holder::Server => false,
-        Holder::File(owner, name) => published
+fn publishes(
+    recipient: &Recipient,
+    network: &Network,
+    published: &[(Owner, String, Network)],
+) -> bool {
+    match recipient {
+        Recipient::Server => false,
+        Recipient::File(owner, name) => published
             .iter()
-            .any(|(by, who, held)| by == owner && who == name && within(network, held)),
+            .any(|(by, who, theirs)| by == owner && who == name && within(network, theirs)),
     }
 }
 
@@ -259,12 +266,12 @@ mod tests {
         Network::parse(text).unwrap()
     }
 
-    fn file(owner: Owner, name: &str) -> Holder {
-        Holder::File(owner, name.to_owned())
+    fn file(owner: Owner, name: &str) -> Recipient {
+        Recipient::File(owner, name.to_owned())
     }
 
-    fn routes(of: &BTreeMap<Holder, BTreeSet<Network>>, holder: &Holder) -> Vec<String> {
-        match of.get(holder) {
+    fn routes(of: &BTreeMap<Recipient, BTreeSet<Network>>, recipient: &Recipient) -> Vec<String> {
+        match of.get(recipient) {
             Some(networks) => networks.iter().map(ToString::to_string).collect(),
             None => Vec::new(),
         }
@@ -284,7 +291,7 @@ mod tests {
             group_pools: &[],
             own_routes: &own,
         });
-        assert_eq!(routes(&derived, &Holder::Server), ["10.88.0.0/24"]);
+        assert_eq!(routes(&derived, &Recipient::Server), ["10.88.0.0/24"]);
         assert_eq!(
             routes(&derived, &file(Owner::Group, "contractors")),
             ["10.88.0.0/24"]
@@ -324,7 +331,7 @@ mod tests {
             ["10.66.0.0/24", "10.77.0.0/16"]
         );
         assert!(routes(&derived, &file(Owner::User, "west")).is_empty());
-        assert!(routes(&derived, &Holder::Server).is_empty());
+        assert!(routes(&derived, &Recipient::Server).is_empty());
     }
 
     #[test]
@@ -353,17 +360,20 @@ mod tests {
             ("riley".to_owned(), vec!["lab".to_owned()]),
         ];
         let server = ["10.99.0.0/16".to_owned()];
-        let held = |owner: Owner, name: &str| directories.site_routes(owner, name).unwrap();
+        let routes_of = |owner: Owner, name: &str| directories.site_routes(owner, name).unwrap();
         assert_eq!(
             sync_files(&rules, &directories, &people, &server).unwrap(),
             3
         );
         assert!(!groups.join("staff").exists());
-        assert_eq!(held(Owner::User, "sam"), ["10.99.0.0/16", "10.88.0.0/24"]);
-        assert_eq!(held(Owner::User, "alex"), ["10.88.0.0/24"]);
-        assert!(held(Owner::User, "branch").is_empty());
-        assert_eq!(held(Owner::Group, "lab"), ["10.88.0.0/24"]);
-        assert!(held(Owner::User, "riley").is_empty());
+        assert_eq!(
+            routes_of(Owner::User, "sam"),
+            ["10.99.0.0/16", "10.88.0.0/24"]
+        );
+        assert_eq!(routes_of(Owner::User, "alex"), ["10.88.0.0/24"]);
+        assert!(routes_of(Owner::User, "branch").is_empty());
+        assert_eq!(routes_of(Owner::Group, "lab"), ["10.88.0.0/24"]);
+        assert!(routes_of(Owner::User, "riley").is_empty());
         assert_eq!(
             sync_files(&rules, &directories, &people, &server).unwrap(),
             0
@@ -372,7 +382,7 @@ mod tests {
         assert_eq!(sync_files(&rules, &directories, &people, &full).unwrap(), 1);
         assert!(!users.join("sam").exists());
         assert_eq!(sync_files(&[], &directories, &people, &server).unwrap(), 2);
-        assert!(held(Owner::User, "alex").is_empty());
-        assert!(held(Owner::Group, "lab").is_empty());
+        assert!(routes_of(Owner::User, "alex").is_empty());
+        assert!(routes_of(Owner::Group, "lab").is_empty());
     }
 }

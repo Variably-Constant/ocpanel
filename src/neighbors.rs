@@ -1,5 +1,5 @@
 //! The neighbors the server's network namespace has seen: addresses on its
-//! own networks that answered it, with their hardware addresses, from the
+//! own networks that replied to it, with their hardware addresses, from the
 //! kernel's neighbor table over rtnetlink.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -25,13 +25,13 @@ const NDMSG: usize = 12;
 /// The dump request's length: a header and an empty neighbor header.
 const REQUEST_LENGTH: u32 = 28;
 
-/// The neighbor attributes holding its address and its hardware address,
+/// The neighbor attributes containing its address and its hardware address,
 /// and the bits of an attribute's type that are flags.
 const NDA_DST: u16 = 1;
 const NDA_LLADDR: u16 = 2;
 const NLA_FLAGS: u16 = 0xc000;
 
-/// The neighbor states in which the neighbor answered, or was set by hand.
+/// The neighbor states in which the neighbor replied, or was set by hand.
 const NUD_REACHABLE: u16 = 0x02;
 const NUD_STALE: u16 = 0x04;
 const NUD_DELAY: u16 = 0x08;
@@ -77,7 +77,7 @@ fn take<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N], String> {
     }
 }
 
-/// Adds the neighbors one read of a dump holds to `found`, and says whether
+/// Adds the neighbors one read of a dump contains to `found`, and says whether
 /// the dump ended in it. The kernel refusing the dump is an error.
 pub fn read_batch(buffer: &[u8], found: &mut Vec<Neighbor>) -> Result<bool, String> {
     for message in crate::nflog::messages(buffer)? {
@@ -103,7 +103,7 @@ pub fn read_batch(buffer: &[u8], found: &mut Vec<Neighbor>) -> Result<bool, Stri
     Ok(false)
 }
 
-/// The neighbor an RTM_NEWNEIGH message describes, when a device answered
+/// The neighbor an RTM_NEWNEIGH message describes, when a device replied
 /// from it: a state that saw it, a hardware address, and an address a rule
 /// can name, which link-local IPv6 and multicast addresses are not.
 fn neighbor(message: &[u8]) -> Result<Option<Neighbor>, String> {
@@ -122,7 +122,7 @@ fn neighbor(message: &[u8]) -> Result<Option<Neighbor>, String> {
             Some(value) if length >= 4 => value,
             Some(_) | None => {
                 return Err(format!(
-                    "a neighbor attribute says it holds {length} bytes, which its message cannot"
+                    "a neighbor attribute says it has {length} bytes, which its message cannot contain"
                 ));
             }
         };
@@ -139,7 +139,7 @@ fn neighbor(message: &[u8]) -> Result<Option<Neighbor>, String> {
     })
 }
 
-/// The address `value` holds in `family`; none for another family or size.
+/// The address `value` contains in `family`; none for another family or size.
 fn ip(family: u8, value: &[u8]) -> Option<IpAddr> {
     match (family, value) {
         (AF_INET, &[a, b, c, d]) => Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d))),
@@ -225,7 +225,7 @@ pub fn read_table() -> Result<Vec<Neighbor>, String> {
 mod tests {
     use super::*;
 
-    /// A netlink message of `kind` holding `body`.
+    /// A netlink message of `kind` containing `body`.
     fn message(kind: u16, body: &[u8]) -> Vec<u8> {
         let mut message = Vec::new();
         message.extend_from_slice(&u32::try_from(HEADER + body.len()).unwrap().to_ne_bytes());
@@ -238,7 +238,7 @@ mod tests {
         message
     }
 
-    /// An attribute of `kind` holding `value`, padded to four bytes.
+    /// An attribute of `kind` containing `value`, padded to four bytes.
     fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
         let mut attribute = Vec::new();
         attribute.extend_from_slice(&u16::try_from(4 + value.len()).unwrap().to_ne_bytes());
@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn neighbors_seen_answering_are_listed_and_the_rest_left_out() {
+    fn neighbors_seen_replying_are_listed_and_the_rest_left_out() {
         let mut buffer = Vec::new();
         buffer.extend(neighbor_message(
             AF_INET,

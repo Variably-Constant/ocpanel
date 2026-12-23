@@ -1,8 +1,19 @@
-baseURL: https://wiki.variablyconstant.com/ocpanel/
+baseURL: https://docs.ocpanel.app/
 title: ocpanel
 locale: en-us
 enableRobotsTXT: true
 enableGitInfo: true
+
+# build.json names the commit the wiki was built from (HUGO_PARAMS_COMMIT),
+# which the deploy compares with what docs.ocpanel.app serves.
+outputFormats:
+  buildinfo:
+    baseName: build
+    mediaType: application/json
+    isPlainText: true
+    notAlternative: true
+outputs:
+  home: [HTML, RSS, buildinfo]
 
 module:
   hugoVersion:
@@ -35,7 +46,7 @@ menu:
         icon: github
 
 params:
-  description: ocpanel, the web admin panel and user portal for an OpenConnect VPN server, installed beside ocserv on a Linux host, for its VPN users and groups, firewall, alerts and backups.
+  description: ocpanel, a web admin panel and user portal for an OpenConnect VPN server, installed beside ocserv on a Linux host, for its VPN users and groups, firewall, alerts and backups.
 
   navbar:
     displayTitle: true

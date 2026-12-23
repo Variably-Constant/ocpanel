@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# ocpanel's failover start on a plain host, before ocserv: with
+# FAILOVER_ENABLED in /etc/ocpanel/ocpanel.env it joins the cluster
+# FAILOVER_PRIMARY names, once, and on a replica takes the primary's shared
+# files, so ocserv starts with them; without it, it does nothing. setup adds
+# it to the default runlevel when FAILOVER_ENABLED is on.
+
+description="ocpanel's failover start, before ocserv"
+
+depend() {
+	need net
+	use logger
+	before ocserv
+}
+
+start() {
+	ebegin "Joining ocpanel's cluster and taking its shared files"
+	set -a
+	. /etc/ocpanel/ocpanel.env
+	set +a
+	checkpath --directory --mode 0700 /var/lib/ocpanel
+	/usr/bin/ocpanel failover-start
+	eend $?
+}
+
+stop() {
+	return 0
+}

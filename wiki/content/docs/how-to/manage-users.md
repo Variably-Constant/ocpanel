@@ -9,9 +9,9 @@ VPN users live in the password file that ocserv.conf's plain authentication name
 
 ### In the admin panel
 
-On **VPN users**, type the user's name and, if they belong to groups, the groups separated by commas, then **Add user**. **Autogenerate**, the default, makes a strong password, and **Manual** takes one you type. While the VPN asks for codes from an authenticator app, the new user also gets an authenticator key.
+On **VPN users**, the add button beside the title opens **Add a user**: type the user's name and, if they belong to groups, the groups separated by commas, then **Add user**. **Email** is optional; it becomes the user's email, where their setup link or onboarding kit goes, and apps that sign in with the portal can ask for it. **Autogenerate**, the default, makes a strong password, and **Manual** takes one you type. While the VPN asks for codes from an authenticator app, the new user also gets an authenticator key.
 
-![The VPN users page: a form to add a user above the list of users, each with icon buttons for a new password, groups, the authenticator, a vacation, resetting data used, locking and removing](/images/panel/users.png)
+![The VPN users page: the add button beside the title, then the list of users, each with icon buttons for a new password, groups, the authenticator, a vacation, resetting data used, locking and removing](/images/panel/users.png)
 
 Adding a user, **New password** and **Reset authenticator** open the user's onboarding kit: the server and its key pin, the password, the authenticator key, and how to set up each client, on one printable page. The panel keeps neither the password nor the key, so hand the kit to the user then. With a mail server set, a setup link or the kit can go to the user by email instead; see [Onboard Users by Email](../onboard-users-by-email/).
 
@@ -30,6 +30,10 @@ printf '%s\n' "$PASSWORD" | sudo ocpasswd -c /etc/ocserv/ocpasswd alice
 ```
 
 Put a user in groups with `-g`: `sudo ocpasswd -c /etc/ocserv/ocpasswd -g staff,admins alice`. Running it again with other groups changes them, and asks for the password again; the panel's **Groups** changes them without it.
+
+## Linked sign-ins
+
+While an identity provider signs VPN users in to the user portal, **Linked sign-ins** among a user's actions lists the provider accounts linked to them. Owners and operators unlink an account there, or make a link invitation for the user: an address on the portal, shown once, which works once, within 24 hours. A user's row names the providers linked to them, and the provider whose groups set their groups. See [Sign In To The User Portal With An Identity Provider](../sign-in-to-the-portal-with-an-identity-provider/).
 
 ## Lock, unlock and remove
 
@@ -52,6 +56,10 @@ sudo occtl terminate user alice
 ```
 
 `terminate` also invalidates the user's session cookies, so the client cannot reconnect without signing in again.
+
+## Change several users at once
+
+On **VPN users**, **Search** and **Directory** above the list narrow it: the search matches names, groups, email addresses and directories, and **Directory** shows the users of one [directory](../provision-users-from-a-directory/), of a removed one, or of none. Select users with the boxes beside them, or every user shown with the box in the header, then **Lock the selected**, **Unlock the selected**, **Groups of the selected**, **Reset data of the selected** or **Remove the selected**. Each opens a dialog that says how many users it changes, and the audit log records each user's change.
 
 ## See who is connected
 
@@ -90,7 +98,7 @@ Then create the directories with `sudo mkdir -p /etc/ocserv/config-per-group /et
 
 **Groups** lists every group the users belong to or that has settings, with its members and what its settings come to. **Create group** makes a group before anyone is in it, and **Change settings** opens the group's settings.
 
-![The Groups page: a form to create a group above a card for each group with its members, routes, DNS servers, bandwidth and route restriction](/images/panel/groups.png)
+![The Groups page: the add button beside the title, then a card for each group with its members, routes, DNS servers, bandwidth, route restriction and sign-in choice](/images/panel/groups.png)
 
 On **VPN users**, **Groups** on a user's row changes the groups they belong to, separated by commas or empty for none, and keeps their password. ocserv uses the new groups from the user's next connection.
 

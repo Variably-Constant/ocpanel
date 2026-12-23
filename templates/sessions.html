@@ -15,7 +15,7 @@
 {% for row in rows %}
 <tr id="session:{{ row.id }}">
 <td><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.user }}</div><div class="cell-sub">{{ row.detail }}</div>{% if !row.method.is_empty() %}<div class="cell-sub">{{ row.method }}</div>{% endif %}</div></div></td>
-<td class="wrap">{{ row.client }}</td>
+<td class="wrap">{{ row.client }}{% if !row.client_version.is_empty() %}<div class="cell-sub">{{ row.client_version }}</div>{% endif %}</td>
 <td data-label="VPN address">{% for address in row.vpn %}<div class="mono">{{ address }}</div>{% endfor %}</td>
 <td data-label="From"><div class="mono">{{ row.remote }}</div>{% if let Some(place) = row.place %}<div class="cell-sub place"><img class="flag" src="{{ place.flag }}" alt="">{{ place.name }}</div>{% endif %}</td>
 <td class="wrap" data-label="Connected for">{{ row.connected }}</td>

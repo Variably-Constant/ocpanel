@@ -1,0 +1,20 @@
+{% macro fields(scope, index, look, kind_icon) %}
+<fieldset class="look-fields"><legend class="label">On the Apps page</legend>
+<div class="field"><label class="label" for="{{ scope }}-{{ index }}-description">Description</label><input class="input" id="{{ scope }}-{{ index }}-description" name="description" value="{{ look.description }}" maxlength="160" autocomplete="off"></div>
+<div class="field"><span class="label" id="{{ scope }}-{{ index }}-icon-label">Icon</span>
+<div class="icon-picks" role="radiogroup" aria-labelledby="{{ scope }}-{{ index }}-icon-label">
+<label class="icon-pick" data-tip="Kind's icon"><input type="radio" name="icon" value="kind" aria-label="Kind's icon"{% if look.icon.is_kind() %} checked{% endif %}><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ kind_icon }}"></path></svg></label>
+{% if let Some(file) = look.image() %}<label class="icon-pick" data-tip="Uploaded icon"><input type="radio" name="icon" value="image:{{ file }}" aria-label="Uploaded icon" checked><img src="/web-apps/images/{{ file }}" alt=""></label>{% endif %}
+{% for icon in crate::applook::BUILTIN_ICONS %}{% if icon.path != kind_icon %}<label class="icon-pick" data-tip="{{ icon.label }}"><input type="radio" name="icon" value="builtin:{{ icon.name }}" aria-label="{{ icon.label }}"{% if look.builtin() == Some(icon.name) %} checked{% endif %}><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon.path }}"></path></svg></label>{% endif %}{% endfor %}
+</div></div>
+<div class="field"><label class="label" for="{{ scope }}-{{ index }}-icon-file">Upload an icon</label><input class="input" type="file" id="{{ scope }}-{{ index }}-icon-file" name="icon_file" accept="image/png,image/jpeg,image/webp" data-role="icon" data-max-bytes="{{ crate::applook::Role::Icon.max_bytes() }}"><p class="hint">PNG, JPEG or WebP, up to 256 KB. Replaces the icon chosen above.</p></div>
+<div class="field"><span class="label" id="{{ scope }}-{{ index }}-accent-label">Accent color</span>
+<div class="swatches" role="radiogroup" aria-labelledby="{{ scope }}-{{ index }}-accent-label">
+<label class="swatch swatch-none" data-tip="None"><input type="radio" name="accent" value="" aria-label="None"{% if look.accent.is_none() %} checked{% endif %}></label>
+{% for accent in crate::applook::Accent::ALL %}<label class="swatch accent-{{ accent.name() }}" data-tip="{{ accent.label() }}"><input type="radio" name="accent" value="{{ accent.name() }}" aria-label="{{ accent.label() }}"{% if look.accent.as_ref() == Some(accent) %} checked{% endif %}></label>{% endfor %}
+</div></div>
+<div class="field"><label class="label" for="{{ scope }}-{{ index }}-preview-file">Preview image</label>
+{% if let Some(file) = look.preview %}<img class="preview-thumb" src="/web-apps/images/{{ file }}" alt="The current preview"><input type="hidden" name="preview" value="{{ file }}"><label class="check"><input type="checkbox" name="preview_remove"> Remove this preview</label>{% endif %}
+<input class="input" type="file" id="{{ scope }}-{{ index }}-preview-file" name="preview_file" accept="image/png,image/jpeg,image/webp" data-role="preview" data-max-bytes="{{ crate::applook::Role::Preview.max_bytes() }}"><p class="hint">PNG, JPEG or WebP, up to 8 MB. Shown in the Panels view.</p></div>
+</fieldset>
+{% endmacro %}

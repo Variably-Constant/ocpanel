@@ -40,16 +40,26 @@ struct ClusterCard {
     /// Whether a member can be removed here: this server is the primary,
     /// accepts changes and has another member.
     can_remove: bool,
-    /// On a replica, since when it has held every change its primary made;
+    /// On a replica, since when it has had every change its primary made;
     /// none inside while it does not.
     in_step: Option<Option<Stamp>>,
     /// On a replica, since when its primary has run another version, which
     /// cannot hand its role over.
     other_version: Option<Stamp>,
     underway: Option<String>,
+    /// The replacement of the failover CA under way.
+    rotation: Option<RotationRow>,
     members: Vec<MemberRow>,
     tokens: Vec<TokenRow>,
     kept: Vec<String>,
+}
+
+/// A replacement of the failover CA under way: where it stands, in a
+/// sentence, and the owner who started it and when.
+struct RotationRow {
+    summary: String,
+    by: String,
+    started: Stamp,
 }
 
 struct MemberRow {
@@ -60,6 +70,9 @@ struct MemberRow {
     heard: Option<Stamp>,
     problem: Option<String>,
     this: bool,
+    /// While the failover CA is replaced, where this member stands, as the
+    /// primary knows it.
+    renewal: Option<String>,
 }
 
 struct TokenRow {
@@ -75,6 +88,8 @@ struct TokenRow {
 /// settings to start the new member with.
 struct TokenShown {
     kind: &'static str,
+    /// The sentence before the time the token stops working.
+    start: &'static str,
     expires: Stamp,
     environment: String,
     naming: &'static str,
@@ -151,16 +166,16 @@ async fn view(
     notice: Option<Notice>,
     token: Option<(String, Kind, u64)>,
 ) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Failover {
+        .call(Call::Failover {
             session: who.session.clone(),
         })
         .await;
-    let view = match answer {
-        Ok(Answer::Failover { view }) => *view,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    let view = match reply {
+        Ok(Reply::Failover { view }) => *view,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let refused = FailoverView {
                 enabled: false,
                 port: None,
@@ -183,19 +198,10 @@ async fn view(
     };
     let shown = token.map(|(token, kind, expires)| TokenShown {
         kind: token_kind(kind),
+        start: start_with(kind, app.on_host()),
         expires: stamp(expires),
         environment: environment(app, &view, kind, &token),
-        naming: match kind {
-            Kind::Server => {
-                "FAILOVER_NAME is the name the new server goes by in the cluster: change vpn2 to \
-                 one no other member has. Its other settings are this server's, as for the VPN \
-                 and the panel."
-            }
-            Kind::Witness => {
-                "The witness needs no other setting and no capability, and keeps its own small \
-                 /config volume."
-            }
-        },
+        naming: naming(kind, app.on_host()),
     });
     html(&build(app, who, notice, &view, shown))
 }
@@ -261,6 +267,11 @@ fn card(cluster: &ClusterView) -> ClusterCard {
             false => cluster.primary_other_version.map(stamp),
         },
         underway: cluster.underway.as_deref().map(sentence),
+        rotation: cluster.rotation.as_ref().map(|rotation| RotationRow {
+            summary: rotation.summary.clone(),
+            by: rotation.by.clone(),
+            started: stamp(rotation.started),
+        }),
         members: cluster
             .members
             .iter()
@@ -272,6 +283,13 @@ fn card(cluster: &ClusterView) -> ClusterCard {
                 heard: member.heard.map(stamp),
                 problem: member.problem.as_deref().map(sentence),
                 this: member.this,
+                renewal: cluster.rotation.as_ref().and_then(|rotation| {
+                    rotation
+                        .members
+                        .iter()
+                        .find(|(name, _words)| *name == member.name)
+                        .map(|(_name, words)| format!("{words}."))
+                }),
             })
             .collect(),
         tokens: cluster
@@ -301,13 +319,52 @@ fn environment(app: &App, view: &FailoverView, kind: Kind, token: &str) -> Strin
         Some(cluster) if !cluster.address.is_empty() => cluster.address.clone(),
         Some(_) | None => format!("{}:{port}", app.host),
     };
-    match kind {
-        Kind::Server => format!(
-            "PANEL_ENABLED=true\nFAILOVER_ENABLED=true\nFAILOVER_NAME=vpn2\nFAILOVER_PRIMARY={primary}\nFAILOVER_JOIN_TOKEN={token}"
-        ),
-        Kind::Witness => format!(
-            "FAILOVER_ROLE=witness\nFAILOVER_NAME=witness\nFAILOVER_PRIMARY={primary}\nFAILOVER_JOIN_TOKEN={token}"
-        ),
+    let join = format!("FAILOVER_PRIMARY={primary}\nFAILOVER_JOIN_TOKEN={token}");
+    match (kind, app.on_host()) {
+        (Kind::Server, false) => {
+            format!("PANEL_ENABLED=true\nFAILOVER_ENABLED=true\nFAILOVER_NAME=vpn2\n{join}")
+        }
+        (Kind::Server, true) => format!("FAILOVER_ENABLED=true\nFAILOVER_NAME=vpn2\n{join}"),
+        (Kind::Witness, false) => format!("FAILOVER_ROLE=witness\nFAILOVER_NAME=witness\n{join}"),
+        (Kind::Witness, true) => format!("FAILOVER_NAME=witness\n{join}"),
+    }
+}
+
+/// Where and how the new member of `kind` takes its settings, before the
+/// time the token stops working: in the image as a container's, on a plain
+/// host in its env file.
+fn start_with(kind: Kind, on_host: bool) -> &'static str {
+    match (kind, on_host) {
+        (Kind::Server, false) => "Start a server with these settings before",
+        (Kind::Witness, false) => "Start the witness with these settings before",
+        (Kind::Server, true) => {
+            "Add these settings to the new server's /etc/ocpanel/ocpanel.env and run ocpanel \
+             setup there before"
+        }
+        (Kind::Witness, true) => {
+            "On the witness's host, install ocpanel-witness, put these settings in \
+             /etc/ocpanel/witness.env and start ocpanel-witness before"
+        }
+    }
+}
+
+/// What the new member of `kind` needs besides the settings shown.
+fn naming(kind: Kind, on_host: bool) -> &'static str {
+    match (kind, on_host) {
+        (Kind::Server, false) => {
+            "FAILOVER_NAME is the name the new server goes by in the cluster: change vpn2 to one \
+             no other member has. Its other settings are this server's, as for the VPN and the \
+             panel."
+        }
+        (Kind::Server, true) => {
+            "FAILOVER_NAME is the name the new server goes by in the cluster: change vpn2 to one \
+             no other member has."
+        }
+        (Kind::Witness, false) => {
+            "The witness needs no other setting and no capability, and keeps its own small \
+             /config volume."
+        }
+        (Kind::Witness, true) => "The witness needs no other setting and no ocserv.",
     }
 }
 
@@ -328,22 +385,22 @@ pub(super) async fn make_token(
         "witness" => Kind::Witness,
         other => return bad_request(&format!("'{other}' is not a kind of member")),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::MakeJoinToken {
+        .call(Call::MakeJoinToken {
             session: who.session.clone(),
             csrf: form.csrf,
             kind,
         })
         .await;
-    match answer {
-        Ok(Answer::JoinToken {
+    match reply {
+        Ok(Reply::JoinToken {
             token,
             kind,
             expires,
         }) => view(&app, &who, None, Some((token, kind, expires))).await,
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             view(&app, &who, Some(Notice::refused(sentence(&message))), None).await
         }
         Ok(other) => failure(&format!(
@@ -358,14 +415,14 @@ pub(super) async fn make_token(
 async fn after(
     app: &App,
     who: &Who,
-    answer: Result<Answer, String>,
+    reply: Result<Reply, String>,
     done: &'static str,
     what: &str,
 ) -> Response {
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             view(app, who, Some(Notice::refused(sentence(&message))), None).await
         }
         Ok(other) => failure(&format!("the helper replied to {what} with {other:?}")),
@@ -383,9 +440,9 @@ pub(super) async fn cancel_token(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::CancelJoinToken {
+        .call(Call::CancelJoinToken {
             session: who.session.clone(),
             csrf: form.csrf,
             digest: form.digest,
@@ -394,7 +451,7 @@ pub(super) async fn cancel_token(
     after(
         &app,
         &who,
-        answer,
+        reply,
         "/failover?done=canceled",
         "a canceled join token",
     )
@@ -411,21 +468,14 @@ pub(super) async fn promote(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Promote {
+        .call(Call::Promote {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    after(
-        &app,
-        &who,
-        answer,
-        "/failover?done=promoting",
-        "a promotion",
-    )
-    .await
+    after(&app, &who, reply, "/failover?done=promoting", "a promotion").await
 }
 
 pub(super) async fn remove_member(
@@ -438,9 +488,9 @@ pub(super) async fn remove_member(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RemoveMember {
+        .call(Call::RemoveMember {
             session: who.session.clone(),
             csrf: form.csrf,
             name: form.name,
@@ -449,7 +499,7 @@ pub(super) async fn remove_member(
     after(
         &app,
         &who,
-        answer,
+        reply,
         "/failover?done=removed",
         "a removed member",
     )
@@ -494,6 +544,7 @@ mod tests {
             members,
             tokens: Vec::new(),
             kept: Vec::new(),
+            rotation: None,
         }
     }
 

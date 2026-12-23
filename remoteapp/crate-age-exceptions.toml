@@ -1,0 +1,34 @@
+# Releases the RemoteApp client locks before they are 14 days old because
+# each fixes a security advisory. scripts/check-crate-age.py accepts exactly
+# the versions listed; every other release in remoteapp/Cargo.lock still
+# needs 14 days.
+
+[[exception]]
+crate = "curve25519-dalek"
+version = "5.1.0"
+advisory = "RUSTSEC-2026-0620"
+reason = "Fixes wrong scalar multiplications on attacker-chosen points in the AVX-512 backend, present in every release from 1.1.0 to 5.0.0; the client reaches it through picky's ed25519-dalek 3.0.0."
+
+[[exception]]
+crate = "pin-project-lite"
+version = "0.2.19"
+advisory = "https://github.com/taiki-e/pin-project-lite/releases/tag/v0.2.19"
+reason = "Fixes unsound parsing that let code break Pin's drop guarantee and bypass its checks; every release from 0.2.7 to 0.2.18 is yanked and tracing needs 0.2.9 or later, and no advisory id is assigned yet. The client reaches it through tracing, futures-util and tokio."
+
+[[exception]]
+crate = "serde_json"
+version = "1.0.157"
+advisory = "RUSTSEC-2026-0649"
+reason = "Fixes RUSTSEC-2026-0649, a RawValue deserialized from a Map that can contain more than one JSON value, and RUSTSEC-2026-0650, crafted input that overflows the stack past the nesting limit; the client reaches it through ironrdp-connector."
+
+[[exception]]
+crate = "ecdsa"
+version = "0.17.1"
+advisory = "https://github.com/RustCrypto/signatures/releases/tag/ecdsa/v0.17.1"
+reason = "Fixes P-521 prehash conversion in signing, verification and public key recovery: under 0.17.0, deterministic signatures over two chosen prehashes of 66 bytes or more could reuse a nonce and reveal the key. 0.17.0 is yanked, so cargo deny refuses it, and no advisory id is assigned yet. The client reaches it through picky's p256, p384 and p521."
+
+[[exception]]
+crate = "p521"
+version = "0.14.1"
+advisory = "RUSTSEC-2026-0662"
+reason = "Fixes RUSTSEC-2026-0662: with ecdsa 0.17.0, deterministic signatures over two chosen prehashes of 66 bytes or more could reuse a nonce and reveal a P-521 key. 0.14.1 requires ecdsa 0.17.1, and 0.14.0 is yanked, so cargo deny refuses it. The client reaches it through picky."

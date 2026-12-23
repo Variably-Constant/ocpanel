@@ -334,7 +334,7 @@ fn stage(args: &[OsString]) -> Result<(), String> {
         places.config_dir.display(),
         match plan.host.is_empty() {
             true => "",
-            false => " and ocserv's files it carries",
+            false => " and ocserv's files it includes",
         }
     );
     Ok(())
@@ -358,7 +358,7 @@ fn only_on_a_primary(places: &Places, env: &Environment) -> Result<(), String> {
     let Some(chosen) = settings.failover else {
         return Ok(());
     };
-    match crate::status_answer(chosen.status_port)?.as_str() {
+    match crate::status_reply(chosen.status_port)?.as_str() {
         "primary" => Ok(()),
         role => Err(format!(
             "this server is the cluster's {role}; restore on its primary, whose shared files the \

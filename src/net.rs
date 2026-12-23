@@ -79,13 +79,13 @@ impl Network {
         self.address.is_ipv4()
     }
 
-    /// Whether the network holds every address of its family, as
+    /// Whether the network contains every address of its family, as
     /// `0.0.0.0/0` and `::/0` do.
     pub fn is_every_address(&self) -> bool {
         self.prefix == 0
     }
 
-    /// The network as ipset's hash:net sets hold it: itself, or, since they
+    /// The network as ipset's hash:net sets store it: itself, or, since they
     /// take no prefix of length 0, the two halves of a network that spans
     /// its whole family.
     pub fn ipset_parts(&self) -> Vec<String> {

@@ -1,0 +1,25 @@
+winscard 0.4.0 on rsa 0.10.0, which fixes RUSTSEC-2023-0071 (Marvin); the
+published crate pins rsa 0.10.0-rc.18. rsa 0.10.0 names its private key type
+PrivateKey.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -80,7 +80,7 @@
+ version = "0.15"
+
+ [dependencies.rsa]
+-version = "=0.10.0-rc.18"
++version = "0.10.0"
+ features = ["hazmat"]
+ default-features = false
+
+--- a/src/scard.rs
++++ b/src/scard.rs
+@@ -9,7 +9,7 @@
+ use iso7816_tlv::ber::{Tag, Tlv, Value};
+ use picky::key::PrivateKey;
+ use rsa::traits::PublicKeyParts;
+-use rsa::{Pkcs1v15Sign, RsaPrivateKey};
++use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey};
+ use sha1::Sha1;
+ use uuid::Uuid;

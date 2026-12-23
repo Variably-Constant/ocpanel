@@ -1,5 +1,7 @@
 //! `ocpanel witness`: a cluster's witness, the whole of a container started
-//! with FAILOVER_ROLE=witness. It keeps no shared file. It replies to each
+//! with FAILOVER_ROLE=witness or of the ocpanel-witness service on a plain
+//! host, where it stays off while ocpanel's server is installed beside it,
+//! since the server takes precedence. It keeps no shared file. It replies to each
 //! server's status every beat, keeping when it last heard from each, and
 //! grants a term to a server whose primary is lost, so a broken link
 //! between two servers never makes two primaries. It keeps the term it
@@ -7,24 +9,59 @@
 
 use std::collections::BTreeMap;
 use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rustls::ServerConfig;
 
 use crate::cluster::{self, Cluster};
 use crate::config::WitnessSettings;
+use crate::console::{log_note, log_warn};
+use crate::exclusive::Exclusive;
 use crate::failover::{Kind, Witness};
 use crate::failover_run::{bind, plain};
-use crate::peer::{self, Answer, Incoming, Request};
+use crate::peer::{self, Incoming, Reply, Request};
 use crate::{clock, replica};
 
+/// Where ocpanel's server service is defined once it is installed on a plain
+/// host: the packages' systemd unit, the release archive's, and the OpenRC
+/// service.
+const SERVER_SERVICES: [&str; 3] = [
+    "/usr/lib/systemd/system/ocpanel.service",
+    "/etc/systemd/system/ocpanel.service",
+    "/etc/init.d/ocpanel",
+];
+
+/// What the witness says when ocpanel's server on the same host keeps it
+/// off.
+pub const STANDS_DOWN: &str = "ocpanel's server is installed on this host and takes \
+                               precedence, so the witness stays off. Run the witness on \
+                               another host.";
+
+/// Why the witness stays off here, if it does: ocpanel's server is
+/// installed beside it on a plain host. Never in the image.
+pub fn stands_down_here() -> Option<&'static str> {
+    stands_down(!peer::image_version().is_empty(), &SERVER_SERVICES)
+}
+
+/// [`STANDS_DOWN`] outside the image when any of `services` exists.
+fn stands_down(in_image: bool, services: &[&str]) -> Option<&'static str> {
+    match !in_image && services.iter().any(|service| Path::new(service).exists()) {
+        true => Some(STANDS_DOWN),
+        false => None,
+    }
+}
+
 /// The witness's record and its place in the cluster, shared by its
-/// connections.
+/// connections, with the settings it replies to them with and what makes its
+/// certificates.
 struct Standing {
     cluster: Cluster,
     witness: Witness,
+    config: Arc<ServerConfig>,
+    certificates: cluster::System,
     /// The last refusal written to standard output for each server, so a
     /// server that sends a request every beat is not logged every beat.
     refused: BTreeMap<String, String>,
@@ -33,6 +70,10 @@ struct Standing {
 /// Joins the cluster when the witness is in none, then replies on the
 /// failover port until the container stops.
 pub fn run() -> Result<(), String> {
+    if let Some(reason) = stands_down_here() {
+        log_note!("witness", "{reason}");
+        return Ok(());
+    }
     let settings = WitnessSettings::from_env(|name| std::env::var_os(name))
         .map_err(|error| error.to_string())?;
     let failover = &settings.failover;
@@ -51,11 +92,15 @@ pub fn run() -> Result<(), String> {
                     Kind::Witness,
                     failover,
                     join,
-                    &mut cluster::System,
+                    &mut cluster::System {
+                        key_type: failover.key_type,
+                    },
                 )?;
-                println!(
-                    "witness: {} joined the cluster of {}",
-                    failover.name, join.primary
+                log_note!(
+                    "witness",
+                    "{} joined the cluster of {}",
+                    failover.name,
+                    join.primary
                 );
                 cluster
             }
@@ -70,14 +115,22 @@ pub fn run() -> Result<(), String> {
     };
     let config = peer::listener_config(&cluster.identity()?)?;
     let listener = bind(failover.port)?;
-    println!(
-        "witness: {} listens on port {}, in term {} with the primary {}",
-        cluster.state.name, failover.port, cluster.state.term.number, cluster.state.term.primary
+    log_note!(
+        "witness",
+        "{} listens on port {}, in term {} with the primary {}",
+        cluster.state.name,
+        failover.port,
+        cluster.state.term.number,
+        cluster.state.term.primary
     );
     let witness = Witness::new(cluster.state.term.clone(), clock::now()?, failover.timings);
-    let standing = Arc::new(Mutex::new(Standing {
+    let standing = Arc::new(Exclusive::new(Standing {
         cluster,
         witness,
+        config,
+        certificates: cluster::System {
+            key_type: failover.key_type,
+        },
         refused: BTreeMap::new(),
     }));
     let beat = failover.timings.beat();
@@ -86,7 +139,7 @@ pub fn run() -> Result<(), String> {
         let stream = match connection {
             Ok(stream) => stream,
             Err(error) => {
-                eprintln!("witness: a connection could not be accepted: {error}");
+                log_warn!("witness", "a connection could not be accepted: {error}");
                 continue;
             }
         };
@@ -95,34 +148,45 @@ pub fn run() -> Result<(), String> {
         }
         open.fetch_add(1, Ordering::SeqCst);
         let standing = Arc::clone(&standing);
-        let config = Arc::clone(&config);
         let counted = Arc::clone(&open);
         let started = thread::Builder::new()
             .name("witness-connection".to_owned())
             .spawn(move || {
-                serve(stream, &config, &standing, beat);
+                serve(stream, &standing, beat);
                 counted.fetch_sub(1, Ordering::SeqCst);
             });
         if let Err(error) = started {
             open.fetch_sub(1, Ordering::SeqCst);
-            eprintln!("witness: a connection's thread could not start: {error}");
+            log_warn!("witness", "a connection's thread could not start: {error}");
         }
     }
     Ok(())
 }
 
-fn serve(stream: TcpStream, config: &Arc<ServerConfig>, standing: &Mutex<Standing>, beat: u64) {
+/// Replies to one connection, with the settings the witness replies with as
+/// they stand when it comes.
+fn serve(stream: TcpStream, standing: &Exclusive<Standing>, beat: u64) {
     let from = match stream.peer_addr() {
         Ok(address) => plain(address.ip()),
         Err(error) => {
-            eprintln!("witness: a connection has no address: {error}");
+            log_warn!("witness", "a connection has no address: {error}");
             return;
         }
     };
-    let mut incoming = match Incoming::accept(config, stream, beat) {
+    let config = match standing.claim() {
+        Ok(standing) => Arc::clone(&standing.config),
+        Err(broken) => {
+            log_warn!(
+                "witness",
+                "the witness's state is unusable after a failure: {broken}"
+            );
+            return;
+        }
+    };
+    let mut incoming = match Incoming::accept(&config, stream, beat) {
         Ok(incoming) => incoming,
         Err(error) => {
-            eprintln!("witness: a connection from {from}: {error}");
+            log_warn!("witness", "a connection from {from}: {error}");
             return;
         }
     };
@@ -130,44 +194,44 @@ fn serve(stream: TcpStream, config: &Arc<ServerConfig>, standing: &Mutex<Standin
     let request = match incoming.request() {
         Ok(request) => request,
         Err(error) => {
-            eprintln!("witness: a request from {from}: {error}");
+            log_warn!("witness", "a request from {from}: {error}");
             return;
         }
     };
-    let answer = match (clock::now(), standing.lock()) {
+    let reply = match (clock::now(), standing.claim()) {
         (Ok(now), Ok(mut standing)) => {
-            match answer(&mut standing, fingerprint.as_deref(), request, now) {
-                Ok(answer) => answer,
+            match reply_to(&mut standing, fingerprint.as_deref(), request, now) {
+                Ok(reply) => reply,
                 Err(error) => {
-                    eprintln!("witness: a request from {from} failed: {error}");
-                    Answer::Refused { reason: error }
+                    log_warn!("witness", "a request from {from} failed: {error}");
+                    Reply::Refused { reason: error }
                 }
             }
         }
-        (Err(error), _) => Answer::Refused { reason: error },
-        (Ok(_), Err(poisoned)) => Answer::Refused {
-            reason: format!("the witness's state is unusable after a failure: {poisoned}"),
+        (Err(error), _) => Reply::Refused { reason: error },
+        (Ok(_), Err(broken)) => Reply::Refused {
+            reason: format!("the witness's state is unusable after a failure: {broken}"),
         },
     };
-    if let Err(error) = incoming.answer(&answer) {
-        eprintln!("witness: the reply to {from} could not be sent: {error}");
+    if let Err(error) = incoming.reply(&reply) {
+        log_warn!("witness", "the reply to {from} could not be sent: {error}");
     }
 }
 
-fn refused(reason: &str) -> Answer {
-    Answer::Refused {
+fn refused(reason: &str) -> Reply {
+    Reply::Refused {
         reason: reason.to_owned(),
     }
 }
 
 /// What the witness replies to `request` from the member whose certificate
 /// has `fingerprint`: a status, or a grant.
-fn answer(
+fn reply_to(
     standing: &mut Standing,
     fingerprint: Option<&str>,
     request: Request,
     now: u64,
-) -> Result<Answer, String> {
+) -> Result<Reply, String> {
     let Some(fingerprint) = fingerprint else {
         return Ok(refused(
             "the witness takes no join; a member joins through the primary",
@@ -190,9 +254,12 @@ fn answer(
             if standing.witness.term != before {
                 standing.cluster.state.term = standing.witness.term.clone();
                 standing.cluster.save_state()?;
-                println!(
-                    "witness: term {} from {}; its primary is {}",
-                    standing.witness.term.number, server.name, standing.witness.term.primary
+                log_note!(
+                    "witness",
+                    "term {} from {}; its primary is {}",
+                    standing.witness.term.number,
+                    server.name,
+                    standing.witness.term.primary
                 );
             }
             if server.name == standing.witness.term.primary
@@ -208,45 +275,108 @@ fn answer(
                 .heard
                 .get(primary)
                 .map(|heard| now.saturating_sub(heard.at));
-            Ok(Answer::Status {
+            Ok(Reply::Status {
                 term: standing.witness.term.clone(),
                 primary_silent,
             })
         }
         Request::Grant { term, ask } => {
-            let decided = standing.witness.grant(&server.name, term, &ask, now);
-            grant_answer(standing, &server.name, decided)
+            let outcome = standing.witness.grant(&server.name, term, &ask, now);
+            grant_reply(standing, &server.name, outcome)
+        }
+        Request::Renew {
+            term,
+            replacement,
+            certificate,
+            stage,
+        } => {
+            if term.is_after(&standing.witness.term) {
+                standing.witness.term = term.clone();
+                standing.cluster.state.term = term;
+                standing.cluster.save_state()?;
+            }
+            if server.name != standing.witness.term.primary {
+                return Ok(refused(&format!(
+                    "{} is not the primary of term {}, the latest the witness knows",
+                    server.name, standing.witness.term.number
+                )));
+            }
+            let Standing {
+                cluster,
+                certificates,
+                config,
+                ..
+            } = standing;
+            let renewed =
+                cluster.renew(&replacement, certificate.as_deref(), stage, certificates)?;
+            if renewed.changed {
+                *config = peer::listener_config(&cluster.identity()?)?;
+                let now_stands = match (renewed.settled, renewed.switched) {
+                    (true, _) => "trusts only the new failover CA",
+                    (false, true) => "presents its certificate from the new failover CA",
+                    (false, false) => "trusts the new failover CA beside the old one",
+                };
+                log_note!("witness", "{} {now_stands}", cluster.state.name);
+            }
+            Ok(Reply::Renewing {
+                request: renewed.request,
+                replacement_digest: renewed.replacement_digest,
+                switched: renewed.switched,
+                settled: renewed.settled,
+            })
         }
         Request::Join { .. } | Request::Pull(_) | Request::HandOver { .. } => Ok(refused(
-            "the witness handles only status and requests for a term",
+            "the witness handles only status, requests for a term and the replacement of the \
+             failover CA",
         )),
     }
 }
 
-/// The reply to `server`'s request for a term, as the witness `decided`
-/// it; a grant is kept on disk.
-fn grant_answer(
+/// The reply to `server`'s request for a term, from the witness's
+/// `outcome`; a grant is kept on disk.
+fn grant_reply(
     standing: &mut Standing,
     server: &str,
-    decided: Result<crate::failover::Term, String>,
-) -> Result<Answer, String> {
-    match decided {
+    outcome: Result<crate::failover::Term, String>,
+) -> Result<Reply, String> {
+    match outcome {
         Ok(granted) => {
             standing.cluster.state.term = granted.clone();
             standing.cluster.save_state()?;
             standing.refused.remove(server);
-            println!(
-                "witness: granted term {} to {}",
-                granted.number, granted.primary
+            log_note!(
+                "witness",
+                "granted term {} to {}",
+                granted.number,
+                granted.primary
             );
-            Ok(Answer::Granted { term: granted })
+            Ok(Reply::Granted { term: granted })
         }
         Err(reason) => {
             if standing.refused.get(server) != Some(&reason) {
-                println!("witness: refused {server} the next term: {reason}");
+                log_note!("witness", "refused {server} the next term: {reason}");
                 standing.refused.insert(server.to_owned(), reason.clone());
             }
-            Ok(Answer::Refused { reason })
+            Ok(Reply::Refused { reason })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+
+    #[test]
+    fn the_witness_stays_off_beside_the_server_on_a_plain_host_alone() {
+        let dir = TestDir::new();
+        let unit = dir.path().join("ocpanel.service");
+        std::fs::write(&unit, "[Unit]\n").unwrap();
+        let installed = unit.to_str().unwrap();
+        let missing = dir.path().join("absent.service");
+        let missing = missing.to_str().unwrap();
+        assert_eq!(stands_down(false, &[missing, installed]), Some(STANDS_DOWN));
+        assert_eq!(stands_down(true, &[installed]), None);
+        assert_eq!(stands_down(false, &[missing]), None);
     }
 }

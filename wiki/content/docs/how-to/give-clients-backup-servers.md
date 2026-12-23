@@ -16,6 +16,8 @@ sudo env BACKUP_SERVERS="vpn1.example.com[Main office], vpn2.example.com[Second 
     VPN_ADDRESS=vpn1.example.com ocpanel anyconnect-profile /etc/ocserv/vpn.example.com.xml
 ```
 
+Behind [camouflage](../hide-the-server-with-camouflage/), add `CAMOUFLAGE_SECRET`, the same on every server: each address in the profile then carries the secret, and the profile turns on Disable Captive Portal Detection.
+
 Name the file after the name users connect to: clients store a profile under its file name, so the servers of a cluster should all use the same one. Point ocserv.conf at it:
 
 ```text
@@ -39,6 +41,6 @@ Connected users stay connected; each client takes the new list at its next sign-
 
 ## Clients that read no profile
 
-Give every server the same DNS name with a short time to live, such as 60 seconds, and turn on **Look up the server's name on every reconnect (dynamic DNS)**, `listen-host-is-dyndns` in ocserv.conf, so the OpenConnect client looks the name up again when it reconnects (see [Use A Dynamic DNS Name](../use-a-dynamic-dns-name/)). When a server is lost, point the name at another one. With a [floating address](../set-up-failover/#4-put-keepalived-beside-each-server) the name never has to move: keepalived moves the address instead.
+Give every server the same DNS name with a short time to live, such as 60 seconds, and turn on **Look up the server's name on every reconnect (dynamic DNS)**, `listen-host-is-dyndns` in ocserv.conf, so the OpenConnect client looks the name up again when it reconnects (see [Use A Dynamic DNS Name](../use-a-dynamic-dns-name/)). When a server is lost, point the name at another one. With a [floating address](../set-up-failover/#5-put-keepalived-on-each-server) the name never has to move: keepalived moves the address instead.
 
 Every server needs a certificate for the name, the one its ocserv.conf's `server-cert` names. Sessions do not move between servers: a client that lands on another server signs in again.

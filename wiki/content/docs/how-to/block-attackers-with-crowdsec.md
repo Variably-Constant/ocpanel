@@ -3,7 +3,7 @@ title: Block Attackers With CrowdSec
 weight: 4
 ---
 
-[CrowdSec](https://www.crowdsec.net) decides which addresses to ban from what its agents read in logs, and hands its decisions out through its local API, the LAPI. The admin panel is a CrowdSec bouncer: it pulls the LAPI's bans into ocpanel's firewall, which drops their addresses on ocserv's and ocpanel's ports before ocserv or the panel sees them, and it reports the panel's own automatic blocks back to the LAPI. SSH and the host's other services stay as the host's own firewall has them. CrowdSec itself is yours to run, on this host or another.
+[CrowdSec](https://www.crowdsec.net) determines which addresses to ban from what its agents read in logs, and serves its decisions through its local API, the LAPI. The admin panel is a CrowdSec bouncer: it pulls the LAPI's bans into ocpanel's firewall, which drops their addresses on ocserv's and ocpanel's ports before ocserv or the panel sees them, and it reports the panel's own automatic blocks back to the LAPI. SSH and the host's other services stay as the host's own firewall has them. CrowdSec itself is yours to run, on this host or another.
 
 ## 1. Make the panel a bouncer key
 
@@ -25,7 +25,7 @@ cscli machines add vpn-gateway --password 'a long random password'
 
 ### In the admin panel
 
-On **Bans**, the **CrowdSec** card's pencil opens its settings: the LAPI's address, such as `http://127.0.0.1:8080` with CrowdSec on the same host, the bouncer key, and the machine ID and password. **Save** stores them and the bouncer pulls at once. Only owners change the settings, and each server of a cluster keeps its own, set on its own panel. The key and the password are stored readable by root only and never shown again; leave either field empty to keep the saved one.
+On the **Bans** page's **CrowdSec** tab, the card's pencil opens its settings: the LAPI's address, such as `http://127.0.0.1:8080` with CrowdSec on the same host, the bouncer key, and the machine ID and password. **Save** stores them and the bouncer pulls at once. Only owners change the settings, and each server of a cluster keeps its own, set on its own panel. The key and the password are stored readable by root only and never shown again; leave either field empty to keep the saved one.
 
 ![The CrowdSec card on the Bans page, with 5 addresses and ranges blocked, its last pull and report, and an address looked up](/images/panel/crowdsec.png)
 
@@ -48,11 +48,11 @@ Each variable fixes its field on the card. `CROWDSEC_POLL_SECONDS` sets the seco
 - The first pull loads every ban in force, and each pull after it takes only what changed. Each address or range keeps the time CrowdSec gave it, and the firewall lifts it when that runs out, or within one pull of its deletion in CrowdSec.
 - Only bans of an address or a range load; captcha and other decisions are left out.
 - Where the host uses legacy iptables, the bans go into ipset sets, which need the kernel's `ip_set`, `ip_set_hash_net` and `xt_set` modules.
-- A LAPI that stops answering leaves the loaded bans in place until their time runs out, and the card says why the last pull failed.
+- A LAPI that stops responding leaves the loaded bans in place until their time runs out, and the card says why the last pull failed.
 
 ## 3. What the panel reports
 
-When the panel blocks an address after repeated bans from ocserv (`PANEL_BLOCK_AFTER_BANS`), it sends the LAPI an alert carrying a ban of the same length, under the scenario `ocpanel/vpn-sign-in-bans`, unless a CrowdSec allowlist holds the address. The admin's other bouncers then block the address too, and with CrowdSec's signal sharing on, it reaches the community blocklist. Blocks an admin makes by hand are not reported. A report the LAPI does not answer waits for the next pull.
+When the panel blocks an address after repeated bans from ocserv (`PANEL_BLOCK_AFTER_BANS`), it sends the LAPI an alert with a ban of the same length, under the scenario `ocpanel/vpn-sign-in-bans`, unless the address is on a CrowdSec allowlist. The admin's other bouncers then block the address too, and with CrowdSec's signal sharing on, it reaches the community blocklist. Blocks an admin makes by hand are not reported. A report the LAPI does not respond to waits for the next pull.
 
 ## 4. Check it
 

@@ -3,7 +3,7 @@
 //! address. Tokens are kept only as their SHA-256 digests, and a restart of
 //! the helper ends every session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use crate::secret;
@@ -34,6 +34,9 @@ pub struct Session {
     /// When the admin last proved who they are: signing in, or entering the
     /// password again for a sensitive action.
     pub authenticated: u64,
+    /// Whether it serves one REST API request, made for a token and ended
+    /// with the request; its role is the one the token resolved to.
+    pub api: bool,
 }
 
 /// The tokens issued when a session is created.
@@ -49,6 +52,9 @@ pub struct Sessions {
     by_digest: HashMap<[u8; 32], Session>,
     idle: u64,
     max: u64,
+    /// The digests of the sessions started, changed or ended since
+    /// [`Sessions::take_changes`] last took them.
+    changed: HashSet<[u8; 32]>,
 }
 
 impl Sessions {
@@ -57,7 +63,22 @@ impl Sessions {
             by_digest: HashMap::new(),
             idle,
             max,
+            changed: HashSet::new(),
         }
+    }
+
+    /// The sessions started, changed or ended since this was last asked,
+    /// by their tokens' digests: each as it is now, or none when it ended.
+    pub fn take_changes(&mut self) -> Vec<([u8; 32], Option<Session>)> {
+        std::mem::take(&mut self.changed)
+            .into_iter()
+            .map(|digest| (digest, self.by_digest.get(&digest).cloned()))
+            .collect()
+    }
+
+    /// Every session kept, by its token's digest.
+    pub fn every(&self) -> impl Iterator<Item = (&[u8; 32], &Session)> {
+        self.by_digest.iter()
     }
 
     /// The idle limit and the absolute limit, in seconds.
@@ -74,6 +95,33 @@ impl Sessions {
         from: IpAddr,
         now: u64,
     ) -> Result<Issued, String> {
+        self.start(admin, role, scope, from, false, now)
+    }
+
+    /// Starts a session with full access for one REST API request by
+    /// `actor`, with `role`, and returns its tokens; it is ended when the
+    /// request is answered.
+    pub fn create_api(
+        &mut self,
+        actor: &str,
+        role: Role,
+        from: IpAddr,
+        now: u64,
+    ) -> Result<Issued, String> {
+        self.start(actor, role, Scope::Full, from, true, now)
+    }
+
+    /// Starts a session, for an API request when `api`, and returns its
+    /// tokens.
+    fn start(
+        &mut self,
+        admin: &str,
+        role: Role,
+        scope: Scope,
+        from: IpAddr,
+        api: bool,
+        now: u64,
+    ) -> Result<Issued, String> {
         self.purge(now);
         let token = secret::token()?;
         let csrf = secret::token()?;
@@ -86,9 +134,12 @@ impl Sessions {
             created: now,
             last_seen: now,
             authenticated: now,
+            api,
         };
         let expires = self.expires(&session);
-        self.by_digest.insert(secret::digest(&token), session);
+        let digest = secret::digest(&token);
+        self.by_digest.insert(digest, session);
+        self.changed.insert(digest);
         Ok(Issued {
             token,
             csrf,
@@ -104,6 +155,7 @@ impl Sessions {
             .by_digest
             .get(&key)
             .map(|session| self.is_live(session, now))?;
+        self.changed.insert(key);
         if !live {
             self.by_digest.remove(&key);
             return None;
@@ -115,9 +167,11 @@ impl Sessions {
 
     /// Changes the scope of the session for `token`.
     pub fn set_scope(&mut self, token: &str, scope: Scope) -> bool {
-        match self.by_digest.get_mut(&secret::digest(token)) {
+        let key = secret::digest(token);
+        match self.by_digest.get_mut(&key) {
             Some(session) => {
                 session.scope = scope;
+                self.changed.insert(key);
                 true
             }
             None => false,
@@ -137,7 +191,9 @@ impl Sessions {
 
     /// Ends the session for `token`; false when there was none.
     pub fn end(&mut self, token: &str) -> bool {
-        self.by_digest.remove(&secret::digest(token)).is_some()
+        let key = secret::digest(token);
+        self.changed.insert(key);
+        self.by_digest.remove(&key).is_some()
     }
 
     /// Ends every session of `admin` except the one for `keep`, and returns
@@ -145,8 +201,14 @@ impl Sessions {
     pub fn end_admin(&mut self, admin: &str, keep: Option<&str>) -> usize {
         let kept = keep.map(secret::digest);
         let before = self.by_digest.len();
-        self.by_digest
-            .retain(|digest, session| session.admin != admin || Some(*digest) == kept);
+        let changed = &mut self.changed;
+        self.by_digest.retain(|digest, session| {
+            let stays = session.admin != admin || Some(*digest) == kept;
+            if !stays {
+                changed.insert(*digest);
+            }
+            stays
+        });
         before - self.by_digest.len()
     }
 
@@ -181,8 +243,14 @@ impl Sessions {
 
     fn purge(&mut self, now: u64) {
         let (idle, max) = (self.idle, self.max);
-        self.by_digest
-            .retain(|_digest, session| now < (session.last_seen + idle).min(session.created + max));
+        let changed = &mut self.changed;
+        self.by_digest.retain(|digest, session| {
+            let stays = now < (session.last_seen + idle).min(session.created + max);
+            if !stays {
+                changed.insert(*digest);
+            }
+            stays
+        });
     }
 }
 
@@ -309,6 +377,40 @@ mod tests {
 
     fn sessions() -> Sessions {
         Sessions::new(IDLE, MAX)
+    }
+
+    #[test]
+    fn the_changes_name_each_session_started_touched_or_ended_once() {
+        let mut sessions = sessions();
+        let from = ip("192.168.1.20");
+        let alex = sessions
+            .create("alex", Role::Owner, Scope::Full, from, 1000)
+            .unwrap();
+        let sam = sessions
+            .create("sam", Role::Viewer, Scope::Full, from, 1000)
+            .unwrap();
+        sessions.touch(&alex.token, 1010);
+        let mut changes = sessions.take_changes();
+        changes.sort_by_key(|(_digest, session)| session.as_ref().map(|it| it.admin.clone()));
+        let seen: Vec<(String, u64)> = changes
+            .iter()
+            .filter_map(|(_digest, session)| session.as_ref())
+            .map(|session| (session.admin.clone(), session.last_seen))
+            .collect();
+        assert_eq!(seen, [("alex".to_owned(), 1010), ("sam".to_owned(), 1000)]);
+        assert!(sessions.take_changes().is_empty());
+        assert!(sessions.touch("not a token", 1020).is_none());
+        assert!(sessions.take_changes().is_empty());
+        assert_eq!(sessions.end_admin("sam", None), 1);
+        let ended = sessions.take_changes();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].0, secret::digest(&sam.token));
+        assert!(ended[0].1.is_none());
+        assert!(sessions.end(&alex.token));
+        assert_eq!(
+            sessions.take_changes(),
+            [(secret::digest(&alex.token), None)]
+        );
     }
 
     #[test]

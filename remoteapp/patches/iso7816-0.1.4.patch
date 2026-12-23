@@ -1,0 +1,56 @@
+iso7816 0.1.4 on heapless 0.9.4. heapless before 0.9.4 has
+RUSTSEC-2026-0574 to RUSTSEC-2026-0582, and iso7816 0.1 asks for heapless
+0.7, as winscard 0.4.0 asks for iso7816 0.1. heapless 0.9's Vec returns
+CapacityError where 0.7's returned (), so Command's two extend functions
+return it, as they do in iso7816 0.2.3; winscard calls neither. as_view
+names its lifetime, as 0.2.3 does, so the crate builds without warnings as
+a path dependency.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -39,7 +39,7 @@
+ optional = true
+
+ [dependencies.heapless]
+-version = "0.7"
++version = "0.9.4"
+
+ [dependencies.heapless-bytes]
+ version = "0.3.0"
+--- a/src/command.rs
++++ b/src/command.rs
+@@ -2,6 +2,7 @@
+
+ pub mod class;
+ pub mod instruction;
++use heapless::CapacityError;
+ pub use instruction::Instruction;
+
+ pub mod writer;
+@@ -51,7 +52,7 @@
+         self.le
+     }
+
+-    pub fn as_view(&self) -> CommandView {
++    pub fn as_view(&self) -> CommandView<'_> {
+         CommandView {
+             class: self.class,
+             instruction: self.instruction,
+@@ -70,7 +71,7 @@
+     pub fn extend_from_command<const T: usize>(
+         &mut self,
+         command: &Command<T>,
+-    ) -> core::result::Result<(), ()> {
++    ) -> core::result::Result<(), CapacityError> {
+         self.extend_from_command_view(command.as_view())
+     }
+
+@@ -81,7 +82,7 @@
+     pub fn extend_from_command_view(
+         &mut self,
+         command: CommandView,
+-    ) -> core::result::Result<(), ()> {
++    ) -> core::result::Result<(), CapacityError> {
+         // Always take the header from the last command;
+         self.class = command.class();
+         self.instruction = command.instruction();

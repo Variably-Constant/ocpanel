@@ -1,0 +1,23 @@
+# A failover cluster's witness on a plain host, from the ocpanel-witness
+# package: `ocpanel witness` with the witness token's settings in
+# /etc/ocpanel/witness.env and its place in the cluster in
+# /var/lib/ocpanel-witness. It keeps no shared file and needs no ocserv. Where
+# ocpanel's server is installed too, the start condition says that the server
+# takes precedence, and the witness stays off without the unit failing.
+[Unit]
+Description=ocpanel's failover witness
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=CONFIG_DIR=/var/lib/ocpanel-witness
+EnvironmentFile=-/etc/ocpanel/witness.env
+ExecCondition=/usr/libexec/ocpanel-witness/ocpanel witness --check
+ExecStart=/usr/libexec/ocpanel-witness/ocpanel witness
+Restart=on-failure
+StateDirectory=ocpanel-witness
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

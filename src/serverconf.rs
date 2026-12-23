@@ -137,6 +137,29 @@ impl ServerConfig {
         self.last(&["server-cert"]).map(Path::new)
     }
 
+    /// The AnyConnect profile ocserv sends Cisco clients, when it sends one.
+    pub fn user_profile(&self) -> Option<&Path> {
+        self.last(&["user-profile"]).map(Path::new)
+    }
+
+    /// The server's private key file.
+    pub fn server_key(&self) -> Option<&Path> {
+        self.last(&["server-key"]).map(Path::new)
+    }
+
+    /// The GnuTLS priority string ocserv's TLS runs with: tls-priorities,
+    /// else ocserv's own default, which leaves TLS 1.3 out for Cisco
+    /// clients.
+    pub fn tls_priorities(&self) -> String {
+        match self.last(&["tls-priorities"]) {
+            Some(priorities) => priorities.to_owned(),
+            None if self.cisco_compatible() => {
+                "NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-TLS1.3".to_owned()
+            }
+            None => "NORMAL:%SERVER_PRECEDENCE:%COMPAT".to_owned(),
+        }
+    }
+
     fn number(&self, names: &[&str], default: u64) -> Result<u64, String> {
         match self.last(names) {
             None => Ok(default),
@@ -266,6 +289,20 @@ dns = 10.0.0.53
         );
         assert_eq!(older.camouflage_secret(), None);
         assert!(older.cisco_compatible());
+    }
+
+    #[test]
+    fn tls_priorities_are_the_file_s_else_ocserv_s_default() {
+        let read = |text: &str| ServerConfig::parse(text).tls_priorities();
+        assert_eq!(
+            read("tls-priorities = \"NORMAL:%SERVER_PRECEDENCE:-VERS-ALL:+VERS-TLS1.3\"\n"),
+            "NORMAL:%SERVER_PRECEDENCE:-VERS-ALL:+VERS-TLS1.3"
+        );
+        assert_eq!(read(""), "NORMAL:%SERVER_PRECEDENCE:%COMPAT");
+        assert_eq!(
+            read("cisco-client-compat = true\n"),
+            "NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-TLS1.3"
+        );
     }
 
     #[test]

@@ -31,8 +31,8 @@ const PROTECTED: [&str; 5] = [
 ];
 
 /// The protected rules on a plain host, where the policy judges only traffic
-/// through the VPN and what VPN clients send to the host itself is the host's
-/// own firewall's to decide.
+/// through the VPN and what VPN clients send to the host itself is left to the
+/// host's own firewall.
 const HOST_PROTECTED: [&str; 4] = [
     "Replies to allowed connections pass",
     "Invalid packets drop",
@@ -264,7 +264,7 @@ struct FoundRow {
     address: String,
     /// Its NetBIOS and reverse DNS names.
     names: Vec<String>,
-    /// Its open ports, and whether it answered the ping.
+    /// Its open ports, and whether it replied to the ping.
     open: String,
     pinged: bool,
     /// Its hardware address from the neighbor table; empty when it is
@@ -274,7 +274,7 @@ struct FoundRow {
     named: Option<String>,
 }
 
-/// The scan settings as their dialog's fields hold them.
+/// The scan settings as their dialog's fields have them.
 struct ScanForm {
     rate: String,
     ports: String,
@@ -374,7 +374,7 @@ struct RuleRow {
     /// Its place counting from 0, for the forms that move it.
     index: usize,
     allow: bool,
-    /// The traffic it decides, which the page shows beside its action.
+    /// The traffic it matches, which the page shows beside its action.
     text: String,
     /// The whole rule as a sentence, for the dialog that removes it.
     sentence: String,
@@ -570,7 +570,7 @@ struct ObjectCard {
     /// The add button's words.
     add: &'static str,
     /// What the column of contents is called.
-    holds: &'static str,
+    contents_label: &'static str,
     /// Whether the contents are addresses, drawn in the fixed-width face.
     mono: bool,
     /// What the card says while there are none.
@@ -583,12 +583,15 @@ struct ObjectRow {
     /// What its dialogs' element ids start with.
     key: String,
     name: String,
-    /// What it holds, an item each.
+    /// What it contains, an item each.
     contents: Vec<String>,
     note: String,
     /// The rules and groups that name it, which keep it from being
     /// removed; empty when nothing does.
     used_by: String,
+    /// Whether no rule reaches this network, device or address group,
+    /// directly or through the address groups that contain it.
+    unused: bool,
 }
 
 /// A service group's possible member.
@@ -616,7 +619,7 @@ struct ObjectDialog {
     mac: String,
     /// A service's protocols and ports.
     service: ServiceFields,
-    /// Every service and service group a service group can hold, and
+    /// Every service and service group a service group can contain, and
     /// whether it does.
     choices: Vec<Choice>,
     /// The section the form returns to; empty for the one listing the
@@ -711,8 +714,8 @@ fn client_rows(sessions: Vec<VpnSession>) -> Vec<ClientRow> {
     rows
 }
 
-/// The services and service groups a service group can hold, without the
-/// group `group` itself, checked where it holds them.
+/// The services and service groups a service group can contain, without the
+/// group `group` itself, checked where it contains them.
 fn choices(policy: &Policy, group: Option<&ServiceGroup>) -> Vec<Choice> {
     let names = policy
         .services
@@ -790,15 +793,15 @@ pub(super) async fn page(
 
 /// The Firewall page's section `tab` with `notice` above it.
 async fn view(app: &App, who: &Who, tab: Tab, notice: Option<Notice>) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Firewall {
+        .call(Call::Firewall {
             session: who.session.clone(),
         })
         .await;
-    let view: Box<FirewallView> = match answer {
-        Ok(Answer::Firewall { view }) => view,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+    let view: Box<FirewallView> = match reply {
+        Ok(Reply::Firewall { view }) => view,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a firewall request with {other:?}"
@@ -871,21 +874,21 @@ async fn view(app: &App, who: &Who, tab: Tab, notice: Option<Notice>) -> Respons
             }
         }
         Tab::Devices => {
-            let answer = app
+            let reply = app
                 .helper
-                .call(Ask::NetworkDevices {
+                .call(Call::NetworkDevices {
                     session: who.session.clone(),
                 })
                 .await;
-            let (sessions, seen, problems, progress, settings) = match answer {
-                Ok(Answer::NetworkDevices {
+            let (sessions, seen, problems, progress, settings) = match reply {
+                Ok(Reply::NetworkDevices {
                     clients,
                     neighbors,
                     problems,
                     scan,
                     scan_settings,
                 }) => (clients, neighbors, problems, scan, scan_settings),
-                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(Reply::Denied) => return see_other("/login", &[]),
                 Ok(other) => {
                     return failure(&format!(
                         "the helper replied to a request for the network's devices with {other:?}"
@@ -972,6 +975,8 @@ async fn view(app: &App, who: &Who, tab: Tab, notice: Option<Notice>) -> Respons
 
 /// The Addresses tab's cards: networks, devices and address groups.
 fn address_cards(policy: &Policy) -> Vec<ObjectCard> {
+    let reached = policy.objects_in_rules();
+    let unused = |name: &str| !reached.contains(&name.to_ascii_lowercase());
     let networks = policy
         .networks
         .iter()
@@ -982,6 +987,7 @@ fn address_cards(policy: &Policy) -> Vec<ObjectCard> {
             contents: object.networks.iter().map(ToString::to_string).collect(),
             note: object.note.clone(),
             used_by: used_by(policy.uses_of_address(&object.name)),
+            unused: unused(&object.name),
         })
         .collect();
     let devices = policy
@@ -997,6 +1003,7 @@ fn address_cards(policy: &Policy) -> Vec<ObjectCard> {
                 contents,
                 note: device.note.clone(),
                 used_by: used_by(policy.uses_of_address(&device.name)),
+                unused: unused(&device.name),
             }
         })
         .collect();
@@ -1010,6 +1017,7 @@ fn address_cards(policy: &Policy) -> Vec<ObjectCard> {
             contents: group.members.iter().map(Address::describe).collect(),
             note: group.note.clone(),
             used_by: used_by(policy.uses_of_address(&group.name)),
+            unused: unused(&group.name),
         })
         .collect();
     vec![
@@ -1018,7 +1026,7 @@ fn address_cards(policy: &Policy) -> Vec<ObjectCard> {
             title: "Networks",
             icon: icons::TREE_STRUCTURE,
             add: "Add a network",
-            holds: "Networks",
+            contents_label: "Networks",
             mono: true,
             empty: "None yet. A network names addresses a rule can reach or come from.",
             rows: networks,
@@ -1028,7 +1036,7 @@ fn address_cards(policy: &Policy) -> Vec<ObjectCard> {
             title: "Devices",
             icon: icons::DEVICES,
             add: "Add a device",
-            holds: "Address",
+            contents_label: "Address",
             mono: true,
             empty: "None yet. A device names one address, such as a printer or a server.",
             rows: devices,
@@ -1038,7 +1046,7 @@ fn address_cards(policy: &Policy) -> Vec<ObjectCard> {
             title: "Address groups",
             icon: icons::STACK,
             add: "Add an address group",
-            holds: "Members",
+            contents_label: "Members",
             mono: false,
             empty: "None yet. A group gathers networks, devices, users and groups under one name.",
             rows: groups,
@@ -1112,6 +1120,7 @@ fn service_cards(policy: &Policy) -> Vec<ObjectCard> {
             contents: vec![Service::Entries(service.entries.clone()).describe()],
             note: service.note.clone(),
             used_by: used_by(policy.uses_of_service(&service.name)),
+            unused: false,
         })
         .collect();
     let groups = policy
@@ -1124,6 +1133,7 @@ fn service_cards(policy: &Policy) -> Vec<ObjectCard> {
             contents: group.members.clone(),
             note: group.note.clone(),
             used_by: used_by(policy.uses_of_service(&group.name)),
+            unused: false,
         })
         .collect();
     vec![
@@ -1132,7 +1142,7 @@ fn service_cards(policy: &Policy) -> Vec<ObjectCard> {
             title: "Services",
             icon: icons::DOOR_OPEN,
             add: "Add a service",
-            holds: "Covers",
+            contents_label: "Covers",
             mono: false,
             empty: "None yet. A service names ports and protocols, such as TCP 443 for HTTPS.",
             rows: services,
@@ -1142,7 +1152,7 @@ fn service_cards(policy: &Policy) -> Vec<ObjectCard> {
             title: "Service groups",
             icon: icons::STACK,
             add: "Add a service group",
-            holds: "Members",
+            contents_label: "Members",
             mono: false,
             empty: "None yet. A group gathers services under one name.",
             rows: groups,
@@ -1184,14 +1194,14 @@ fn service_dialogs(policy: &Policy) -> Vec<ObjectDialog> {
 async fn after(
     app: &App,
     who: &Who,
-    answer: Result<Answer, String>,
+    reply: Result<Reply, String>,
     tab: Tab,
     done: &str,
 ) -> Response {
-    match answer {
-        Ok(Answer::Done) => see_other_to(&tab.href(Some(done))),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message } | Answer::Error { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other_to(&tab.href(Some(done))),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message } | Reply::Error { message }) => {
             view(app, who, tab, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -1339,15 +1349,15 @@ fn rule_form(fields: &Fields) -> Result<RuleForm, String> {
 
 /// Sends `edit` of the draft to the helper, then shows section `tab`.
 async fn send(app: &App, who: &Who, csrf: &str, edit: FirewallEdit, tab: Tab) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::EditFirewall {
+        .call(Call::EditFirewall {
             session: who.session.clone(),
             csrf: csrf.to_owned(),
             edit,
         })
         .await;
-    after(app, who, answer, tab, "edited").await
+    after(app, who, reply, tab, "edited").await
 }
 
 /// Adds a rule to the draft.
@@ -1654,14 +1664,14 @@ pub(super) async fn apply(
         Ok(tab) => tab,
         Err(message) => return bad_request(&message),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ApplyFirewall {
+        .call(Call::ApplyFirewall {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    after(&app, &who, answer, tab, "applied").await
+    after(&app, &who, reply, tab, "applied").await
 }
 
 /// Drops the draft.
@@ -1679,14 +1689,14 @@ pub(super) async fn discard(
         Ok(tab) => tab,
         Err(message) => return bad_request(&message),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::DiscardFirewall {
+        .call(Call::DiscardFirewall {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    after(&app, &who, answer, tab, "discarded").await
+    after(&app, &who, reply, tab, "discarded").await
 }
 
 /// The scan settings a form gives: an empty rate for no limit, the ports
@@ -1748,15 +1758,15 @@ pub(super) async fn start_scan(
         Ok(posted) => posted,
         Err(response) => return *response,
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::StartScan {
+        .call(Call::StartScan {
             session: who.session.clone(),
             csrf: fields.one("csrf").to_owned(),
             network: fields.one("network").to_owned(),
         })
         .await;
-    after(&app, &who, answer, Tab::Devices, "scanning").await
+    after(&app, &who, reply, Tab::Devices, "scanning").await
 }
 
 /// Stops the running scan.
@@ -1769,14 +1779,14 @@ pub(super) async fn stop_scan(
         Ok(posted) => posted,
         Err(response) => return *response,
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::StopScan {
+        .call(Call::StopScan {
             session: who.session.clone(),
             csrf: fields.one("csrf").to_owned(),
         })
         .await;
-    after(&app, &who, answer, Tab::Devices, "stopping").await
+    after(&app, &who, reply, Tab::Devices, "stopping").await
 }
 
 /// Stores how scans run.
@@ -1802,15 +1812,15 @@ pub(super) async fn save_scan_settings(
             .await;
         }
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SaveScanSettings {
+        .call(Call::SaveScanSettings {
             session: who.session.clone(),
             csrf: fields.one("csrf").to_owned(),
             settings,
         })
         .await;
-    after(&app, &who, answer, Tab::Devices, "scan-settings").await
+    after(&app, &who, reply, Tab::Devices, "scan-settings").await
 }
 
 /// Puts the found hosts the form checks into the draft, with the address
@@ -1836,16 +1846,16 @@ pub(super) async fn add_found(
         Ok(addresses) => addresses,
         Err(message) => return bad_request(&message),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::AddFound {
+        .call(Call::AddFound {
             session: who.session.clone(),
             csrf: fields.one("csrf").to_owned(),
             addresses,
             group: fields.one("group").to_owned(),
         })
         .await;
-    after(&app, &who, answer, Tab::Devices, "edited").await
+    after(&app, &who, reply, Tab::Devices, "edited").await
 }
 
 #[cfg(test)]

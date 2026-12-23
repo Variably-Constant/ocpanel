@@ -1,0 +1,109 @@
+#!/usr/bin/make -f
+# openconnect linked to a GnuTLS of its own. The source package's leancrypto
+# and gnutls components build first and install into /usr/lib/openconnect/gnutls
+# in the build container, as private-gnutls.mk does for ocserv's package too,
+# after its nettle component on a release whose own nettle is older than
+# GnuTLS needs; openconnect builds against that GnuTLS, and libopenconnect5
+# contains those libraries there, where libopenconnect finds GnuTLS and GnuTLS
+# finds the others by their run paths. The system's GnuTLS stays as it is.
+# Since the build installs into /usr/lib/openconnect/gnutls, it runs only in a
+# container.
+
+private := /usr/lib/openconnect/gnutls
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+export DEB_LDFLAGS_MAINT_APPEND = -Wl,-rpath,$(private)/lib
+DPKG_EXPORT_BUILDFLAGS = 1
+include /usr/share/dpkg/buildflags.mk
+include /usr/share/dpkg/buildopts.mk
+include /usr/share/dpkg/pkg-info.mk
+# GNUTLS_VERSION, LEANCRYPTO_VERSION and NETTLE_VERSION, which build.sh
+# writes; NETTLE_VERSION is empty unless the source package has nettle.
+include debian/versions.mk
+
+jobs := $(or $(DEB_BUILD_OPTION_PARALLEL),1)
+comma := ,
+with := (GnuTLS $(GNUTLS_VERSION), leancrypto $(LEANCRYPTO_VERSION)$(if $(NETTLE_VERSION),$(comma) nettle $(NETTLE_VERSION)))
+
+# The TLS priorities openconnect and libopenconnect start from, to which
+# openconnect adds :%COMPAT: its own default, NORMAL:-VERS-SSL3.0:+SHA256,
+# with the ML-KEM hybrid groups first and then NORMAL's groups in NORMAL's
+# order, as GnuTLS 3.8.14's priority.c lists them. NORMAL alone enables no
+# ML-KEM group. A connection can still give its own with --gnutls-priority.
+priority := NORMAL:-VERS-SSL3.0:+SHA256:-GROUP-ALL:+GROUP-X25519-MLKEM768:+GROUP-SECP256R1-MLKEM768:+GROUP-SECP384R1-MLKEM1024:+GROUP-SECP256R1:+GROUP-SECP384R1:+GROUP-SECP521R1:+GROUP-X25519:+GROUP-X448:+GROUP-FFDHE2048:+GROUP-FFDHE3072:+GROUP-FFDHE4096:+GROUP-FFDHE6144:+GROUP-FFDHE8192
+# build_private_gnutls and clean_private_gnutls, shared with ocserv's package;
+# build.sh copies it in beside this file.
+include debian/private-gnutls.mk
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	@if [ ! -e /.dockerenv ] && [ ! -e /run/.containerenv ]; then \
+		echo "this build installs into $(private), so it runs only in a container" >&2; \
+		exit 1; \
+	fi
+	$(build_private_gnutls)
+	PKG_CONFIG_PATH=$(private)/lib/pkgconfig dh_auto_configure -- \
+		--disable-dsa-tests \
+		--htmldir=/usr/share/doc/openconnect/html \
+		--with-gnutls \
+		--with-default-gnutls-priority='$(priority)' \
+		--without-gnutls-version-check \
+		--with-vpnc-script=/usr/share/vpnc-scripts/vpnc-script
+	$(MAKE) version.c
+	sed -i -e 's|".*"|"v$(DEB_VERSION)"|' version.c
+
+# The tests need a local ocserv and socket_wrapper; build.sh deb-smoke
+# installs the packages in a clean container and runs openconnect instead.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	dh_auto_install
+	install -d debian/libopenconnect5$(private)/lib
+	cp -a $(private)/lib/libgnutls.so.30* $(private)/lib/libleancrypto.so.* \
+		debian/libopenconnect5$(private)/lib/
+	if [ -n "$(NETTLE_VERSION)" ]; then \
+		cp -a $(private)/lib/libnettle.so.* $(private)/lib/libhogweed.so.* \
+			debian/libopenconnect5$(private)/lib/; \
+	fi
+
+override_dh_auto_clean:
+	dh_auto_clean
+	$(clean_private_gnutls)
+
+# GnuTLS's release ships doc/doxygen/Doxyfile.orig, which dh_clean's pattern
+# for patch backups would delete from the source tree.
+override_dh_clean:
+	dh_clean -XDoxyfile.orig
+
+override_dh_installchangelogs:
+	dh_installchangelogs www/changelog.html
+
+override_dh_compress:
+	dh_compress -Xhtml/changelog.html
+
+# No debug symbols package is built, so dwz's shared debug file would land
+# in the package itself.
+override_dh_dwz:
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym
+
+# The private libraries are libopenconnect's alone: no shlibs entry offers
+# them to other packages, and libopenconnect's own dependencies are found
+# beside them.
+override_dh_makeshlibs:
+	dh_makeshlibs -X$(private)
+
+# The openconnect program links the private GnuTLS too, which lives in
+# libopenconnect5 and has no shlibs entry; control makes openconnect depend
+# on the libopenconnect5 of the same build instead.
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(CURDIR)/debian/libopenconnect5$(private)/lib -- --ignore-missing-info
+
+# dpkg-gencontrol takes the substitution variable from the command line, and
+# dpkg-genchanges from debian/substvars.
+override_dh_gencontrol:
+	echo "openconnect:With=$(with)" >>debian/substvars
+	dh_gencontrol -- -Vopenconnect:With="$(with)"

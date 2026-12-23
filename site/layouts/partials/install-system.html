@@ -1,0 +1,25 @@
+{{- /* One system's install steps from data/install.yaml, each command with a copy button that site.js shows. */ -}}
+{{- $s := . -}}
+<section class="install-system" id="install-{{ $s.id }}" aria-labelledby="install-{{ $s.id }}-title">
+<h3 id="install-{{ $s.id }}-title">{{ $s.name }}</h3>
+{{- with $s.steps }}
+<ol class="steps">
+{{- range $i, $step := . }}
+<li><p>{{ $step.text }}</p>{{ partial "code.html" (dict "id" (printf "cmd-%s-%d" $s.id $i) "code" $step.code) }}</li>
+{{- end }}
+</ol>
+{{- end }}
+{{- with $s.text }}
+<p>{{ . }}</p>
+{{- end }}
+{{- with $s.link }}
+<p><a href="{{ with $s.href }}{{ . }}{{ else }}{{ site.Params.releases }}{{ end }}">{{ . }}</a></p>
+{{- end }}
+{{- with $s.note }}
+<p class="muted">{{ . }}</p>
+{{- end }}
+{{- with $s.extra }}
+<p>{{ .text }}</p>
+{{ partial "code.html" (dict "id" (printf "cmd-%s-extra" $s.id) "code" .code) }}
+{{- end }}
+</section>

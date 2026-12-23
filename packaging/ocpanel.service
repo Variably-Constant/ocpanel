@@ -2,7 +2,7 @@
 # web process itself and starts it again whenever it exits. Its settings
 # are in /etc/ocpanel/ocpanel.env, which install.sh writes from ocserv.conf.
 [Unit]
-Description=ocpanel, the web admin panel of ocserv
+Description=ocpanel, a web admin panel and user portal for an OpenConnect VPN server
 After=network-online.target ocserv.service
 Wants=network-online.target
 

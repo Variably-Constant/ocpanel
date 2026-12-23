@@ -34,6 +34,10 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # xxhash-rust, which trex hashes with: the Boost license.
+    "BSL-1.0",
+    # notify, which trex watches files with: a public-domain dedication.
+    "CC0-1.0",
     # webpki-roots: Mozilla's list of certificate authorities, which ureq
     # trusts when it downloads MaxMind GeoLite2.
     "CDLA-Permissive-2.0",

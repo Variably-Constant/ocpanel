@@ -119,7 +119,7 @@ impl Atlas {
         })
     }
 
-    /// Databases held in memory, as downloads before they are installed.
+    /// Databases kept in memory, as downloads before they are installed.
     pub fn from_bytes(city: Vec<u8>, networks: Option<Vec<u8>>) -> Result<Atlas, String> {
         let read = |bytes: Vec<u8>| {
             Reader::from_source(bytes)
@@ -593,7 +593,7 @@ pub struct Stored {
 impl Default for Stored {
     fn default() -> Stored {
         Stored {
-            on: false,
+            on: true,
             refresh_hours: DEFAULT_REFRESH_HOURS,
         }
     }
@@ -904,7 +904,7 @@ impl History {
     fn new_device(&self, seen: &Sighting) -> Option<String> {
         match fingerprinted(seen) {
             Some((device, fingerprint)) => (!self.fingerprints.contains_key(&fingerprint)
-                && !self.carries_over(device))
+                && !self.known_from_earlier_records(device))
             .then(|| device.words()),
             None => seen
                 .devices
@@ -916,7 +916,7 @@ impl History {
 
     /// Whether every string a server of an earlier version records `device`
     /// by is among the account's, a new client version aside.
-    fn carries_over(&self, device: &Device) -> bool {
+    fn known_from_earlier_records(&self, device: &Device) -> bool {
         let legacy = device.legacy();
         let known: BTreeSet<String> = self
             .devices
@@ -1310,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_recorded_by_its_earlier_strings_carries_over_once() {
+    fn a_device_recorded_by_its_earlier_strings_is_recognized_once() {
         let mut history = learned_in_denver(40);
         history.fingerprints.clear();
         history.devices = ["win", "AnyConnect Windows 4.10.06079"]
@@ -1487,17 +1487,17 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_setting_survives_a_save_and_starts_off() {
+    fn a_stored_setting_survives_a_save_and_starts_on() {
         let dir = crate::testdir::TestDir::new();
         let path = dir.path().join("location-checks.json");
         assert_eq!(Stored::open(&path).unwrap(), Stored::default());
-        assert!(!Stored::default().on);
-        let on = Stored {
-            on: true,
+        assert!(Stored::default().on);
+        let off = Stored {
+            on: false,
             refresh_hours: 3,
         };
-        on.save(&path).unwrap();
-        assert_eq!(Stored::open(&path).unwrap(), on);
+        off.save(&path).unwrap();
+        assert_eq!(Stored::open(&path).unwrap(), off);
         fs::write(&path, br#"{"on":true,"refresh_hours":0}"#).unwrap();
         assert!(Stored::open(&path).is_err());
     }
@@ -1531,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_versions_history_file_loads_and_carries_its_devices_over() {
+    fn an_earlier_versions_history_file_loads_and_keeps_its_devices() {
         let dir = crate::testdir::TestDir::new();
         let path = dir.path().join("locations.json");
         let earlier = r#"{"version":1,"accounts":[{"kind":"vpn","name":"alex","history":{

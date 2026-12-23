@@ -40,7 +40,7 @@ TZ=America/New_York
 The server's log names the reason for each refused sign-in:
 
 ```text
-[warn] refused user alex from 203.0.113.9: alex has used all of 50 GB a month, from their own settings
+[2026-12-09 04:07:19 UTC] [WARN ] [session]    refused user alex from 203.0.113.9: alex has used all of 50 GB a month, from their own settings
 ```
 
 Usage counts while any user or group has an allowance, and setting the first one starts every user's count from zero. ocserv reports each session's traffic every 60 seconds meanwhile, so a session can run slightly past an allowance before it ends.

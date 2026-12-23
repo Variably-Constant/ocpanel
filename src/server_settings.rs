@@ -49,6 +49,8 @@ pub enum Kind {
     /// A host name or address with an optional port; an IPv6 address goes in
     /// brackets.
     HostPort,
+    /// A host name, not an address, without a port; stored in lowercase.
+    HostName,
     /// An `https://` address with a host, without spaces, double quotes or
     /// backslashes.
     Https,
@@ -103,7 +105,7 @@ impl Spec {
         format!("s-{}", self.name.to_ascii_lowercase().replace('_', "-"))
     }
 
-    /// The id of the block holding the setting's label, input and hint.
+    /// The id of the block containing the setting's label, input and hint.
     pub fn field_anchor(&self) -> String {
         format!("{}-field", self.field_id())
     }
@@ -334,6 +336,12 @@ pub const SPECS: &[Spec] = &[
         "Cisco client compatibility",
     ),
     spec(
+        "FIPS_MODE",
+        Kind::Switch,
+        "Tunnel and firewall",
+        "FIPS mode",
+    ),
+    spec(
         "LOG_LEVEL",
         Kind::Choice(&[
             ("0", "Default"),
@@ -426,6 +434,19 @@ pub const SPECS: &[Spec] = &[
         SINGLE_SIGN_ON,
         "When the provider cannot be reached at start",
     ),
+    spec(
+        "DDNS_PROVIDER",
+        Kind::Choice(&[
+            ("", "Off"),
+            ("cloudflare", "Cloudflare"),
+            ("duckdns", "DuckDNS"),
+        ]),
+        DDNS,
+        "Keep the name current at",
+    ),
+    spec("DDNS_NAME", Kind::HostName, DDNS, "Name"),
+    spec("DDNS_TOKEN", Kind::Secret, DDNS, "Token"),
+    spec("DDNS_ZONE_ID", Kind::Identifier, DDNS, "Cloudflare zone ID"),
     spec("METRICS_PORT", Kind::Port, METRICS, "Plain metrics port"),
     spec(
         "METRICS_NETWORKS",
@@ -538,6 +559,59 @@ pub const SPECS: &[Spec] = &[
         ONBOARDING,
         "Email the kit while the user portal is off",
     ),
+    spec(
+        "GOOGLE_PULL_MINUTES",
+        Kind::Positive("min"),
+        ONBOARDING,
+        "Pull Google Workspace groups every",
+    ),
+    spec(
+        "PORTAL_CONNECTIONS_KEEP_ALIVE",
+        Kind::Switch,
+        USER_PORTAL,
+        "Open terminals and desktops keep the portal session alive",
+    ),
+    spec(
+        "OIDC_KEY_ROTATION_DAYS",
+        Kind::Positive("days"),
+        USER_PORTAL,
+        "Replace the single sign-on key every",
+    ),
+    spec(
+        "PORTAL_APPS_VIEW",
+        Kind::Choice(&[
+            ("icons", "Icons"),
+            ("list", "List"),
+            ("details", "Details"),
+            ("panels", "Panels"),
+        ]),
+        USER_PORTAL,
+        "The Apps page opens in",
+    ),
+    spec(
+        "PORTAL_APPS_ICONS",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the Icons view",
+    ),
+    spec(
+        "PORTAL_APPS_LIST",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the List view",
+    ),
+    spec(
+        "PORTAL_APPS_DETAILS",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the Details view",
+    ),
+    spec(
+        "PORTAL_APPS_PANELS",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the Panels view",
+    ),
 ];
 
 /// The Settings page's section for data allowances and last days, which
@@ -548,12 +622,21 @@ pub const QUOTAS: &str = "Quotas";
 /// adding a user and resetting a password offer.
 pub const ONBOARDING: &str = "Onboarding";
 
+/// The Settings page's section for the user portal's terminals and
+/// desktops.
+pub const USER_PORTAL: &str = "User portal";
+
 /// The Settings page's section for backups, whose tab also makes and
 /// restores them.
 pub const BACKUPS: &str = "Backups";
 
 /// The Settings page's section for the OIDC browser login.
 pub const SINGLE_SIGN_ON: &str = "Single sign-on (OIDC)";
+
+/// The Settings page's section for keeping a name's DNS records on the
+/// server's public addresses, whose tab also shows the last check of them
+/// and of the VPN's name.
+pub const DDNS: &str = "Dynamic DNS";
 
 /// The Settings page's section for the Prometheus metrics, whose tab also
 /// lists the tokens that let a scraper read them.
@@ -833,6 +916,16 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
             crate::config::VpnAddress::parse(value)
                 .map_err(|problem| format!("{name}: {problem}"))?;
             value.to_owned()
+        }
+        Kind::HostName => {
+            match crate::config::Host::parse(value)
+                .map_err(|problem| format!("{name}: {problem}"))?
+            {
+                crate::config::Host::Name(host) => host.to_ascii_lowercase(),
+                crate::config::Host::Address(_address) => {
+                    return Err(format!("{name} must be a host name, not an address"));
+                }
+            }
         }
         Kind::Https => match value.strip_prefix("https://") {
             Some(rest)
@@ -1155,6 +1248,38 @@ const NOT_RELOADED: &[&str] = &[
     "log-level",
     "syslog-facility",
 ];
+
+/// Builds the configuration again with `renderer`, beside `config` and the
+/// settings' record `state`, and installs both when a reload applies every
+/// option that changed, or always when the renderer edits in place, then
+/// keeping the file it replaces as `.conf.previous` when anything changed.
+/// Returns the options that changed and whether it installed them.
+pub fn rebuild(
+    renderer: &mut dyn Renderer,
+    config: &Path,
+    state: &Path,
+) -> Result<(Vec<String>, bool), String> {
+    let next_config = config.with_extension("conf.next");
+    let next_state = state.with_extension("next");
+    renderer.render(&next_config, &next_state)?;
+    let running = ServerConfig::read(config)?;
+    let next = ServerConfig::read(&next_config)?;
+    let (changed, reloadable) = difference(&running, &next);
+    let in_place = renderer.in_place();
+    if !reloadable && !in_place {
+        for path in [&next_config, &next_state] {
+            fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        return Ok((changed, false));
+    }
+    if in_place && !changed.is_empty() {
+        let previous = config.with_extension("conf.previous");
+        fs::copy(config, &previous).map_err(|error| format!("{}: {error}", previous.display()))?;
+    }
+    fs::rename(&next_config, config).map_err(|error| format!("{}: {error}", config.display()))?;
+    fs::rename(&next_state, state).map_err(|error| format!("{}: {error}", state.display()))?;
+    Ok((changed, true))
+}
 
 /// Whether a reload applies a change to the ocserv option `option`.
 pub fn reloads(option: &str) -> bool {

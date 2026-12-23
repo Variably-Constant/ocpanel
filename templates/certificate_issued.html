@@ -27,14 +27,14 @@
 <div class="card-b stack">
 {% if key_file.is_some() %}
 <p>OpenConnect asks for the passphrase:</p>
-<pre class="code">openconnect --certificate {{ user }}.p12 --servercert {{ pin }} {{ url }}</pre>
+<pre class="code">openconnect --certificate {{ user }}.p12 {% for pin in pins %}--servercert {{ pin }} {% endfor %}{{ url }}</pre>
 <p>Cisco Secure Client and AnyConnect use the certificate after {{ user }}.p12 is imported into the device's certificate store. On Windows, macOS, iOS and Android, opening the file imports it.</p>
 {% else %}
-<pre class="code">openconnect --certificate {{ user }}-cert.pem --sslkey {{ user }}-key.pem --servercert {{ pin }} {{ url }}</pre>
+<pre class="code">openconnect --certificate {{ user }}-cert.pem --sslkey {{ user }}-key.pem {% for pin in pins %}--servercert {{ pin }} {% endfor %}{{ url }}</pre>
 <p>{{ user }}-key.pem is the key from the signing request.</p>
 {% endif %}
 <p>Certificates work only when Sign-in on the Settings page allows them.</p>
 </div>
 </section>
-<p><a class="btn btn-icon" href="/certificates" aria-label="Back to Certificates" data-tip="Back to Certificates"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a></p>
+<p><a class="btn btn-icon" href="/certificates" aria-label="Back to Keys and certificates" data-tip="Back to Keys and certificates"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a></p>
 {% endblock %}

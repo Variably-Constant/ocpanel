@@ -3,16 +3,16 @@ title: Onboard Users by Email
 weight: 2
 ---
 
-The admin panel can email a VPN user what they need to connect, through the mail server set for email alerts. With the user portal on, it sends a one-time link where the user chooses their own password and sets up their authenticator app. With the portal off, an owner can allow emailing the onboarding kit instead. Both need the panel, `PANEL_ENABLED=true`, and a mail server, set on the **Alerts** page or by `PANEL_SMTP_HOST`; see [Get Alerts](../get-alerts/#3-set-the-mail-server-for-email).
+The admin panel can email a VPN user what they need to connect, through the mail server set for email alerts. With the user portal on, it sends a one-time link where the user chooses their own password and sets up their authenticator app. With the portal off, an owner can allow emailing the onboarding kit instead. Both need the panel, `PANEL_ENABLED=true`, and a mail server, set on the **Alerts** page or by `PANEL_SMTP_HOST`; see [Get Alerts](../get-alerts/#4-set-the-mail-server-for-email).
 
 ## 1. Send a setup link
 
 With the user portal on, `PANEL_PORTAL_ENABLED=true`:
 
-- **Add a user** offers **Email a setup link** beside the two password choices. The user is added with a password no one is told.
+- **Add a user** offers **Email a setup link** beside the two password choices, sent to the address in its **Email** field. The user is added with a password no one is told.
 - A user's **New password** dialog offers **Or email a setup link**. Their current password stops working at once.
 
-![The Add a user card with Email a setup link chosen and the new user's email typed in](/images/panel/onboard-add-user.png)
+![The Add a user dialog with Email a setup link chosen and the new user's email typed in](/images/panel/onboard-add-user.png)
 
 The link goes to the user's email, or to an address typed in. A typed address becomes their email when they have none, and otherwise one of their other emails, which their settings page lists and the next send offers. Sending a new link cancels the one before, and **VPN users** shows until when each user's link works. Owners and operators send links, and every send, use and refusal is audited.
 

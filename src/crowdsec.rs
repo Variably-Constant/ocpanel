@@ -1,7 +1,7 @@
 //! The CrowdSec bouncer. The helper pulls the ban decisions of a CrowdSec
 //! local API (LAPI) into the firewall's crowdsec4 and crowdsec6 sets, each
 //! address or range with the time its decision has left as its timeout, and
-//! reports the panel's automatic blocks to the LAPI as alerts carrying a ban.
+//! reports the panel's automatic blocks to the LAPI as alerts with a ban.
 //! Each server keeps its own settings, since the LAPI keeps one place in its
 //! decision stream for each bouncer key.
 
@@ -21,7 +21,7 @@ use crate::files;
 use crate::firewall::{Backend, TABLE};
 use crate::net::Network;
 
-/// The file in the panel's data directory holding the settings saved on the
+/// The file in the panel's data directory with the settings saved on the
 /// Bans page. It stays out of replication: each server has its own.
 pub const FILE: &str = "crowdsec.json";
 
@@ -34,7 +34,7 @@ pub const SET_V4: &str = "crowdsec4";
 pub const SET_V6: &str = "crowdsec6";
 
 /// The legacy iptables chain, which the firewall's start jumps to after the
-/// blocklist, that holds the rules dropping the sources in the sets.
+/// blocklist, that contains the rules dropping the sources in the sets.
 pub const IPTABLES_CHAIN: &str = "VPN_CROWDSEC";
 
 /// The scenario of the alerts the panel reports, and the origin of their
@@ -52,7 +52,7 @@ pub const PASSWORD_VARIABLE: &str = "CROWDSEC_MACHINE_PASSWORD";
 pub const POLL_VARIABLE: &str = "CROWDSEC_POLL_SECONDS";
 
 /// How long connecting to the LAPI may take, and one call in all: the
-/// owner's choice, which carries a full pull of the community blocklist over
+/// owner's choice, long enough for a full pull of the community blocklist over
 /// links down to about 1 Mbps.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -227,24 +227,24 @@ pub fn lapi_url(text: &str) -> Result<String, String> {
     }
 }
 
-/// Refuses a bouncer key that is empty or holds a space or a control
+/// Refuses a bouncer key that is empty or contains a space or a control
 /// character, naming only its length.
 pub fn check_key(key: &str) -> Result<(), String> {
     if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return Err(format!(
-            "the bouncer key ({} characters) must not be empty or hold spaces",
+            "the bouncer key ({} characters) must not be empty or contain spaces",
             key.chars().count()
         ));
     }
     Ok(())
 }
 
-/// Refuses a machine ID that is empty or holds a space or a control
+/// Refuses a machine ID that is empty or contains a space or a control
 /// character.
 pub fn check_machine(id: &str) -> Result<(), String> {
     if id.is_empty() || id.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return Err(format!(
-            "the machine ID must not be empty or hold spaces (got '{id}')"
+            "the machine ID must not be empty or contain spaces (got '{id}')"
         ));
     }
     Ok(())
@@ -291,7 +291,7 @@ pub struct Decision {
     pub scenario: String,
 }
 
-/// One answer of the decision stream: the decisions made since the last
+/// One response of the decision stream: the decisions made since the last
 /// pull, or at startup every one in force, and those that ran out or were
 /// deleted. A LAPI before 1.5 sends null for an empty list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -368,7 +368,7 @@ pub fn duration_seconds(text: &str) -> Result<i64, String> {
 
 /// A ban in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Held {
+struct Ban {
     network: Network,
     until: u64,
     origin: String,
@@ -398,7 +398,7 @@ pub struct Taken {
     pub problem: Option<String>,
 }
 
-/// The elements the firewall's sets hold, or should: each network and the
+/// The elements in the firewall's sets, or that should be: each network and the
 /// time its timeout ends, in Unix seconds.
 pub type Elements = BTreeMap<Network, u64>;
 
@@ -416,11 +416,11 @@ pub struct Layout {
 /// its address blocked while another decision still bans it.
 #[derive(Debug, Default)]
 pub struct Decisions {
-    bans: BTreeMap<i64, Held>,
+    bans: BTreeMap<i64, Ban>,
 }
 
 impl Decisions {
-    /// Takes in one pull at `now`. A startup pull holds every decision in
+    /// Takes in one pull at `now`. A startup pull lists every decision in
     /// force, so the bans it does not name are dropped.
     pub fn take(&mut self, pulled: Pulled, startup: bool, now: u64) -> Taken {
         let mut taken = Taken::default();
@@ -436,7 +436,7 @@ impl Decisions {
             }
         }
         for decision in pulled.new.into_iter().flatten() {
-            match held(&decision, now) {
+            match ban_of(&decision, now) {
                 Ok(Some(ban)) => {
                     self.bans.insert(decision.id, ban);
                     taken.added += 1;
@@ -513,7 +513,7 @@ impl Decisions {
 /// The ban `decision` makes at `now`: none for a decision of another type
 /// than a ban, of another scope than an address or a range, or with no time
 /// left; an error when its value or its duration cannot be read.
-fn held(decision: &Decision, now: u64) -> Result<Option<Held>, String> {
+fn ban_of(decision: &Decision, now: u64) -> Result<Option<Ban>, String> {
     let scoped =
         decision.scope.eq_ignore_ascii_case("ip") || decision.scope.eq_ignore_ascii_case("range");
     if !decision.kind.eq_ignore_ascii_case("ban") || !scoped {
@@ -527,7 +527,7 @@ fn held(decision: &Decision, now: u64) -> Result<Option<Held>, String> {
         return Ok(None);
     }
     let left = u64::try_from(left).map_err(|error| format!("decision {}: {error}", decision.id))?;
-    Ok(Some(Held {
+    Ok(Some(Ban {
         network,
         until: now.saturating_add(left),
         origin: decision.origin.clone(),
@@ -662,8 +662,8 @@ fn longest_timeout(backend: Backend) -> u64 {
     }
 }
 
-/// The most elements an ipset set may hold: the largest count ipset takes,
-/// so that the sets hold every ban, as nftables sets without a size do.
+/// The most elements an ipset set may contain: the largest count ipset takes,
+/// so that the sets contain every ban, as nftables sets without a size do.
 const IPSET_MAXELEM: u32 = u32::MAX;
 
 /// One element as the bouncer loaded it: the end of its ban, and when the
@@ -675,7 +675,7 @@ pub struct Kept {
     pub expires: u64,
 }
 
-/// What the sets hold, as the bouncer loaded them.
+/// What the sets contain, as the bouncer loaded them.
 pub type Loaded = BTreeMap<Network, Kept>;
 
 /// The element of a ban ending at `until`, loaded at `now`.
@@ -717,10 +717,10 @@ fn timed(network: &Network, until: u64, now: u64, backend: Backend) -> Vec<Strin
 }
 
 /// The commands that change the sets from `loaded`, what the bouncer last
-/// put in them, to `wanted` at `now`, with what the sets hold after them:
+/// put in them, to `wanted` at `now`, with what the sets contain after them:
 /// an element gone, ending at another time or due for a fresh timeout is
 /// deleted while it may still be there, then an element new or changed is
-/// added. None when the sets hold what is wanted. nft runs them in one
+/// added. None when the sets contain what is wanted. nft runs them in one
 /// transaction, which a delete fails when the kernel retired its element
 /// first, and `reload` then mends; ipset, given -exist, passes over such a
 /// delete.
@@ -736,11 +736,11 @@ pub fn changes(
     let stays = |network: &Network, kept: &Kept| {
         wanted.get(network) == Some(&kept.until) && !due(kept, now, backend)
     };
-    for (network, held) in loaded {
+    for (network, element) in loaded {
         // The kernel's timeout ends within a second after `expires`, since
         // the seconds it was given were counted from a whole second.
-        let maybe_there = now < held.expires.saturating_add(1);
-        if !stays(network, held) && maybe_there {
+        let maybe_there = now < element.expires.saturating_add(1);
+        if !stays(network, element) && maybe_there {
             deleted
                 .entry(set_of(network))
                 .or_default()
@@ -749,8 +749,8 @@ pub fn changes(
     }
     for (network, until) in wanted {
         match loaded.get(network) {
-            Some(held) if stays(network, held) => {
-                next.insert(*network, *held);
+            Some(element) if stays(network, element) => {
+                next.insert(*network, *element);
             }
             Some(_) | None => {
                 added
@@ -775,7 +775,7 @@ pub fn changes(
 }
 
 /// The commands that empty both sets and fill them with `wanted` at `now`,
-/// with what the sets hold after them. For ipset they first create the
+/// with what the sets contain after them. For ipset they first create the
 /// sets, which the firewall's start leaves to the bouncer.
 pub fn reload(wanted: &Elements, now: u64, backend: Backend) -> (String, Loaded) {
     let mut commands = match backend {
@@ -834,7 +834,7 @@ fn scoped(network: &str) -> Result<(&'static str, String), String> {
 }
 
 /// The alert that reports `report`, as the LAPI's POST /v1/alerts takes
-/// one: as cscli writes a ban, with the decision it carries, so that the
+/// one: as cscli writes a ban, with the decision it contains, so that the
 /// LAPI stores the ban as given.
 pub fn alert(report: &Report) -> Result<Value, String> {
     let (scope, value) = scoped(&report.network)?;
@@ -874,7 +874,7 @@ pub fn alert(report: &Report) -> Result<Value, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reported {
     Sent,
-    /// An allowlist of the LAPI holds the address: why, as the LAPI says.
+    /// An allowlist of the LAPI contains the address: why, as the LAPI says.
     Allowlisted(String),
 }
 
@@ -890,13 +890,13 @@ pub struct Lapi {
 fn failed(what: &str, error: ureq::Error) -> String {
     match error {
         ureq::Error::StatusCode(401 | 403) => format!("the LAPI refused {what}"),
-        ureq::Error::StatusCode(code) => format!("the LAPI answered {what} with HTTP {code}"),
-        other => format!("the LAPI did not answer {what}: {other}"),
+        ureq::Error::StatusCode(code) => format!("the LAPI replied to {what} with HTTP {code}"),
+        other => format!("the LAPI did not respond to {what}: {other}"),
     }
 }
 
 /// Why a call of a report failed, and whether to send it again: not after
-/// an answer that refuses the request itself.
+/// a response that refuses the request itself.
 fn unsent(what: &str, error: ureq::Error) -> Unsent {
     let refused = matches!(
         &error,
@@ -925,7 +925,7 @@ fn reply<T: DeserializeOwned>(
     response: &mut ureq::http::Response<ureq::Body>,
 ) -> Result<T, String> {
     serde_json::from_reader(BufReader::new(response.body_mut().as_reader()))
-        .map_err(|error| format!("the LAPI's answer to {what} could not be read: {error}"))
+        .map_err(|error| format!("the LAPI's response to {what} could not be read: {error}"))
 }
 
 impl Lapi {
@@ -938,7 +938,7 @@ impl Lapi {
             .user_agent(format!("ocpanel/v{}", env!("CARGO_PKG_VERSION")));
         let builder = match &settings.ca_file {
             Some(path) => builder.tls_config(crate::tls::trusting(path)?),
-            None => builder,
+            None => builder.tls_config(crate::tls::client()),
         };
         Ok(Lapi {
             agent: builder.build().into(),
@@ -964,8 +964,8 @@ impl Lapi {
         reply(what, &mut response)
     }
 
-    /// Reports `report` as an alert carrying a ban, signed in as the
-    /// machine, unless an allowlist of the LAPI holds its address.
+    /// Reports `report` as an alert with a ban, signed in as the
+    /// machine, unless an allowlist of the LAPI contains its address.
     pub fn report(&self, report: &Report) -> Result<Reported, Unsent> {
         let refused = |why: String| Unsent { again: false, why };
         let Some(machine) = &self.machine else {
@@ -1005,8 +1005,8 @@ impl Lapi {
         Ok(login.token)
     }
 
-    /// Why an allowlist of the LAPI holds `value`, if one does. A LAPI from
-    /// before allowlists answers 404 and holds none.
+    /// Why an allowlist of the LAPI contains `value`, if one does. A LAPI from
+    /// before allowlists replies 404 and has none.
     fn allowlisted(&self, token: &str, value: &str) -> Result<Option<String>, Unsent> {
         #[derive(Deserialize)]
         struct Checked {
@@ -1023,8 +1023,8 @@ impl Lapi {
             .agent
             .post(format!("{}/v1/allowlists/check", self.url))
             .header("Authorization", &format!("Bearer {token}"));
-        let answered = send_json(request, &json!({ "targets": [value] }));
-        let mut response = match answered {
+        let sent = send_json(request, &json!({ "targets": [value] }));
+        let mut response = match sent {
             Ok(response) => response,
             Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(error) => return Err(unsent(what, error)),
@@ -1063,7 +1063,7 @@ pub struct Locked {
 #[serde(deny_unknown_fields)]
 pub struct View {
     /// Whether the server runs the container's firewall, nftables or legacy
-    /// iptables, which holds the sets.
+    /// iptables, which has the sets.
     pub firewall: bool,
     /// Whether the settings name a LAPI and a key, and work together.
     pub on: bool,
@@ -1082,7 +1082,7 @@ pub struct View {
     pub blocked: usize,
     pub last_pull: Outcome,
     pub last_report: Outcome,
-    /// Reports waiting for the LAPI to answer.
+    /// Reports waiting for the LAPI to respond.
     pub waiting: usize,
 }
 
@@ -1115,15 +1115,15 @@ pub enum Job {
     },
 }
 
-/// The commands one pull needs, and what the sets hold once they ran.
+/// The commands one pull needs, and what the sets contain once they ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Load {
-    /// None when the sets already hold what is wanted; what they hold after
+    /// None when the sets already contain what is wanted; what they contain after
     /// these commands.
     pub commands: Option<String>,
     pub after: Loaded,
     /// The commands that empty and refill the sets, for when `commands`
-    /// fail, and what they hold after them.
+    /// fail, and what they contain after them.
     pub fallback: String,
     pub refilled: Loaded,
     pub next_change: Option<u64>,
@@ -1165,7 +1165,7 @@ pub struct Bouncer {
     config_dir: PathBuf,
     firewall: Option<Backend>,
     decisions: Decisions,
-    /// What the sets hold, as the bouncer last loaded them; none until a
+    /// What the sets contain, as the bouncer last loaded them; none until a
     /// load empties and fills them, which a start and new settings need.
     loaded: Option<Loaded>,
     /// The settings of the last pull, which new settings start over from.
@@ -1238,7 +1238,7 @@ impl Bouncer {
                 return Job::Idle { clear };
             }
             Err(error) => {
-                eprintln!("ocpanel helper: the CrowdSec bouncer is idle, since {error}");
+                crate::console::log_warn!("helper", "the CrowdSec bouncer is idle, since {error}");
                 self.decisions = Decisions::default();
                 self.pulled_with = None;
                 return Job::Idle { clear };
@@ -1314,11 +1314,11 @@ impl Bouncer {
         }
     }
 
-    /// Records the end of a load at `now`: what the sets hold when it
+    /// Records the end of a load at `now`: what the sets contain when it
     /// worked, or a fresh start at the next pull when it did not.
-    pub fn loaded(&mut self, now: u64, holding: Loaded, outcome: Result<String, String>) {
+    pub fn loaded(&mut self, now: u64, contents: Loaded, outcome: Result<String, String>) {
         if outcome.is_ok() {
-            self.loaded = Some(holding);
+            self.loaded = Some(contents);
         } else {
             self.loaded = None;
             self.pulled_with = None;
@@ -1326,7 +1326,7 @@ impl Bouncer {
         self.last_pull = Some((now, outcome));
     }
 
-    /// Records a pull that failed at `now`. The sets keep what they hold,
+    /// Records a pull that failed at `now`. The sets keep what they contain,
     /// each element until its timeout.
     pub fn unpulled(&mut self, now: u64, error: String) {
         self.last_pull = Some((now, Err(error)));
@@ -1365,7 +1365,7 @@ impl Bouncer {
                 match outcome {
                     Ok(Reported::Sent) => Ok(format!("reported the block of {value}")),
                     Ok(Reported::Allowlisted(why)) => Ok(format!(
-                        "left the block of {value} unreported, since a CrowdSec allowlist holds it: {why}"
+                        "left the block of {value} unreported, since it is on a CrowdSec allowlist: {why}"
                     )),
                     Err(unsent) => {
                         if unsent.again {
@@ -1578,13 +1578,13 @@ mod tests {
     }
 
     #[test]
-    fn a_lapi_answer_with_null_lists_reads_as_empty() {
-        let answer: Pulled = serde_json::from_str(
+    fn a_lapi_response_with_null_lists_reads_as_empty() {
+        let pulled: Pulled = serde_json::from_str(
             r#"{"new": null, "deleted": [{"duration":"-2s","id":9,"origin":"CAPI","scenario":"ssh","scope":"Ip","type":"ban","uuid":"x","value":"192.0.2.1"}]}"#,
         )
         .unwrap();
-        assert_eq!(answer.new, None);
-        assert_eq!(answer.deleted.unwrap()[0].id, 9);
+        assert_eq!(pulled.new, None);
+        assert_eq!(pulled.deleted.unwrap()[0].id, 9);
     }
 
     #[test]
@@ -1889,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_is_an_alert_carrying_a_ban_of_the_block() {
+    fn a_report_is_an_alert_with_a_ban_of_the_block() {
         let report = Report {
             network: "198.51.100.9/32".to_owned(),
             at: 1_234_567_890,
@@ -2131,7 +2131,7 @@ mod tests {
                 report.clone(),
                 Err(Unsent {
                     again: true,
-                    why: "the LAPI did not answer".to_owned(),
+                    why: "the LAPI did not respond".to_owned(),
                 }),
             )],
         );

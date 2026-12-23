@@ -21,7 +21,7 @@ listen-proxy-proto = true
 server-drain-ms = 15000
 ```
 
-Use `192.168.102.0/24` on the second host, and so on, and remove `udp-port` while the balancer carries TCP alone. Then set each host up with its own name for its panel, and point the onboarding kit at the balancer:
+Use `192.168.102.0/24` on the second host, and so on, and remove `udp-port` while the balancer passes TCP alone. Then set each host up with its own name for its panel, and point the onboarding kit at the balancer:
 
 ```bash
 sudo ocpanel setup --hostname vpn1.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
@@ -68,7 +68,7 @@ With `server-drain-ms` set, a server that is told to stop closes its port at onc
 
 To upgrade, update ocserv and ocpanel on one host after another.
 
-## What each server keeps to itself
+## What each server does not share
 
 - **Sessions and cookies.** A client that lands on another server signs in again.
 - **Bans and the panel's blocklist.** Block an address on every server's panel. The PROXY protocol gives each server the client's own address, and the session hook refuses a blocked client even though its connections come from the balancer.
@@ -77,4 +77,4 @@ To upgrade, update ocserv and ocpanel on one host after another.
 
 ## The UDP channel
 
-HAProxy carries TCP only, so the example removes `udp-port`, which turns the UDP channel off. To keep it, use a balancer that also carries UDP on the same port and sends each client's UDP to the server that has its TCP connection, for example by choosing the server from the client's address for both.
+HAProxy passes TCP only, so the example removes `udp-port`, which turns the UDP channel off. To keep it, use a balancer that also passes UDP on the same port and sends each client's UDP to the server that has its TCP connection, for example by choosing the server from the client's address for both.

@@ -176,12 +176,13 @@ pub fn et_open() -> impl Fn(&str) -> Result<Box<dyn Read>, String> {
         .https_only(true)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .tls_config(crate::tls::client())
         .build()
         .into();
     move |url: &str| -> Result<Box<dyn Read>, String> {
         match agent.get(url).call() {
             Ok(response) => Ok(Box::new(response.into_body().into_reader())),
-            Err(ureq::Error::StatusCode(code)) => Err(format!("{url} answered with status {code}")),
+            Err(ureq::Error::StatusCode(code)) => Err(format!("{url} returned status {code}")),
             Err(error) => Err(format!("{url} cannot be reached: {error}")),
         }
     }
@@ -271,7 +272,7 @@ fn newest(places: &Places, fetch: Fetch, base: &str, kept: &str) -> Result<Fetch
     let version = text_at(fetch, &format!("{base}/version.txt"))?;
     if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(format!(
-            "ET Open's version.txt holds {version:?}, not a version number"
+            "ET Open's version.txt contains {version:?}, not a version number"
         ));
     }
     if version == kept && present(&places.archive())? {
@@ -280,7 +281,7 @@ fn newest(places: &Places, fetch: Fetch, base: &str, kept: &str) -> Result<Fetch
     let sum = text_at(fetch, &format!("{base}/{ARCHIVE}.md5"))?.to_ascii_lowercase();
     if sum.len() != 32 || !sum.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!(
-            "ET Open's {ARCHIVE}.md5 holds {sum:?}, not an MD5 sum"
+            "ET Open's {ARCHIVE}.md5 contains {sum:?}, not an MD5 sum"
         ));
     }
     let partial = places.kept.join(format!("{ARCHIVE}.tmp"));
@@ -374,7 +375,7 @@ pub fn unpack(archive: &Path, rules_dir: &Path) -> Result<BTreeMap<String, u64>,
             return write_rules(entry, rules_dir);
         }
     }
-    Err(format!("{} holds no {RULES_FILE}", archive.display()))
+    Err(format!("{} contains no {RULES_FILE}", archive.display()))
 }
 
 /// Unpacks the archive kept in CONFIG_DIR/ids into IDS_RUNTIME_DIR; false
@@ -387,7 +388,7 @@ pub fn unpack_kept(places: &Places) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Writes the active rules `source` holds to the rules file in `dir`,
+/// Writes the active rules `source` contains to the rules file in `dir`,
 /// replacing it whole; the active rules of each family.
 fn write_rules(source: impl Read, dir: &Path) -> Result<BTreeMap<String, u64>, String> {
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -644,7 +645,8 @@ pub fn endpoint(address: &str, port: Option<u16>) -> String {
     }
 }
 
-/// The line `ocpanel ids-log` writes to the container log for an alert.
+/// The message of the line `ocpanel ids-log` writes to the container log
+/// for an alert.
 pub fn log_line(what: &What) -> Option<String> {
     let What::IntrusionAlert {
         sid,
@@ -666,7 +668,7 @@ pub fn log_line(what: &What) -> Option<String> {
         None => String::new(),
     };
     Some(format!(
-        "ids: alert, priority {priority}, signature {sid}: {signature}{category}; {protocol} {} -> {}",
+        "alert, priority {priority}, signature {sid}: {signature}{category}; {protocol} {} -> {}",
         endpoint(from, *from_port),
         endpoint(to, *to_port)
     ))
@@ -760,7 +762,7 @@ pub struct Opened {
     pub repeats: u64,
 }
 
-/// What [`Groups::note`] decided about an alert.
+/// What [`Groups::note`] determined about an alert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Noted {
     /// The window of the same signature and source that had closed, when it
@@ -855,18 +857,21 @@ pub fn receive(socket: &std::os::unix::net::UnixDatagram) -> Result<Vec<u8>, Str
 }
 
 /// Writes each alert Suricata sends to the socket in `places` to standard
-/// output as one line, for the container log, until the socket fails.
+/// output as a WARN line from ids, for the container log, until the socket
+/// fails.
 #[cfg(target_os = "linux")]
 pub fn log_alerts(places: &Places) -> Result<(), String> {
+    use crate::console::{Level, stdout_line};
     let socket = bind(&places.socket())?;
     let mut out = std::io::stdout().lock();
     loop {
         let datagram = receive(&socket)?;
-        let line = match alert_event(&datagram) {
+        let message = match alert_event(&datagram) {
             Ok(Some(what)) => log_line(&what),
             Ok(None) => None,
-            Err(problem) => Some(format!("ocpanel ids-log: {problem}")),
+            Err(problem) => Some(problem),
         };
+        let line = message.map(|message| stdout_line(Level::Warn, "ids", &message));
         if let Some(line) = line {
             writeln!(out, "{line}")
                 .and_then(|()| out.flush())
@@ -930,19 +935,21 @@ pub fn keep_current(places: &Places, suricata: &str) -> Result<(), String> {
                     Ok(false) => "; Suricata loads them when it starts".to_owned(),
                     Err(problem) => format!("; Suricata could not be told to load them: {problem}"),
                 };
-                println!(
-                    "ids: ET Open {version} downloaded and checked: {} rules{loaded}",
+                crate::console::log_note!(
+                    "ids",
+                    "ET Open {version} downloaded and checked: {} rules{loaded}",
                     crate::units::count(rules)
                 );
                 UPDATE_EVERY
             }
             Ok(Updated::Current { version }) => {
-                println!("ids: ET Open {version} is the newest");
+                crate::console::log_note!("ids", "ET Open {version} is the newest");
                 UPDATE_EVERY
             }
             Err(problem) => {
-                eprintln!(
-                    "ids: the ET Open rules could not be updated, trying again in an hour: {problem}"
+                crate::console::log_warn!(
+                    "ids",
+                    "the ET Open rules could not be updated, trying again in an hour: {problem}"
                 );
                 RETRY_AFTER
             }
@@ -969,7 +976,7 @@ alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET INFO Observed DNS Query\
 alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET INFO Another\"; sid:2000003; rev:1;)
 ";
 
-    /// A gzipped tar holding `name` with `text`.
+    /// A gzipped tar containing `name` with `text`.
     fn archive(name: &str, text: &str) -> Vec<u8> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         {
@@ -1027,7 +1034,7 @@ alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET INFO Another\"; sid:2000
             self.asked.borrow_mut().push(url.to_owned());
             match self.bodies.get(url) {
                 Some(body) => Ok(Box::new(Cursor::new(body.clone()))),
-                None => Err(format!("{url} answered with status 404")),
+                None => Err(format!("{url} returned status 404")),
             }
         }
     }
@@ -1118,7 +1125,7 @@ alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET INFO Another\"; sid:2000
         );
         assert_eq!(
             log_line(&what).unwrap(),
-            "ids: alert, priority 2, signature 2100498: GPL ATTACK_RESPONSE id check returned \
+            "alert, priority 2, signature 2100498: GPL ATTACK_RESPONSE id check returned \
              root (Potentially Bad Traffic); TCP 203.0.113.5:80 -> 192.168.255.2:59242"
         );
         let stats = br#"{"event_type":"stats","stats":{}}"#;
@@ -1249,7 +1256,7 @@ alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET INFO Another\"; sid:2000
         assert!(
             unpack(&path, &rules_dir)
                 .unwrap_err()
-                .contains("holds no emerging-all.rules")
+                .contains("contains no emerging-all.rules")
         );
     }
 

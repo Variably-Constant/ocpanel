@@ -28,9 +28,9 @@ Keep the same private key across renewals if clients pin the key (`certbot renew
 
 ### In the admin panel
 
-**Certificates** shows the VPN server's certificate with the key pin clients check, ocserv's CA when ocserv.conf names one in `ca-cert`, the panel's own certificate when it has one, and the user portal's: who each is issued to and by, when it is valid, and when it expires, with a warning from 30 days before.
+**Keys and certificates** shows the VPN server's certificate with the key pin clients check, the panel's own certificate when it has one, the user portal's, and the CA of VPN users' certificates: who each is issued to and by, its key and signature, when it is valid, and when it expires, with a warning from 30 days before. [Move To Post-Quantum Keys](../move-to-post-quantum-keys/) explains each key's standing.
 
-![The VPN server's certificate on the Certificates page: issued to and by vpn.example.com, its validity, and the key pin](/images/panel/certificates-server.png)
+![The VPN server's certificate on the Keys and certificates page: issued to vpn.example.com by VPN CA, its P-256 key marked Advisory, its signature, its validity and the key pin](/images/panel/certificates-server.png)
 
 ### From the command line
 

@@ -1,0 +1,25 @@
+{{ define "main" }}
+<div class="page-head">
+<div class="wrap">
+<h1>{{ .Title }}</h1>
+{{- with .Params.lede }}
+<p>{{ . }}</p>
+{{- end }}
+</div>
+</div>
+<div class="wrap content">
+{{- range hugo.Data.features }}
+<section class="feature-block" id="{{ .id }}" aria-labelledby="{{ .id }}-title">
+<div class="copy">
+<span class="feature-icon">{{ partial "icon.html" (dict "name" .icon "weight" "duotone") }}</span>
+<h2 id="{{ .id }}-title">{{ .title }}</h2>
+<p>{{ .line }}</p>
+<p><a href="{{ site.Params.docs }}docs/{{ .docs }}">Read how in the docs{{ partial "icon.html" (dict "name" "arrow-right") }}</a></p>
+</div>
+{{- with .shot }}
+<figure class="shot rise">{{ partial "screenshot.html" (dict "name" .name "alt" .alt "sizes" "(min-width: 76rem) 42rem, (min-width: 60rem) 56vw, calc(100vw - 32px)") }}</figure>
+{{- end }}
+</section>
+{{- end }}
+</div>
+{{ end }}

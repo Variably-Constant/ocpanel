@@ -1,0 +1,44 @@
+{% extends "portal_shell.html" %}
+{% block head %}
+<link rel="stylesheet" href="{{ xterm_css.url }}" integrity="{{ xterm_css.integrity }}">
+<script src="{{ xterm.url }}" integrity="{{ xterm.integrity }}" defer></script>
+<script src="{{ fit.url }}" integrity="{{ fit.integrity }}" defer></script>
+<script src="{{ script.url }}" integrity="{{ script.integrity }}" defer></script>
+{% endblock %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">{{ host_title }}</h1>{% if !place.is_empty() %}<p class="sub mono">{{ place }}</p>{% endif %}</div>
+{% if problem.is_none() %}<div class="act-row"><span class="pill pill-mute" id="term-state" role="status">Not connected</span><button class="btn btn-primary" type="button" id="term-connect" commandfor="term-connect-dialog" command="show-modal"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUGS }}"></path></svg>Connect</button></div>{% endif %}</div>
+{% if let Some(problem) = problem %}
+<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ problem }}</span></div>
+{% else %}
+<section class="card term-card" aria-label="Terminal"><div class="term" id="terminal" data-socket="/ssh/{{ name }}/socket"></div></section>
+<dialog class="card modal" id="term-connect-dialog" data-open-on-load aria-labelledby="term-connect-title">
+<form id="term-connect-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="term-connect-title">Sign in to {{ host_title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="term-user">User name</label><input class="input" id="term-user" name="user" value="{{ user }}" autocomplete="username" autocapitalize="none" spellcheck="false" required></div>
+<fieldset class="choices"><legend class="label">Sign in with</legend>
+<label class="choice"><input type="radio" name="method" value="password" checked><span><span class="choice-t">Password</span></span></label>
+<label class="choice"><input type="radio" name="method" value="key"><span><span class="choice-t">Key file</span><span class="hint">Used for this session only.</span></span></label>
+</fieldset>
+<div class="field" data-method="password"><label class="label" for="term-password">Password</label><input class="input" id="term-password" name="password" type="password" autocomplete="current-password"></div>
+<div class="field" data-method="key" hidden><label class="label" for="term-key">Key file</label><input class="input" id="term-key" name="key" type="file"></div>
+<div class="field" data-method="key" hidden><label class="label" for="term-passphrase">Passphrase</label><input class="input" id="term-passphrase" name="passphrase" type="password" autocomplete="off"><p class="hint">Empty for a key without one.</p></div>
+<p class="callout callout-warn" id="term-connect-problem" role="alert" hidden></p>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="term-connect-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Connect</button></div>
+</form></dialog>
+<dialog class="card modal" id="term-hostkey-dialog" aria-labelledby="term-hostkey-title">
+<form id="term-hostkey-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="term-hostkey-title">Host key of {{ host_title }}</h2></div>
+<div class="card-b stack"><dl class="kv"><dt>Status</dt><dd><span class="pill" id="term-hostkey-state"></span></dd><dt>Type</dt><dd class="mono" id="term-hostkey-algorithm"></dd><dt>Fingerprint</dt><dd class="mono wrap-any" id="term-hostkey-fingerprint"></dd></dl><p class="hint" id="term-hostkey-hint"></p></div>
+<div class="card-f"><button class="btn" type="button" id="term-hostkey-decline">Decline</button><button class="btn btn-primary" type="submit">Accept</button></div>
+</form></dialog>
+<dialog class="card modal" id="term-prompts-dialog" aria-labelledby="term-prompts-title">
+<form id="term-prompts-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="term-prompts-title">{{ host_title }} asks</h2></div>
+<div class="card-b form-grid"><p class="hint" id="term-prompts-instructions" hidden></p><div class="stack" id="term-prompts"></div></div>
+<div class="card-f"><button class="btn" type="button" id="term-prompts-cancel">Cancel</button><button class="btn btn-primary" type="submit">Send</button></div>
+</form></dialog>
+{% endif %}
+{% endblock %}

@@ -1,9 +1,9 @@
-//! The firewall policy: the ordered rules that decide where VPN clients'
+//! The firewall policy: the ordered rules that determine where VPN clients'
 //! traffic may go, and the named objects the rules use.
 //!
 //! Every packet from a tunnel passes the protected rules first, which no
 //! admin can change, then these rules in order, where the first that matches
-//! decides, then a deny that ends the list. Admins edit a draft; applying it
+//! applies, then a deny that ends the list. Admins edit a draft; applying it
 //! replaces the policy the firewall enforces.
 //!
 //! The panel keeps both in its data directory, in firewall-policy.json. When
@@ -40,8 +40,8 @@ pub const PANEL: &str = "ocpanel";
 pub enum Address {
     /// Any address.
     Anywhere,
-    /// Every VPN client and the networks they publish: whatever a tunnel
-    /// carries.
+    /// Every VPN client and the networks they publish: whatever comes
+    /// through a tunnel.
     Clients,
     /// The sessions of a VPN user.
     User(String),
@@ -409,7 +409,7 @@ pub struct Rule {
     pub service: Service,
     /// Off, the firewall passes over the rule.
     pub enabled: bool,
-    /// Whether each connection the rule decides goes on Live events.
+    /// Whether each connection the rule matches goes on Live events.
     pub log: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
@@ -431,7 +431,7 @@ impl Rule {
         format!("{} {}", self.action.word(), self.traffic())
     }
 
-    /// The traffic the rule decides, without its action:
+    /// The traffic the rule matches, without its action:
     /// "group staff to 10.10.0.0/24, TCP 443".
     pub fn traffic(&self) -> String {
         let mut words = format!(
@@ -659,7 +659,7 @@ impl Policy {
                 match member {
                     Address::Anywhere | Address::Clients => {
                         return Err(format!(
-                            "the address group '{}' cannot hold {}; a rule names it itself",
+                            "the address group '{}' cannot contain {}; a rule names it itself",
                             group.name,
                             member.describe()
                         ));
@@ -828,7 +828,7 @@ impl Policy {
     }
 
     /// What `address` stands for, groups opened: its networks and single
-    /// addresses, and the users and groups whose sessions it holds.
+    /// addresses, and the users and groups whose sessions it covers.
     pub fn members(&self, address: &Address) -> Members {
         let mut members = Members::default();
         let mut seen = BTreeSet::new();
@@ -892,6 +892,61 @@ impl Policy {
                 .map(|group| format!("the address group '{}'", group.name)),
         );
         uses
+    }
+
+    /// The names, in lower case, of the address objects some rule reaches:
+    /// each one a rule names, and every member of an address group among
+    /// them, however deep.
+    pub fn objects_in_rules(&self) -> BTreeSet<String> {
+        let mut reached = BTreeSet::new();
+        for rule in &self.rules {
+            for end in [&rule.from, &rule.to] {
+                self.collect_objects(end, &mut reached);
+            }
+        }
+        reached
+    }
+
+    /// Whether an enabled allow rule takes traffic from `user`, in
+    /// `groups`: from anywhere, from every client, or from the user or one
+    /// of the groups, directly or through an address group.
+    pub fn allows_from(&self, user: &str, groups: &[String]) -> bool {
+        self.allows(|from| {
+            from.users.contains(user) || groups.iter().any(|group| from.groups.contains(group))
+        })
+    }
+
+    /// Whether an enabled allow rule takes traffic from every member of
+    /// `group`: from anywhere, from every client, or from the group, directly
+    /// or through an address group.
+    pub fn allows_group(&self, group: &str) -> bool {
+        self.allows(|from| from.groups.contains(group))
+    }
+
+    /// Whether an enabled allow rule takes traffic from anywhere, from every
+    /// client, or from a source `named` picks out of its members.
+    fn allows(&self, named: impl Fn(&Members) -> bool) -> bool {
+        self.rules
+            .iter()
+            .filter(|rule| rule.enabled && rule.action == Action::Allow)
+            .any(|rule| {
+                let from = self.members(&rule.from);
+                from.anywhere || from.clients || named(&from)
+            })
+    }
+
+    fn collect_objects(&self, address: &Address, reached: &mut BTreeSet<String>) {
+        let Address::Object(name) = address else {
+            return;
+        };
+        if !reached.insert(name.to_ascii_lowercase()) {
+            return;
+        }
+        if let Some(AddressObject::Group(group)) = self.address_object(name) {
+            for member in &group.members {
+                self.collect_objects(member, reached);
+            }
+        }
     }
 
     /// The rules and groups that name the service or service group `name`.
@@ -971,7 +1026,7 @@ impl Policy {
 }
 
 /// Removes the CLIENT_TO_CLIENT line from the panel's stored settings at
-/// `path`, since the isolation rule holds what it said; whether there was
+/// `path`, since the isolation rule now stores what it said; whether there was
 /// one.
 pub fn drop_stored_client_to_client(path: &Path) -> Result<bool, String> {
     let text = match fs::read_to_string(path) {
@@ -1739,6 +1794,37 @@ mod tests {
             policy.uses_of_service("web"),
             ["the service group 'all web'"]
         );
+        assert!(policy.objects_in_rules().is_empty());
+        let mut used = policy.clone();
+        used.rules.push(rule(
+            1,
+            Action::Allow,
+            Address::Object("Inner".to_owned()),
+            Address::Anywhere,
+        ));
+        assert_eq!(
+            used.objects_in_rules(),
+            ["inner", "nas"].map(str::to_owned).into_iter().collect()
+        );
+        assert!(used.allows_from("sam", &[]));
+        assert!(!used.allows_from("alex", &[]));
+        assert!(!policy.allows_from("sam", &["staff".to_owned()]));
+        assert!(!used.allows_group("staff"));
+        let mut denied = policy.clone();
+        denied
+            .rules
+            .push(rule(1, Action::Deny, Address::Clients, Address::Anywhere));
+        assert!(!denied.allows_group("staff"));
+        assert!(!denied.allows_from("sam", &[]));
+        used.rules.push(rule(
+            2,
+            Action::Allow,
+            Address::Object("outer".to_owned()),
+            Address::Anywhere,
+        ));
+        assert!(used.allows_group("staff"));
+        assert!(!used.allows_group("lab"));
+        assert!(used.allows_from("alex", &["staff".to_owned()]));
     }
 
     #[test]

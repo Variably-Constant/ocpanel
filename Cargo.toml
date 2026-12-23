@@ -1,9 +1,9 @@
 [package]
 name = "ocpanel"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.100"
-description = "The web admin panel and user portal for an OpenConnect VPN server"
+description = "A web admin panel and user portal for an OpenConnect VPN server"
 license = "GPL-3.0-only"
 repository = "https://github.com/Variably-Constant/ocpanel"
 publish = false
@@ -12,33 +12,46 @@ publish = false
 age = { version = "0.13.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
-axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "multipart", "query"] }
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "ring-io"] }
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "multipart", "query", "ws"] }
 data-encoding = "2.11"
 flate2 = "1.1.11"
-futures-util = { version = "0.3.34", default-features = false }
+flynnel = { version = "0.7.0", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 getrandom = "0.4"
 hmac = "0.13"
-hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }
-lettre = { version = "0.11.24", default-features = false, features = ["builder", "ring", "rustls", "smtp-transport", "webpki-roots"] }
+ironrdp-rdcleanpath = "0.3.1"
+ldap3 = { version = "0.12.1", default-features = false, features = ["sync", "tls-rustls-aws-lc-rs"] }
+lettre = { version = "0.11.24", default-features = false, features = ["aws-lc-rs", "builder", "rustls", "smtp-transport", "webpki-roots"] }
 maxminddb = "0.33.0"
 md5 = "0.8.1"
+memchr = "2.8.3"
 qrcodegen = "1.8.0"
-rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs", "rsa"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha-crypt = "0.6.0"
 sha1 = "0.11"
 sha2 = "0.11"
+subetha-core = "0.7.1"
+subetha-cxc = { version = "0.7.1", default-features = false }
 subtle = "2.6"
 tar = { version = "0.4.46", default-features = false }
+time = { version = "0.3.55", default-features = false }
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "net", "rt", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+trex-re = { version = "0.4.1", default-features = false }
 tz-rs = "0.7.3"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 webauthn-rs = "0.6.2"
+webpki-roots = "1.0.12"
+x509-parser = { version = "0.18.1", default-features = false }
 zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
@@ -46,6 +59,11 @@ nix = { version = "0.32", features = ["fs", "net", "poll", "process", "resource"
 
 [dev-dependencies]
 webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey"] }
+
+# The RemoteApp client's JavaScript glue; the version is remoteapp's
+# wasm-bindgen's, which it must equal.
+[build-dependencies]
+wasm-bindgen-cli-support = "=0.2.130"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -59,3 +77,10 @@ codegen-units = 1
 lto = "fat"
 overflow-checks = true
 strip = "symbols"
+
+# The public demo's build: release's optimizations with debug assertions,
+# which compile `ocpanel demo-server` and the sample data it serves. No
+# release uses it.
+[profile.demo]
+inherits = "release"
+debug-assertions = true

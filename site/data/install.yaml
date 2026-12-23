@@ -1,0 +1,61 @@
+# Install steps per system, word for word from the README's quick start.
+- id: debian
+  name: Debian and Ubuntu
+  steps:
+    - text: Add the package repository and its signing key.
+      code: |-
+        curl -fsSL https://packages.ocpanel.app/keys/packages.ocpanel.app.gpg \
+          | sudo tee /usr/share/keyrings/ocpanel.gpg >/dev/null
+        echo "deb [signed-by=/usr/share/keyrings/ocpanel.gpg] https://packages.ocpanel.app/apt stable main" \
+          | sudo tee /etc/apt/sources.list.d/ocpanel.list
+    - text: Install ocpanel.
+      code: sudo apt update && sudo apt install ocpanel
+    - text: Set it up beside ocserv.
+      code: sudo ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
+  note: On Debian 13, the repository's trixie suite also has ocserv, built with a GnuTLS of its own that has ML-KEM key exchange and ML-DSA keys; apt prefers it to Debian's ocserv by its version.
+  extra:
+    text: To install that ocserv on Debian 13, add the trixie suite.
+    code: |-
+      echo "deb [signed-by=/usr/share/keyrings/ocpanel.gpg] https://packages.ocpanel.app/apt trixie main" \
+        | sudo tee /etc/apt/sources.list.d/ocpanel-ocserv.list
+      sudo apt update && sudo apt install ocserv
+- id: fedora
+  name: Fedora and RHEL
+  steps:
+    - text: Add the package repository and its signing key.
+      code: |-
+        sudo tee /etc/yum.repos.d/ocpanel.repo >/dev/null <<'EOF'
+        [ocpanel]
+        name=ocpanel
+        baseurl=https://packages.ocpanel.app/rpm
+        gpgcheck=1
+        repo_gpgcheck=1
+        gpgkey=https://packages.ocpanel.app/keys/packages.ocpanel.app.asc
+        EOF
+    - text: Install ocpanel.
+      code: sudo dnf install ocpanel
+    - text: Set it up beside ocserv.
+      code: sudo ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
+  note: On RHEL and its rebuilds, ocserv comes from EPEL.
+- id: alpine
+  name: Alpine
+  steps:
+    - text: Add the package repository and its signing key.
+      code: |-
+        wget -qO /etc/apk/keys/packages.ocpanel.app.rsa.pub \
+          https://packages.ocpanel.app/keys/packages.ocpanel.app.rsa.pub
+        echo "https://packages.ocpanel.app/alpine/v$(cut -d. -f1,2 /etc/alpine-release)/main" >>/etc/apk/repositories
+    - text: Install ocpanel.
+      code: apk add ocpanel
+    - text: Set it up beside ocserv.
+      code: ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
+  note: The repository has ocserv for Alpine too, and ocserv-oidc with single sign-on. It installs upstream's sample configuration as /etc/ocserv/ocserv.conf, to edit before setting ocpanel up.
+- id: static
+  name: Static binary
+  text: Each release also has a static binary for each architecture with install.sh, for a host without these package managers.
+  link: Releases on GitHub
+- id: docker
+  name: Docker
+  text: On Docker, the docker-openconnect image runs ocserv with ocpanel built in.
+  link: docker-openconnect on GitHub
+  href: https://github.com/MarkusMcNugen/docker-openconnect

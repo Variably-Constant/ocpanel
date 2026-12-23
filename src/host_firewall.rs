@@ -6,8 +6,8 @@
 //! admit only their networks; traffic from a tunnel passes the tunnel checks
 //! and the firewall policy; and a new connection into a tunnel from
 //! elsewhere is dropped. What VPN clients send to the host itself, and
-//! traffic no tunnel carries, are the admin's firewall's. Its rules only
-//! drop a packet or leave it to the host's own rules, which still decide
+//! traffic outside the tunnels, are the admin's firewall's. Its rules only
+//! drop a packet or leave it to the host's own rules, which still determine
 //! what passes. `ocpanel host-firewall` loads it at the service's start and
 //! takes it out at uninstall.
 
@@ -38,9 +38,9 @@ pub fn check_device(config: &ServerConfig) -> Result<(), String> {
 
 /// The firewall's description on a plain host, from the panel's settings,
 /// the ocserv.conf ocserv runs with, and the blocklist's networks in force:
-/// ocserv's TCP and UDP ports and the panel's, the portal's and the metrics
-/// port, which a block closes, and the networks each of ocpanel's ports
-/// admits.
+/// ocserv's TCP and UDP ports and the panel's, the portal's, the web apps',
+/// the metrics and the failover port, which a block closes, and the
+/// networks each of ocpanel's ports admits.
 pub fn spec_of(
     settings: &Settings,
     config: &ServerConfig,
@@ -59,14 +59,20 @@ pub fn spec_of(
     let mut tcp = vec![ocserv_tcp, settings.port];
     let mut admitted = vec![(settings.port, crate::exposure::on_this_host(settings)?)];
     if let Some(portal) = &settings.portal {
-        tcp.push(portal.port);
-        if !portal.networks.is_empty() {
-            admitted.push((portal.port, portal.networks.clone()));
+        let networks = crate::exposure::portal_on_this_host(settings)?;
+        for port in [portal.port, portal.apps_port] {
+            tcp.push(port);
+            if !networks.is_empty() {
+                admitted.push((port, networks.clone()));
+            }
         }
     }
     if let Some(metrics) = &settings.metrics {
         tcp.push(metrics.port);
         admitted.push((metrics.port, metrics.networks.clone()));
+    }
+    if let Some(failover) = &settings.failover {
+        tcp.push(failover.port);
     }
     tcp.sort_unstable();
     tcp.dedup();
@@ -74,15 +80,26 @@ pub fn spec_of(
         tcp,
         udp: port("udp-port")?.into_iter().collect(),
         admitted,
+        cloudflare: crate::cloudflare_ranges::ports(settings),
+        cloudflare_ranges: crate::cloudflare_ranges::in_force(settings)?,
         blocked,
         source_check: settings.source_check,
     })
 }
 
 /// COUNTRY_PORTS and COUNTRY_EXEMPT, which firewall.sh exports in the
-/// image: the ports `spec` guards, and the LAN networks, which always pass.
+/// image: the ports `spec` guards but the failover port, which the image's
+/// country rules leave to the cluster's members too, and the LAN networks,
+/// which always pass.
 pub fn country_variables(spec: &Spec, settings: &Settings) -> BTreeMap<String, String> {
-    let mut ports: Vec<u16> = spec.tcp.iter().chain(&spec.udp).copied().collect();
+    let failover = settings.failover.as_ref().map(|failover| failover.port);
+    let mut ports: Vec<u16> = spec
+        .tcp
+        .iter()
+        .chain(&spec.udp)
+        .copied()
+        .filter(|port| Some(*port) != failover)
+        .collect();
     ports.sort_unstable();
     ports.dedup();
     let words: Vec<String> = ports.iter().map(ToString::to_string).collect();
@@ -104,12 +121,18 @@ const METADATA: [&str; 2] = ["169.254.169.254", "fd00:ec2::254"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec {
     /// The TCP ports a blocked or banned address loses: ocserv's and
-    /// ocpanel's.
+    /// ocpanel's, the failover port among them.
     pub tcp: Vec<u16>,
     /// The UDP ports it loses: ocserv's, while DTLS is on.
     pub udp: Vec<u16>,
     /// ocpanel's ports that admit only some networks, each with them.
     pub admitted: Vec<(u16, Vec<Network>)>,
+    /// The ports among them behind Cloudflare's proxy, which also admit
+    /// Cloudflare's published ranges.
+    pub cloudflare: Vec<u16>,
+    /// Cloudflare's ranges in force when the firewall loads; the helper
+    /// replaces them as Cloudflare changes its list.
+    pub cloudflare_ranges: Vec<Network>,
     /// The blocklist's networks in force when the firewall loads.
     pub blocked: Vec<Network>,
     /// Whether a tunnel's packet whose source is not routed back through that
@@ -126,7 +149,7 @@ fn family(networks: &[Network], v4: bool) -> Vec<String> {
         .collect()
 }
 
-/// An nft set of `kind` with `flags`, holding `elements`.
+/// An nft set of `kind` with `flags`, containing `elements`.
 fn nft_set(name: &str, kind: &str, flags: Option<&str>, elements: &[String]) -> String {
     let mut set = format!("    set {name} {{\n        type {kind}\n");
     if let Some(flags) = flags {
@@ -176,6 +199,18 @@ pub fn nft_ruleset(spec: &Spec) -> String {
         &[],
     ));
     text.push_str(&nft_set(
+        crate::firewall::CLOUDFLARE4,
+        "ipv4_addr",
+        Some("interval"),
+        &family(&spec.cloudflare_ranges, true),
+    ));
+    text.push_str(&nft_set(
+        crate::firewall::CLOUDFLARE6,
+        "ipv6_addr",
+        Some("interval"),
+        &family(&spec.cloudflare_ranges, false),
+    ));
+    text.push_str(&nft_set(
         "guarded_tcp",
         "inet_service",
         None,
@@ -208,6 +243,14 @@ pub fn nft_ruleset(spec: &Spec) -> String {
                     "        tcp dport {port} {ip} saddr {network} accept\n"
                 ));
             }
+        }
+        if spec.cloudflare.contains(port) {
+            text.push_str(&format!(
+                "        tcp dport {port} ip saddr @{} accept\n        \
+                 tcp dport {port} ip6 saddr @{} accept\n",
+                crate::firewall::CLOUDFLARE4,
+                crate::firewall::CLOUDFLARE6
+            ));
         }
         text.push_str(&format!("        tcp dport {port} drop\n"));
     }
@@ -317,8 +360,16 @@ pub fn iptables_plan(spec: &Spec, v4: bool) -> IptablesPlan {
                 "-p tcp --dport {port} -s {network} -j RETURN"
             )));
         }
-        input.push(words(&format!("-p tcp --dport {port} -j DROP")));
+        let last = match spec.cloudflare.contains(port) {
+            true => crate::firewall::CLOUDFLARE_CHAIN,
+            false => "DROP",
+        };
+        input.push(words(&format!("-p tcp --dport {port} -j {last}")));
     }
+    let cloudflare = crate::firewall::cloudflare_chain_rules(&spec.cloudflare_ranges, v4)
+        .iter()
+        .map(|rule| words(rule))
+        .collect();
     let forward = vec![
         words(&format!(
             "-i {tunnel} -m conntrack --ctstate INVALID -j DROP"
@@ -345,6 +396,7 @@ pub fn iptables_plan(spec: &Spec, v4: bool) -> IptablesPlan {
     let mut chains = vec![
         ("filter", "VPN_BLOCK", block),
         ("filter", "VPN_CROWDSEC", Vec::new()),
+        ("filter", crate::firewall::CLOUDFLARE_CHAIN, cloudflare),
         ("filter", "VPN_INPUT", input),
         ("filter", "VPN_SITES_CLOSED", Vec::new()),
         ("filter", "VPN_POLICY", vec![words("-j DROP")]),
@@ -377,9 +429,10 @@ pub fn iptables_plan(spec: &Spec, v4: bool) -> IptablesPlan {
 
 /// Every chain ocpanel may make on a host, with its table: its own and the
 /// country rules'.
-const IPTABLES_CHAINS: [(&str, &str); 12] = [
+const IPTABLES_CHAINS: [(&str, &str); 13] = [
     ("filter", "VPN_BLOCK"),
     ("filter", "VPN_CROWDSEC"),
+    ("filter", crate::firewall::CLOUDFLARE_CHAIN),
     ("filter", "VPN_INPUT"),
     ("filter", "VPN_SITES_CLOSED"),
     ("filter", "VPN_POLICY"),
@@ -620,12 +673,58 @@ mod tests {
                     Network::parse("192.168.99.0/24").unwrap(),
                 ],
             )],
+            cloudflare: Vec::new(),
+            cloudflare_ranges: Vec::new(),
             blocked: vec![
                 Network::parse("203.0.113.7").unwrap(),
                 Network::parse("2001:db8::/64").unwrap(),
             ],
             source_check: true,
         }
+    }
+
+    #[test]
+    fn a_port_behind_cloudflare_s_proxy_admits_its_ranges_before_it_drops_the_rest() {
+        let proxied = Spec {
+            cloudflare: vec![8443],
+            cloudflare_ranges: vec![
+                Network::parse("173.245.48.0/20").unwrap(),
+                Network::parse("2400:cb00::/32").unwrap(),
+            ],
+            ..spec()
+        };
+        let text = nft_ruleset(&proxied);
+        assert!(
+            text.contains("set cloudflare4 {\n        type ipv4_addr\n        flags interval\n        elements = { 173.245.48.0/20 }\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tcp dport 8443 ip saddr @cloudflare4 accept\n        \
+                 tcp dport 8443 ip6 saddr @cloudflare6 accept\n        \
+                 tcp dport 8443 drop\n"
+            ),
+            "{text}"
+        );
+        assert!(!nft_ruleset(&spec()).contains("saddr @cloudflare"));
+        let plan = iptables_plan(&proxied, true);
+        let rules = |name: &str| -> Vec<String> {
+            plan.chains
+                .iter()
+                .find(|(_table, chain, _rules)| *chain == name)
+                .map(|(_table, _chain, rules)| rules.iter().map(|rule| rule.join(" ")).collect())
+                .unwrap()
+        };
+        assert_eq!(
+            rules("VPN_CLOUDFLARE"),
+            ["-s 173.245.48.0/20 -j RETURN", "-j DROP"]
+        );
+        let input = rules("VPN_INPUT");
+        assert_eq!(
+            input.last().map(String::as_str),
+            Some("-p tcp --dport 8443 -j VPN_CLOUDFLARE")
+        );
+        assert!(!input.contains(&"-p tcp --dport 8443 -j DROP".to_owned()));
     }
 
     #[test]
@@ -715,6 +814,49 @@ mod tests {
         assert!(error.contains("tun"), "{error}");
         let error = spec_of(&settings, &ServerConfig::parse(""), Vec::new()).unwrap_err();
         assert!(error.contains("tcp-port"), "{error}");
+        let clustered = Settings::from_env(|name: &str| {
+            match name {
+                "PANEL_HOSTNAME" => Some("vpn.example.com"),
+                "PANEL_HOST" => Some("true"),
+                "OCSERV_CONFIG" => Some(conf_path.as_str()),
+                "FAILOVER_ENABLED" => Some("true"),
+                "FAILOVER_NAME" => Some("vpn1"),
+                _ => None,
+            }
+            .map(std::ffi::OsString::from)
+        })
+        .unwrap();
+        let spec = spec_of(&clustered, &config, Vec::new()).unwrap();
+        assert_eq!(spec.tcp, [443, 8443, 8445]);
+        assert_eq!(
+            country_variables(&spec, &clustered)["COUNTRY_PORTS"],
+            "443 8443"
+        );
+        let with_portal = Settings::from_env(|name: &str| {
+            match name {
+                "PANEL_HOSTNAME" => Some("vpn.example.com"),
+                "PANEL_HOST" => Some("true"),
+                "OCSERV_CONFIG" => Some(conf_path.as_str()),
+                "PANEL_PORTAL_ENABLED" => Some("true"),
+                "PANEL_PORTAL_NETWORKS" => Some("10.0.0.0/8"),
+                _ => None,
+            }
+            .map(std::ffi::OsString::from)
+        })
+        .unwrap();
+        let spec = spec_of(&with_portal, &config, Vec::new()).unwrap();
+        assert_eq!(spec.tcp, [443, 8443, 8444, 8448]);
+        let narrowed: Vec<u16> = spec
+            .admitted
+            .iter()
+            .skip(1)
+            .map(|(port, _)| *port)
+            .collect();
+        assert_eq!(narrowed, [8444, 8448]);
+        assert_eq!(
+            country_variables(&spec, &with_portal)["COUNTRY_PORTS"],
+            "443 8443 8444 8448"
+        );
     }
 
     #[test]

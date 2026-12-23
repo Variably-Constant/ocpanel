@@ -1,8 +1,9 @@
 # Checks every push to main and every pull request: the workflows with
 # actionlint; the scripts that build, sign and install the packages with
 # shellcheck; the crate's formatting, clippy, tests and cargo-deny in the
-# Rust image the docker-openconnect image builds the panel with; and that
-# every newly locked crates.io release is at least 14 days old.
+# Rust image the docker-openconnect image builds the panel with; that every
+# newly locked crates.io release is at least 14 days old; and the release's
+# own binaries and packages for x86_64, aarch64 and armv7.
 name: CI
 
 on:
@@ -38,9 +39,15 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -s sh ocserv/build.sh ocserv/plan.sh ocserv/latest-version.sh packaging/apk-index.sh \
-            packaging/build-packages.sh packaging/build-repositories.sh packaging/package-postinstall.sh \
-            packaging/package-preremove.sh packaging/package-postremove.sh
+          shellcheck -s sh ocserv/build.sh ocserv/plan.sh ocserv/latest-version.sh ocserv/releases.sh \
+            openconnect/build.sh openconnect/plan.sh packaging/apk-index.sh \
+            packaging/apt-index.sh packaging/build-packages.sh packaging/build-repositories.sh packaging/package-postinstall.sh \
+            packaging/package-preremove.sh packaging/package-postremove.sh packaging/build-binary.sh \
+            packaging/witness-postinstall.sh packaging/witness-preremove.sh packaging/install.sh \
+            packaging/session-hook
+          # The host smokes hand each container a script in single quotes, and
+          # reach their helpers through trap and check.
+          shellcheck -s sh -e SC2016,SC2317,SC2329 packaging/host-smoke.sh packaging/host-failover-smoke.sh
           shellcheck -s sh -e SC2034,SC2154,SC3043 ocserv/APKBUILD
           shellcheck -s sh -e SC2034 ocserv/ocserv.initd
       - name: Format, clippy, tests and cargo-deny
@@ -62,3 +69,58 @@ jobs:
           else
             python3 scripts/check-crate-age.py Cargo.lock
           fi
+
+  # The release's own build for each architecture: the binary with
+  # packaging/build-binary.sh and its .deb, .rpm and .apk with
+  # packaging/build-packages.sh, signed with keys made for the run.
+  release-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+          - arch: armv7
+            target: armv7-unknown-linux-musleabihf
+    runs-on: ubuntu-24.04
+    env:
+      NFPM_VERSION: 2.49.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the static binary for ${{ matrix.arch }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: sh packaging/build-binary.sh "$TARGET" out docker
+      # The archive is checked against the release's checksums before use.
+      - name: Install nfpm
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION
+          tarball=nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz
+          curl -fsSL -o "$tarball" "$base/$tarball"
+          curl -fsSL -o checksums.txt "$base/checksums.txt"
+          grep " $tarball\$" checksums.txt | sha256sum --check --strict
+          mkdir -p bin
+          tar -xzf "$tarball" -C bin nfpm
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: Package it with keys made for this run
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          keys=$RUNNER_TEMP/keys
+          mkdir -p "$keys"
+          openssl genrsa -out "$keys/packages.ocpanel.app.rsa" 2048 2>/dev/null
+          openssl rsa -in "$keys/packages.ocpanel.app.rsa" -pubout \
+            -out "$keys/packages.ocpanel.app.rsa.pub" 2>/dev/null
+          export GNUPGHOME=$RUNNER_TEMP/gnupg
+          mkdir -m 0700 "$GNUPGHOME"
+          gpg --batch --quiet --passphrase '' --quick-gen-key 'ocpanel CI <ci@example.invalid>' rsa3072 sign never
+          gpg --batch --quiet --armor --export-secret-keys >"$keys/openpgp.asc"
+          export APK_SIGNING_KEY_FILE=$keys/packages.ocpanel.app.rsa
+          export OPENPGP_SIGNING_KEY_FILE=$keys/openpgp.asc
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          mkdir -p packages
+          sh packaging/build-packages.sh "$version" "$ARCH" out/ocpanel packages
+          ls -l packages

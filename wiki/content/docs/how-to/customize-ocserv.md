@@ -29,7 +29,7 @@ sudo systemctl restart ocserv
 
 ## Per-user and per-group settings
 
-Settings for a group win over the server's. ocserv reads a user's group file and then their own: routes, DNS servers, NetBIOS name servers, split DNS domains, networks kept out of the tunnel and the networks behind a site router add up across the two, and every other setting in the user's file overrides the group's. The server's routes, DNS servers and other lists apply only when neither file sets any.
+A group's settings override the server's. ocserv reads a user's group file and then their own: routes, DNS servers, NetBIOS name servers, split DNS domains, networks kept out of the tunnel and the networks behind a site router add up across the two, and every other setting in the user's file overrides the group's. The server's routes, DNS servers and other lists apply only when neither file sets any.
 
 ocserv reads the files from the directories that `config-per-group` and `config-per-user` name in ocserv.conf, and the panel saves them there. Without those options it shows no group or user settings; [Manage Users](../manage-users/#put-users-in-groups) shows how to set them.
 

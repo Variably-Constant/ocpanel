@@ -1,7 +1,8 @@
 //! The launch message: everything the web process needs to serve, which the
 //! helper writes to the web process's standard input and then closes, and
 //! sends again when the web process asks for it after a SIGHUP. The web
-//! process opens no files of its own.
+//! process opens no files of its own but the views the helper publishes,
+//! which it maps read-only.
 
 use std::fmt;
 use std::io::Read;
@@ -33,19 +34,39 @@ pub struct Launch {
     /// The CA in PEM whose client certificates a browser must present, or
     /// none when client certificates are not required.
     pub client_ca_pem: Option<String>,
+    /// Whether the web process's TLS uses only FIPS-approved algorithms, as
+    /// PANEL_FIPS_MODE says.
+    pub fips_mode: bool,
     /// The ocserv version in the image, for the sidebar.
     pub ocserv_version: String,
     /// The image's own version, for the sidebar; empty outside the image.
     pub image_version: String,
+    /// CONFIG_DIR, as the pages name it.
+    pub config_dir: String,
     /// The container's host name, which tells apart several servers behind
     /// one load balancer.
     pub instance: String,
     /// The shortest admin password the helper accepts, for the form's hint.
     pub min_password_length: usize,
+    /// Whether a Cloudflare Access application is in front of the panel. If
+    /// so, the helper checks each request's token.
+    pub access: bool,
     /// The VPN user portal, when it is on.
     pub portal: Option<PortalLaunch>,
     /// The plain metrics port, when METRICS_PORT names one.
     pub metrics: Option<MetricsLaunch>,
+    /// Where the helper publishes its sessions and the views the pages
+    /// poll for; none when it does not, and the web process asks it.
+    pub views: Option<ViewsLaunch>,
+}
+
+/// The directory the helper publishes the views in for this start, and how
+/// many history samples the history file holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewsLaunch {
+    pub dir: String,
+    pub history: usize,
 }
 
 /// What the web process needs to serve the metrics in plain HTTP.
@@ -64,6 +85,9 @@ pub struct MetricsLaunch {
 pub struct PortalLaunch {
     /// The TCP port to listen on.
     pub port: u16,
+    /// The TCP port the web apps are served on, with the portal's host,
+    /// certificate and networks.
+    pub apps_port: u16,
     /// The VPN address's host, without a port: the name the portal's pages
     /// show. Requests may name it or the panel's host.
     pub host: String,
@@ -77,6 +101,15 @@ pub struct PortalLaunch {
     /// Whether the portal's pages offer passkeys: its host is a name, since
     /// browsers bind passkeys to one.
     pub passkeys: bool,
+    /// Whether a Cloudflare Access application is in front of the portal and
+    /// its web apps port.
+    pub access: bool,
+    /// PANEL_PORTAL_PUBLIC_URL: the portal's address behind a proxy, for the
+    /// panel's links to it; none to use the host and port.
+    pub public_url: Option<String>,
+    /// PANEL_PORTAL_APPS_PUBLIC_URL: the web apps' address behind a proxy;
+    /// none to use the host and the apps port.
+    pub apps_public_url: Option<String>,
 }
 
 impl Drop for PortalLaunch {
@@ -89,11 +122,15 @@ impl fmt::Debug for PortalLaunch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PortalLaunch")
             .field("port", &self.port)
+            .field("apps_port", &self.apps_port)
             .field("host", &self.host)
             .field("allowed", &self.allowed)
             .field("chain_pem", &self.chain_pem)
             .field("key_pem", &HIDDEN_KEY)
             .field("passkeys", &self.passkeys)
+            .field("access", &self.access)
+            .field("public_url", &self.public_url)
+            .field("apps_public_url", &self.apps_public_url)
             .finish()
     }
 }
@@ -107,12 +144,16 @@ impl fmt::Debug for Launch {
             .field("chain_pem", &self.chain_pem)
             .field("key_pem", &HIDDEN_KEY)
             .field("client_ca_pem", &self.client_ca_pem)
+            .field("fips_mode", &self.fips_mode)
             .field("ocserv_version", &self.ocserv_version)
             .field("image_version", &self.image_version)
+            .field("config_dir", &self.config_dir)
             .field("instance", &self.instance)
             .field("min_password_length", &self.min_password_length)
+            .field("access", &self.access)
             .field("portal", &self.portal)
             .field("metrics", &self.metrics)
+            .field("views", &self.views)
             .finish()
     }
 }
@@ -160,21 +201,32 @@ mod tests {
             chain_pem: "chain".to_owned(),
             key_pem: "key".to_owned(),
             client_ca_pem: None,
+            fips_mode: true,
             ocserv_version: "1.6.0".to_owned(),
             image_version: "3.0.0".to_owned(),
+            config_dir: "/config".to_owned(),
             instance: "vpn1".to_owned(),
             min_password_length: 12,
+            access: true,
             portal: Some(PortalLaunch {
                 port: 8444,
+                apps_port: 8448,
                 host: "vpn.example.com".to_owned(),
                 allowed: Vec::new(),
                 chain_pem: "portal chain".to_owned(),
                 key_pem: "portal key".to_owned(),
                 passkeys: true,
+                access: false,
+                public_url: None,
+                apps_public_url: None,
             }),
             metrics: Some(MetricsLaunch {
                 port: 8447,
                 allowed: vec!["10.0.0.0/8".to_owned()],
+            }),
+            views: Some(ViewsLaunch {
+                dir: "/run/ocpanel/views-42".to_owned(),
+                history: 8640,
             }),
         }
     }

@@ -2,22 +2,25 @@
 //! not take them, forwarding what happens on a replica to its primary, the
 //! beat's exchanges with the other members and what comes back from them,
 //! what this server replies to the others, joins, promotion and handing the
-//! role over. The decisions come from `crate::failover` and the files from
+//! role over. The rules come from `crate::failover` and the files from
 //! `crate::replication`; this is where they meet the stores the service
 //! keeps in memory.
 
 use std::sync::Arc;
 
-use rustls::ClientConfig;
+use rustls::{ClientConfig, ServerConfig};
 
 use super::*;
 use crate::cluster::{self, Certificates, Cluster};
 use crate::failover::{
-    self as decide, Ask, Kind, Member as ClusterMember, Promotion, Term, Timings,
+    self, Ask, Issued, Kind, Member as ClusterMember, Progress, Promotion, Replacement, Stage,
+    Term, Timings,
 };
 use crate::outbox::{Event as Forwarded, Outbox, Taken};
-use crate::peer::{self, Answer, Changes, Pull, Request as PeerRequest, Versions};
-use crate::protocol::{ClusterView, FailoverView, MemberView, TokenView};
+use crate::peer::{self, Changes, Pull, Reply, Request as PeerRequest, Versions};
+use crate::protocol::{
+    ClusterView, FailoverCaView, FailoverView, MemberView, RotationView, TokenView,
+};
 use crate::replica;
 use crate::replication::{self, Manifest, Places};
 
@@ -50,8 +53,13 @@ pub struct Failover {
 pub struct Membership {
     pub cluster: Cluster,
     pub taken: Taken,
-    /// The settings this server reaches the other members with.
+    /// The settings this server reaches the other members with, and replies
+    /// to them with on its failover port.
     pub client: Arc<ClientConfig>,
+    pub listener: Arc<ServerConfig>,
+    /// On the primary, while the cluster's CA is replaced, where each member
+    /// last said it stands, by name.
+    pub progress: BTreeMap<String, Progress>,
     /// When each member last replied, by name.
     pub heard: BTreeMap<String, u64>,
     /// Why the last exchange with each member failed, by name.
@@ -67,7 +75,7 @@ pub struct Membership {
     /// panel version, which cannot hand its role to this server; none while
     /// the primary runs this server's version.
     pub primary_other_version: Option<u64>,
-    /// Since when this replica has held every change its primary made.
+    /// Since when this replica has had every change its primary made.
     pub in_step_since: Option<u64>,
     /// The digest of the primary's users.oath, from its last reply.
     pub primary_codes: Option<String>,
@@ -83,11 +91,15 @@ pub struct Membership {
 impl Membership {
     pub fn new(cluster: Cluster) -> Result<Membership, String> {
         let taken = Taken::open(&cluster.dir().join("taken.json"))?;
-        let client = peer::member_config(&cluster.identity()?)?;
+        let identity = cluster.identity()?;
+        let client = peer::member_config(&identity)?;
+        let listener = peer::listener_config(&identity)?;
         Ok(Membership {
             cluster,
             taken,
             client,
+            listener,
+            progress: BTreeMap::new(),
             heard: BTreeMap::new(),
             problems: BTreeMap::new(),
             other_versions: BTreeMap::new(),
@@ -108,6 +120,15 @@ impl Membership {
             && self
                 .primary_heard
                 .is_some_and(|at| now.saturating_sub(at) <= 2 * beat)
+    }
+
+    /// Builds again the settings this server reaches the other members with
+    /// and replies to them with, after what it trusts or presents changed.
+    pub fn refresh_tls(&mut self) -> Result<(), String> {
+        let identity = self.cluster.identity()?;
+        self.client = peer::member_config(&identity)?;
+        self.listener = peer::listener_config(&identity)?;
+        Ok(())
     }
 
     /// Takes a pull that found this replica's primary on another version:
@@ -131,9 +152,11 @@ pub struct Handover {
     pub ready: bool,
 }
 
-/// One exchange the beat makes with another member.
+/// One exchange the beat makes with another member, and the fingerprints
+/// its certificate may have.
 pub struct Exchange {
     pub to: ClusterMember,
+    pub accept: Vec<String>,
     pub request: PeerRequest,
 }
 
@@ -147,7 +170,7 @@ pub struct Beat {
 /// An exchange and how it went.
 pub struct Heard {
     pub exchange: Exchange,
-    pub answer: Result<Answer, String>,
+    pub reply: Result<Reply, String>,
 }
 
 /// Names this server in the audit log as the member it is, and sends a
@@ -195,7 +218,7 @@ impl Service {
             ));
         }
         let timings = &failover.timings;
-        match decide::accepts_changes(
+        match failover::accepts_changes(
             &cluster.members,
             &cluster.state.name,
             &member.heard,
@@ -264,6 +287,10 @@ impl Service {
             Forwarded::Usage { .. } => {
                 self.replay(event)?;
                 self.save_usage(now)
+            }
+            Forwarded::Live { event } => {
+                self.queue_event(event, Some(server));
+                Ok(())
             }
         }
     }
@@ -336,7 +363,7 @@ impl Service {
                 .profiles
                 .used_passkey(user, &passkey.name, &passkey.credential, *at)
                 .map(|_known| ()),
-            Forwarded::Audit { .. } | Forwarded::Ban { .. } => Ok(()),
+            Forwarded::Audit { .. } | Forwarded::Ban { .. } | Forwarded::Live { .. } => Ok(()),
         }
     }
 
@@ -373,6 +400,8 @@ impl Service {
             member.cluster.state.stepped_down = None;
             member.cluster.save_state()?;
             self.take_role()?;
+            self.wake_ddns();
+            self.wake_pull();
             let detail = format!(
                 "this server is the primary of term {}: {}",
                 term.number,
@@ -411,7 +440,7 @@ impl Service {
     }
 
     /// Makes this server, now a primary, record what waits in its outbox:
-    /// its own audit lines and the bans to count. Its sign-ins, the places
+    /// its own audit lines, the bans to count and the live events to stream. Its sign-ins, the places
     /// it recorded and the usage it counted are applied here already;
     /// the usage is written as the primary's.
     fn take_role(&mut self) -> Result<(), String> {
@@ -424,6 +453,7 @@ impl Service {
                 Forwarded::Audit { record } => self.audit.append(record)?,
                 Forwarded::Ban { address, at } => self.count_ban(address, *at)?,
                 Forwarded::Usage { .. } => self.quotas.dirty = true,
+                Forwarded::Live { event } => self.queue_event(event, None),
                 Forwarded::SignedIn { .. }
                 | Forwarded::Mistake { .. }
                 | Forwarded::Sighting { .. }
@@ -444,10 +474,16 @@ impl Service {
     pub fn failover_beat(&mut self, now: u64) -> Result<Option<Beat>, String> {
         self.check_handover(now)?;
         self.check_promotion(now)?;
+        let renewals = self.rotation_beat(now)?;
         let (Some(failover), Some(member)) = (self.failover.as_ref(), self.membership()) else {
             return Ok(None);
         };
         let cluster = &member.cluster;
+        let to = |other: &ClusterMember, request: PeerRequest| Exchange {
+            accept: cluster.accepted(other),
+            to: other.clone(),
+            request,
+        };
         let manifest = failover.places.manifest()?;
         let digest = replication::config_digest(&manifest)?;
         let term = cluster.state.term.clone();
@@ -459,9 +495,9 @@ impl Service {
             .iter()
             .filter(|other| other.name != own && !other.address.is_empty())
         {
-            exchanges.push(Exchange {
-                to: other.clone(),
-                request: PeerRequest::Status {
+            exchanges.push(to(
+                other,
+                PeerRequest::Status {
                     term: term.clone(),
                     digest: digest.clone(),
                     members: match primary {
@@ -469,7 +505,7 @@ impl Service {
                         false => Vec::new(),
                     },
                 },
-            });
+            ));
         }
         let witness = cluster
             .members
@@ -481,42 +517,39 @@ impl Service {
             if let (Some(handover), Some(witness)) = (&member.handing_over, &witness)
                 && handover.ready
             {
-                exchanges.push(Exchange {
-                    to: witness.clone(),
-                    request: PeerRequest::Grant {
+                exchanges.push(to(
+                    witness,
+                    PeerRequest::Grant {
                         term: term.number,
                         ask: Ask::Handover {
                             to: handover.to.clone(),
                             failback: handover.failback,
                         },
                     },
-                });
+                ));
             }
         } else if let Some(primary_member) = primary_member {
-            exchanges.push(Exchange {
-                to: primary_member.clone(),
-                request: self.pull_request(&manifest, &digest)?,
-            });
+            exchanges.push(to(&primary_member, self.pull_request(&manifest, &digest)?));
             let hands_over = member.primary_hands_over(now, failover.timings.beat());
             match member.promoting {
-                Some(_) if hands_over => exchanges.push(Exchange {
-                    to: primary_member,
-                    request: PeerRequest::HandOver { failback: false },
-                }),
+                Some(_) if hands_over => exchanges.push(to(
+                    &primary_member,
+                    PeerRequest::HandOver { failback: false },
+                )),
                 Some(_) => {
                     if let Some(witness) = &witness {
-                        exchanges.push(Exchange {
-                            to: witness.clone(),
-                            request: PeerRequest::Grant {
+                        exchanges.push(to(
+                            witness,
+                            PeerRequest::Grant {
                                 term: term.number,
                                 ask: Ask::Owner,
                             },
-                        });
+                        ));
                     }
                 }
                 None => {
                     if let Some(witness) = &witness
-                        && decide::asks_to_promote(
+                        && failover::asks_to_promote(
                             &cluster.members,
                             member.primary_heard,
                             failover.started,
@@ -524,30 +557,31 @@ impl Service {
                             &failover.timings,
                         )
                     {
-                        exchanges.push(Exchange {
-                            to: witness.clone(),
-                            request: PeerRequest::Grant {
+                        exchanges.push(to(
+                            witness,
+                            PeerRequest::Grant {
                                 term: term.number,
                                 ask: Ask::Automatic {
                                     digest: digest.clone(),
                                 },
                             },
-                        });
-                    } else if decide::asks_for_role_back(
+                        ));
+                    } else if failover::asks_for_role_back(
                         &term,
                         &own,
                         member.in_step_since,
                         now,
                         &failover.timings,
                     ) {
-                        exchanges.push(Exchange {
-                            to: primary_member,
-                            request: PeerRequest::HandOver { failback: true },
-                        });
+                        exchanges.push(to(
+                            &primary_member,
+                            PeerRequest::HandOver { failback: true },
+                        ));
                     }
                 }
             }
         }
+        exchanges.extend(renewals);
         Ok(Some(Beat {
             client: Arc::clone(&member.client),
             exchanges,
@@ -562,10 +596,12 @@ impl Service {
             return Err("this server is in no cluster".to_owned());
         };
         let codes = match manifest.get(replication::CODES) {
-            Some(held) if member.primary_codes.as_deref() != Some(held.digest.as_str()) => Some(
-                fs::read_to_string(&held.path)
-                    .map_err(|error| format!("{}: {error}", held.path.display()))?,
-            ),
+            Some(shared) if member.primary_codes.as_deref() != Some(shared.digest.as_str()) => {
+                Some(
+                    fs::read_to_string(&shared.path)
+                        .map_err(|error| format!("{}: {error}", shared.path.display()))?,
+                )
+            }
             Some(_) | None => None,
         };
         let outbox = match self.audit.outbox() {
@@ -582,6 +618,312 @@ impl Service {
             version: Some(peer::VERSION.to_owned()),
             image: Some(peer::image_version().to_owned()),
         })))
+    }
+
+    /// The primary's part each beat while the cluster's CA is replaced: it
+    /// takes its own steps as every member does, signing its own
+    /// certificate from the new CA; retires the old CA once every member
+    /// said it presents its certificate from the new one; ends the
+    /// replacement once every member said it took the new CA as the
+    /// cluster's; and gives the beat the request for each other member's
+    /// next step.
+    fn rotation_beat(&mut self, now: u64) -> Result<Vec<Exchange>, String> {
+        let Some(failover) = self.failover.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let certificates = failover.certificates.as_mut();
+        let Some(member) = failover.member.as_mut() else {
+            return Ok(Vec::new());
+        };
+        if !member.cluster.is_primary() || member.cluster.rotation.is_none() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = member
+            .cluster
+            .members
+            .iter()
+            .map(|other| other.name.clone())
+            .collect();
+        let named: Vec<&str> = names.iter().map(String::as_str).collect();
+        let own = member.cluster.state.name.clone();
+        member
+            .progress
+            .retain(|name, _said| named.contains(&name.as_str()));
+        let pruned = match member.cluster.rotation.as_mut() {
+            Some(rotation) => {
+                let before = rotation.issued.len();
+                rotation
+                    .issued
+                    .retain(|name, _issued| named.contains(&name.as_str()));
+                rotation.issued.len() != before
+            }
+            None => false,
+        };
+        if pruned {
+            member.cluster.save_rotation()?;
+        }
+        let Some(rotation) = member.cluster.rotation.clone() else {
+            return Ok(Vec::new());
+        };
+        let replacement = rotation.replacement();
+        let stage = rotation.stage(&named, &replacement.digest()?, &member.progress);
+        let certificate = rotation
+            .issued
+            .get(&own)
+            .map(|issued| issued.certificate.clone());
+        let renewed =
+            member
+                .cluster
+                .renew(&replacement, certificate.as_deref(), stage, certificates)?;
+        if renewed.changed {
+            member.refresh_tls()?;
+        }
+        member.progress.insert(
+            own.clone(),
+            Progress {
+                replacement_digest: renewed.replacement_digest,
+                switched: renewed.switched,
+                settled: renewed.settled,
+            },
+        );
+        if let Some(request) = renewed.request {
+            let issued = match sign_renewal(&member.cluster, certificates, &own, &request)? {
+                Ok(issued) => issued,
+                Err(reason) => {
+                    return Err(format!(
+                        "this server's request for a certificate from the new CA was refused: \
+                         {reason}"
+                    ));
+                }
+            };
+            if let Some(rotation) = member.cluster.rotation.as_mut() {
+                rotation.issued.insert(own.clone(), issued);
+            }
+            member.cluster.save_rotation()?;
+        }
+        let mut done = Vec::new();
+        if !rotation.retired && failover::all_switched(&named, &member.progress) {
+            member.cluster.retire_old_ca()?;
+            member.refresh_tls()?;
+            done.push((
+                "failover.ca.retire",
+                "every member presents its certificate from the new CA, so the new CA replaced \
+                 the old one",
+            ));
+        }
+        if rotation.retired && failover::all_settled(&named, &member.progress) {
+            member.cluster.rotation = None;
+            member.cluster.save_rotation()?;
+            member.progress.clear();
+            done.push((
+                "failover.ca.done",
+                "every member trusts only the new CA, so the replacement of the cluster's CA is \
+                 done",
+            ));
+        }
+        let mut exchanges = Vec::new();
+        if let Some(rotation) = &member.cluster.rotation {
+            let replacement = rotation.replacement();
+            let stage = rotation.stage(&named, &replacement.digest()?, &member.progress);
+            let term = member.cluster.state.term.clone();
+            for other in member
+                .cluster
+                .members
+                .iter()
+                .filter(|other| other.name != own && !other.address.is_empty())
+            {
+                exchanges.push(Exchange {
+                    accept: member.cluster.accepted(other),
+                    to: other.clone(),
+                    request: PeerRequest::Renew {
+                        term: term.clone(),
+                        replacement: replacement.clone(),
+                        certificate: rotation
+                            .issued
+                            .get(&other.name)
+                            .map(|issued| issued.certificate.clone()),
+                        stage,
+                    },
+                });
+            }
+        }
+        for (action, detail) in done {
+            self.audit
+                .record(now, &own, LOCAL, action, Outcome::Allowed, detail)?;
+        }
+        Ok(exchanges)
+    }
+
+    /// Takes the member `name`'s reply to the request for its next step
+    /// while the cluster's CA is replaced: where it said it stands, and its
+    /// request for a certificate from the new CA, which is signed.
+    fn take_renewing(
+        &mut self,
+        name: &str,
+        request: Option<String>,
+        said: Progress,
+    ) -> Result<(), String> {
+        let Some(failover) = self.failover.as_mut() else {
+            return Ok(());
+        };
+        let certificates = failover.certificates.as_mut();
+        let Some(member) = failover.member.as_mut() else {
+            return Ok(());
+        };
+        let retired = match &member.cluster.rotation {
+            Some(rotation) if member.cluster.is_primary() => rotation.retired,
+            Some(_) | None => return Ok(()),
+        };
+        member.progress.insert(name.to_owned(), said);
+        let Some(request) = request else {
+            return Ok(());
+        };
+        if retired {
+            return Err(
+                "it requested a certificate from the new CA after the new CA replaced the old one"
+                    .to_owned(),
+            );
+        }
+        let issued = match sign_renewal(&member.cluster, certificates, name, &request)? {
+            Ok(issued) => issued,
+            Err(reason) => {
+                return Err(format!(
+                    "its request for a certificate from the new CA was refused: {reason}"
+                ));
+            }
+        };
+        if let Some(rotation) = member.cluster.rotation.as_mut() {
+            rotation.issued.insert(name.to_owned(), issued);
+        }
+        member.cluster.save_rotation()
+    }
+
+    /// A member's reply to the primary's request for its next step while the
+    /// cluster's CA is replaced. Only the primary of the latest term this
+    /// server knows gets a reply.
+    fn serve_renew(
+        &mut self,
+        asker: &ClusterMember,
+        renew: Renew,
+        now: u64,
+    ) -> Result<Reply, String> {
+        self.follow_if_later(&renew.term, now)?;
+        let Some(failover) = self.failover.as_mut() else {
+            return Ok(refused("this server is in no cluster"));
+        };
+        let certificates = failover.certificates.as_mut();
+        let Some(member) = failover.member.as_mut() else {
+            return Ok(refused("this server is in no cluster"));
+        };
+        let term = &member.cluster.state.term;
+        if asker.name != term.primary {
+            return Ok(refused(&format!(
+                "{} is not the primary of term {}, the latest this server knows",
+                asker.name, term.number
+            )));
+        }
+        let renewed = member.cluster.renew(
+            &renew.replacement,
+            renew.certificate.as_deref(),
+            renew.stage,
+            certificates,
+        )?;
+        if renewed.changed {
+            member.refresh_tls()?;
+        }
+        Ok(Reply::Renewing {
+            request: renewed.request,
+            replacement_digest: renewed.replacement_digest,
+            switched: renewed.switched,
+            settled: renewed.settled,
+        })
+    }
+
+    /// Why an owner cannot replace the cluster's CA now; none when they
+    /// can: this server is the primary and takes changes, no replacement is
+    /// under way, and every other member replied within the last two beats
+    /// and, for a server, runs this server's version.
+    pub(super) fn cluster_ca_refusal(&self, now: u64) -> Option<String> {
+        let Some(failover) = self.failover.as_ref() else {
+            return Some("failover is off on this server".to_owned());
+        };
+        let Some(member) = failover.member.as_ref() else {
+            return Some("this server is in no cluster".to_owned());
+        };
+        if let Some(reason) = self.refusing_changes(now) {
+            return Some(reason);
+        }
+        if member.cluster.rotation.is_some() {
+            return Some("the failover CA is being replaced already".to_owned());
+        }
+        let own = &member.cluster.state.name;
+        let recent = 2 * failover.timings.beat();
+        let silent: Vec<&str> = member
+            .cluster
+            .members
+            .iter()
+            .filter(|other| other.name != *own)
+            .filter(|other| {
+                !member
+                    .heard
+                    .get(&other.name)
+                    .is_some_and(|at| now.saturating_sub(*at) <= recent)
+            })
+            .map(|other| other.name.as_str())
+            .collect();
+        if !silent.is_empty() {
+            return Some(format!(
+                "every member must be reachable, and {} did not reply in the last {recent} s",
+                silent.join(", ")
+            ));
+        }
+        if let Some(name) = member.other_versions.keys().next() {
+            return Some(format!(
+                "{name} runs another version; run the same version on every server first"
+            ));
+        }
+        None
+    }
+
+    /// Starts replacing the cluster's CA, at an owner's word, on the
+    /// primary: the new CA is made on FAILOVER_KEY_TYPE's kind, the join
+    /// tokens not used yet are canceled, and each beat takes every member
+    /// through the replacement.
+    pub(super) fn replace_cluster_ca(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        now: u64,
+    ) -> Result<Response, String> {
+        let action = "failover.ca.replace";
+        let session = match self.failover_owner(token, csrf, action, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        let outcome = match self.cluster_ca_refusal(now) {
+            Some(reason) => Err(format!("the failover CA cannot be replaced now: {reason}")),
+            None => {
+                let Some(failover) = self.failover.as_mut() else {
+                    return Err("failover is off on this server".to_owned());
+                };
+                let (ca, ca_key) = failover.certificates.authority()?;
+                let Some(member) = failover.member.as_mut() else {
+                    return Err("this server is in no cluster".to_owned());
+                };
+                member
+                    .cluster
+                    .start_rotation(ca, &ca_key, &session.admin, now)?;
+                member.progress.clear();
+                member.refresh_tls()?;
+                Ok(
+                    "started replacing the failover CA; each member takes a certificate from the \
+                    new CA, and the old CA is retired once every member presents its new one; \
+                    join tokens not used yet were canceled"
+                        .to_owned(),
+                )
+            }
+        };
+        self.audited(&session, action, outcome, now)
     }
 
     /// Ends a handover that has not come to a close within the promotion
@@ -625,7 +967,7 @@ impl Service {
         Ok(())
     }
 
-    /// Gives up an owner's promotion that has not come to a close within the
+    /// Cancels an owner's promotion that has not come to a close within the
     /// promotion delay, and in a cluster without a witness promotes this
     /// server itself when its primary does not reply or runs another
     /// version, which cannot hand the role over.
@@ -679,9 +1021,9 @@ impl Service {
     /// taken; the failures come back together.
     pub fn failover_heard(&mut self, heard: Vec<Heard>, now: u64) -> Result<(), String> {
         let mut failures = Vec::new();
-        for Heard { exchange, answer } in heard {
+        for Heard { exchange, reply } in heard {
             let name = exchange.to.name.clone();
-            let outcome = match answer {
+            let outcome = match reply {
                 Err(problem)
                     if matches!(exchange.request, PeerRequest::Pull(_))
                         && problem.ends_with(peer::SENT_NOTHING) =>
@@ -691,12 +1033,21 @@ impl Service {
                     }
                     Err(peer::older_primary_words(&name))
                 }
+                Err(problem)
+                    if matches!(exchange.request, PeerRequest::Renew { .. })
+                        && problem.ends_with(peer::SENT_NOTHING) =>
+                {
+                    Err(format!(
+                        "{name} runs an older version, which cannot take a certificate from the \
+                         new failover CA: upgrade {name}"
+                    ))
+                }
                 Err(problem) => Err(problem),
-                Ok(answer) => {
+                Ok(reply) => {
                     if let Some(member) = self.membership_mut() {
                         member.heard.insert(name.clone(), now);
                     }
-                    self.take_answer(&exchange, answer, now)
+                    self.take_reply(&exchange, reply, now)
                 }
             };
             if let Some(member) = self.membership_mut() {
@@ -715,9 +1066,9 @@ impl Service {
         }
     }
 
-    fn take_answer(&mut self, exchange: &Exchange, answer: Answer, now: u64) -> Result<(), String> {
-        match answer {
-            Answer::Status {
+    fn take_reply(&mut self, exchange: &Exchange, reply: Reply, now: u64) -> Result<(), String> {
+        match reply {
+            Reply::Status {
                 term,
                 primary_silent,
             } => {
@@ -728,13 +1079,27 @@ impl Service {
                 }
                 self.follow_if_later(&term, now)
             }
-            Answer::Changes(changes) => self.take_changes(*changes, now),
-            Answer::NotPrimary { term } | Answer::Granted { term } => {
+            Reply::Changes(changes) => self.take_changes(*changes, now),
+            Reply::NotPrimary { term } | Reply::Granted { term } => {
                 self.follow_if_later(&term, now)
             }
-            Answer::HandingOver => Ok(()),
-            Answer::Refused { reason } => Err(reason),
-            Answer::OtherVersion { version, image } => {
+            Reply::HandingOver => Ok(()),
+            Reply::Renewing {
+                request,
+                replacement_digest,
+                switched,
+                settled,
+            } => self.take_renewing(
+                &exchange.to.name,
+                request,
+                Progress {
+                    replacement_digest,
+                    switched,
+                    settled,
+                },
+            ),
+            Reply::Refused { reason } => Err(reason),
+            Reply::OtherVersion { version, image } => {
                 if let Some(member) = self.membership_mut() {
                     member.primary_runs_other_version(now);
                 }
@@ -746,7 +1111,7 @@ impl Service {
                     },
                 ))
             }
-            Answer::Joined { .. } => Err("a member replied as it replies to a join".to_owned()),
+            Reply::Joined { .. } => Err("a member replied as it replies to a join".to_owned()),
         }
     }
 
@@ -872,6 +1237,61 @@ impl Service {
                 Err(error) => failures.push(error),
             }
         }
+        if has(replication::WEB_APPS) {
+            match crate::webapps::WebApps::open(&data_dir.join(crate::webapps::FILE)) {
+                Ok(apps) => self.web_apps = apps,
+                Err(error) => failures.push(error),
+            }
+        }
+        if has(replication::IDENTITY_PROVIDERS) {
+            match crate::identities::Providers::open(&data_dir.join(crate::identities::FILE)) {
+                Ok(providers) => {
+                    self.identity_providers = providers;
+                    self.provider_cache.clear();
+                }
+                Err(error) => failures.push(error),
+            }
+        }
+        if has(replication::SSH_HOSTS) {
+            match crate::sshhosts::SshHosts::open(&data_dir.join(crate::sshhosts::FILE)) {
+                Ok(hosts) => self.ssh_hosts = hosts,
+                Err(error) => failures.push(error),
+            }
+        }
+        if has(replication::SSH_KNOWN_HOSTS) {
+            match crate::sshhosts::KnownHosts::open(&data_dir.join(crate::sshhosts::KNOWN_FILE)) {
+                Ok(known) => self.known_hosts = known,
+                Err(error) => failures.push(error),
+            }
+        }
+        if has(replication::VNC_DESKTOPS) {
+            match crate::vncdesktops::VncDesktops::open(&data_dir.join(crate::vncdesktops::FILE)) {
+                Ok(desktops) => self.vnc_desktops = desktops,
+                Err(error) => failures.push(error),
+            }
+        }
+        if has(replication::VNC_KNOWN_KEYS) {
+            match crate::vncdesktops::DesktopKeys::open(
+                &data_dir.join(crate::vncdesktops::KNOWN_FILE),
+            ) {
+                Ok(keys) => self.desktop_keys = keys,
+                Err(error) => failures.push(error),
+            }
+        }
+        if has(replication::RDP_DESKTOPS) {
+            match crate::rdpdesktops::RdpDesktops::open(&data_dir.join(crate::rdpdesktops::FILE)) {
+                Ok(desktops) => self.rdp_desktops = desktops,
+                Err(error) => failures.push(error),
+            }
+        }
+        if has(replication::RDP_KNOWN_CERTIFICATES) {
+            match crate::rdpdesktops::DesktopCertificates::open(
+                &data_dir.join(crate::rdpdesktops::KNOWN_FILE),
+            ) {
+                Ok(certificates) => self.desktop_certificates = certificates,
+                Err(error) => failures.push(error),
+            }
+        }
         if has(replication::ADMINS)
             || has(replication::LEARNED)
             || has(replication::USAGE)
@@ -889,7 +1309,9 @@ impl Service {
                     Forwarded::Sighting { .. } => has(replication::LEARNED),
                     Forwarded::Usage { .. } => has(replication::USAGE),
                     Forwarded::PortalPasskey { .. } => has(replication::PROFILES),
-                    Forwarded::Audit { .. } | Forwarded::Ban { .. } => false,
+                    Forwarded::Audit { .. } | Forwarded::Ban { .. } | Forwarded::Live { .. } => {
+                        false
+                    }
                 };
                 if again && let Err(error) = self.replay(&entry.event) {
                     failures.push(error);
@@ -939,15 +1361,31 @@ impl Service {
         if has("geoip/maxmind.conf") {
             self.countries.maxmind.reread = true;
         }
+        if has(crate::replication::SCIM_DIRECTORIES)
+            && let Err(error) = self.scim.reload()
+        {
+            failures.push(error);
+        }
+        if has(crate::replication::LOG_DESTINATIONS)
+            && let Err(error) = self.reload_streaming()
+        {
+            failures.push(error);
+        }
+        if has(crate::replication::API_TOKENS)
+            && let Err(error) = self.api_tokens.reload()
+        {
+            failures.push(error);
+        }
         if (has("panel/country-rules.json") || has("geoip/maxmind.conf"))
             && let Err(error) = self.reload_countries()
         {
             failures.push(format!("the country rules could not be loaded: {error}"));
         }
-        if has("panel/alerts.json")
-            && let Err(error) = self.alerts.reread()
-        {
-            failures.push(error);
+        if has("panel/alerts.json") {
+            match self.alerts.reread() {
+                Ok(()) => self.want_audit_events(),
+                Err(error) => failures.push(error),
+            }
         }
         if has("panel/settings.env")
             && let Err(error) = self.apply_settings()
@@ -958,6 +1396,15 @@ impl Service {
             && let Err(error) = self.control.reload()
         {
             failures.push(format!("ocserv did not reload the certificates: {error}"));
+        }
+        if has("certs/ca.pem")
+            && let Some(files) = self.image_ca()
+            && let Some(panel) = self.panel_issued()
+            && let Err(error) = crate::clock::now().and_then(|now| files.renew(&panel, now))
+        {
+            failures.push(format!(
+                "the panel's certificate could not be issued from the image's new CA: {error}"
+            ));
         }
         if has("panel/failover/members.json")
             && let Some(member) = self.membership_mut()
@@ -972,6 +1419,15 @@ impl Service {
                 Ok(taken) => member.taken = taken,
                 Err(error) => failures.push(error),
             }
+        }
+        if (has("panel/failover/rotation.json") || has("panel/failover/ca.pem"))
+            && let Some(member) = self.membership_mut()
+            && let Err(error) = member
+                .cluster
+                .reread_rotation()
+                .and_then(|()| member.refresh_tls())
+        {
+            failures.push(error);
         }
         match failures.is_empty() {
             true => Ok(()),
@@ -1018,29 +1474,29 @@ impl Service {
     /// certificate has `fingerprint`, or, on a connection without one, from
     /// a server joining from `from`. A failure is sent as a refusal and
     /// written to standard error.
-    pub fn failover_answer(
+    pub fn failover_reply(
         &mut self,
         fingerprint: Option<&str>,
         from: IpAddr,
         request: PeerRequest,
         now: u64,
-    ) -> Answer {
-        match self.answer_member(fingerprint, from, request, now) {
-            Ok(answer) => answer,
+    ) -> Reply {
+        match self.reply_to_member(fingerprint, from, request, now) {
+            Ok(reply) => reply,
             Err(error) => {
-                eprintln!("ocpanel helper: a failover request failed: {error}");
-                Answer::Refused { reason: error }
+                crate::console::log_warn!("failover", "a failover request failed: {error}");
+                Reply::Refused { reason: error }
             }
         }
     }
 
-    fn answer_member(
+    fn reply_to_member(
         &mut self,
         fingerprint: Option<&str>,
         from: IpAddr,
         request: PeerRequest,
         now: u64,
-    ) -> Result<Answer, String> {
+    ) -> Result<Reply, String> {
         let Some(member) = self.membership() else {
             return Ok(refused("this server is in no cluster"));
         };
@@ -1073,7 +1529,8 @@ impl Service {
                 PeerRequest::Status { .. }
                 | PeerRequest::Pull(_)
                 | PeerRequest::Grant { .. }
-                | PeerRequest::HandOver { .. } => {
+                | PeerRequest::HandOver { .. }
+                | PeerRequest::Renew { .. } => {
                     Ok(refused("only a join comes without a member's certificate"))
                 }
             };
@@ -1091,13 +1548,28 @@ impl Service {
                     Some(member) => member.cluster.state.term.clone(),
                     None => return Ok(refused("this server is in no cluster")),
                 };
-                Ok(Answer::Status {
+                Ok(Reply::Status {
                     term,
                     primary_silent: None,
                 })
             }
             PeerRequest::Pull(pull) => self.serve_pull(&asker, *pull, now),
             PeerRequest::HandOver { failback } => self.serve_handover(&asker, failback, now),
+            PeerRequest::Renew {
+                term,
+                replacement,
+                certificate,
+                stage,
+            } => self.serve_renew(
+                &asker,
+                Renew {
+                    term,
+                    replacement,
+                    certificate,
+                    stage,
+                },
+                now,
+            ),
             PeerRequest::Grant { .. } => Ok(refused("this server is not the witness")),
             PeerRequest::Join { .. } => Ok(refused("a member joins once")),
         }
@@ -1105,18 +1577,13 @@ impl Service {
 
     /// A primary's reply to a replica's pull: what it forwarded is taken,
     /// with the codes it used, and the changes it is missing go back.
-    fn serve_pull(
-        &mut self,
-        asker: &ClusterMember,
-        pull: Pull,
-        now: u64,
-    ) -> Result<Answer, String> {
+    fn serve_pull(&mut self, asker: &ClusterMember, pull: Pull, now: u64) -> Result<Reply, String> {
         self.follow_if_later(&pull.term, now)?;
         let (Some(failover), Some(member)) = (self.failover.as_ref(), self.membership()) else {
             return Ok(refused("this server is in no cluster"));
         };
         if !member.cluster.is_primary() {
-            return Ok(Answer::NotPrimary {
+            return Ok(Reply::NotPrimary {
                 term: member.cluster.state.term.clone(),
             });
         }
@@ -1132,7 +1599,7 @@ impl Service {
                     .insert(asker.name.clone(), versions.clone());
             }
             return Ok(match versions {
-                Some(_) => Answer::other_version(),
+                Some(_) => Reply::other_version(),
                 None => refused(&older_replica_reason()),
             });
         }
@@ -1172,7 +1639,7 @@ impl Service {
             }
             Some(_) | None => false,
         };
-        Ok(Answer::Changes(Box::new(Changes {
+        Ok(Reply::Changes(Box::new(Changes {
             term: member.cluster.state.term.clone(),
             changes: replication::changes(&manifest, &pull.have)?,
             log: replication::log_change(&places.log_path(), &pull.log)?,
@@ -1180,7 +1647,7 @@ impl Service {
             digest,
             codes: manifest
                 .get(replication::CODES)
-                .map(|held| held.digest.clone()),
+                .map(|shared| shared.digest.clone()),
             handing_over,
         })))
     }
@@ -1194,7 +1661,7 @@ impl Service {
         asker: &ClusterMember,
         failback: bool,
         now: u64,
-    ) -> Result<Answer, String> {
+    ) -> Result<Reply, String> {
         let Some(timings) = self.failover.as_ref().map(|failover| failover.timings) else {
             return Ok(refused("this server is in no cluster"));
         };
@@ -1202,7 +1669,7 @@ impl Service {
             return Ok(refused("this server is in no cluster"));
         };
         if !member.cluster.is_primary() {
-            return Ok(Answer::NotPrimary {
+            return Ok(Reply::NotPrimary {
                 term: member.cluster.state.term.clone(),
             });
         }
@@ -1220,7 +1687,7 @@ impl Service {
         }
         if let Some(handover) = &member.handing_over {
             return Ok(match handover.to == asker.name {
-                true => Answer::HandingOver,
+                true => Reply::HandingOver,
                 false => refused(&format!(
                     "the role is being handed to {} already",
                     handover.to
@@ -1253,14 +1720,22 @@ impl Service {
             Outcome::Allowed,
             &detail,
         )?;
-        Ok(Answer::HandingOver)
+        Ok(Reply::HandingOver)
     }
 
     /// A primary's reply to a join: a token an owner made is spent, the new
     /// member's certificate signed, and the member added.
-    fn serve_join(&mut self, from: IpAddr, join: Join, now: u64) -> Result<Answer, String> {
+    fn serve_join(&mut self, from: IpAddr, join: Join, now: u64) -> Result<Reply, String> {
         if let Some(reason) = self.refusing_changes(now) {
             return Ok(refused(&reason));
+        }
+        if self
+            .membership()
+            .is_some_and(|member| member.cluster.rotation.is_some())
+        {
+            return Ok(refused(
+                "the failover CA is being replaced; join once that is done",
+            ));
         }
         if join.kind == Kind::Server
             && join
@@ -1270,7 +1745,7 @@ impl Service {
                 != Some(peer::VERSION)
         {
             return Ok(match join.versions {
-                Some(_) => Answer::other_version(),
+                Some(_) => Reply::other_version(),
                 None => refused(&format!(
                     "this primary runs {}, newer than this server's image, so it cannot join: \
                      upgrade this server",
@@ -1343,7 +1818,7 @@ impl Service {
             joined: now,
         });
         member.cluster.save_members()?;
-        let answer = Answer::Joined {
+        let reply = Reply::Joined {
             certificate,
             ca,
             members: member.cluster.members.clone(),
@@ -1364,7 +1839,7 @@ impl Service {
                 join.name, token.by
             ),
         )?;
-        Ok(answer)
+        Ok(reply)
     }
 
     /// The session of an owner changing failover; otherwise the refusal to
@@ -1403,7 +1878,7 @@ impl Service {
         })
     }
 
-    fn cluster_view(
+    pub(super) fn cluster_view(
         &self,
         member: &Membership,
         timings: &Timings,
@@ -1469,6 +1944,23 @@ impl Service {
             members,
             tokens,
             kept: kept_folders(&cluster.dir().join("kept"))?,
+            rotation: rotation_view(member),
+        })
+    }
+
+    /// The failover CA as the Keys and certificates page shows it, on a
+    /// server in a cluster.
+    pub(super) fn failover_ca_view(&self) -> Option<FailoverCaView> {
+        let failover = self.failover.as_ref()?;
+        let member = failover.member.as_ref()?;
+        let kind = failover.certificates.kind();
+        Some(FailoverCaView {
+            primary: member.cluster.is_primary(),
+            key: Graded {
+                label: kind.label().to_owned(),
+                standing: pki::KeyKind::from(kind).standing(),
+            },
+            replacing: rotation_view(member).map(|view| view.summary),
         })
     }
 
@@ -1494,6 +1986,16 @@ impl Service {
             });
         };
         let lifetime = failover.timings.token_lifetime;
+        if failover
+            .member
+            .as_ref()
+            .is_some_and(|member| member.cluster.rotation.is_some())
+        {
+            return Ok(Response::Invalid {
+                message: "the failover CA is being replaced; make a join token once that is done"
+                    .to_owned(),
+            });
+        }
         if failover.member.is_none() {
             let address = match &failover.host {
                 Some(host) => peer::address_of(host, failover.port),
@@ -1640,10 +2142,10 @@ impl Service {
         self.audited(&session, action, outcome, now)
     }
 
-    /// This server's failover certificate and key and the cluster's CA,
-    /// once it is in a cluster.
-    pub fn failover_identity(&self) -> Option<Result<peer::Identity, String>> {
-        self.membership().map(|member| member.cluster.identity())
+    /// The settings this server replies to the other members with on its
+    /// failover port, once it is in a cluster.
+    pub fn failover_listener(&self) -> Option<Arc<ServerConfig>> {
+        self.membership().map(|member| Arc::clone(&member.listener))
     }
 
     /// This server's role in its cluster's state, as the Failover page
@@ -1680,8 +2182,96 @@ struct Join {
     versions: Option<Versions>,
 }
 
-fn refused(reason: &str) -> Answer {
-    Answer::Refused {
+/// The replacement of the cluster's CA under way in `member`'s cluster, as
+/// the pages show it; none when there is none. Only the primary knows where
+/// each member stands.
+fn rotation_view(member: &Membership) -> Option<RotationView> {
+    let cluster = &member.cluster;
+    let rotation = cluster.rotation.as_ref()?;
+    let (by, started) = (rotation.by.clone(), rotation.started);
+    if !cluster.is_primary() {
+        return Some(RotationView {
+            by,
+            started,
+            summary: format!(
+                "The primary, {}, is replacing it.",
+                cluster.state.term.primary
+            ),
+            members: Vec::new(),
+        });
+    }
+    let said = |name: &str| member.progress.get(name);
+    let total = cluster.members.len();
+    let count = |reached: fn(&Progress) -> bool| {
+        cluster
+            .members
+            .iter()
+            .filter(|other| said(&other.name).is_some_and(reached))
+            .count()
+    };
+    let summary = match rotation.retired {
+        false => format!(
+            "{} of {total} members present a certificate from the new CA.",
+            count(|progress| progress.switched)
+        ),
+        true => format!(
+            "The new CA replaced the old one. {} of {total} members trust only the new CA.",
+            count(|progress| progress.settled)
+        ),
+    };
+    let members = cluster
+        .members
+        .iter()
+        .map(|other| {
+            let words = match said(&other.name) {
+                Some(progress) if progress.settled => "Trusts only the new CA",
+                Some(progress) if progress.switched => "Presents its certificate from the new CA",
+                Some(_) | None if rotation.issued.contains_key(&other.name) => {
+                    "Has a certificate from the new CA"
+                }
+                Some(_) | None => "Waits for a certificate from the new CA",
+            };
+            (other.name.clone(), words.to_owned())
+        })
+        .collect();
+    Some(RotationView {
+        by,
+        started,
+        summary,
+        members,
+    })
+}
+
+/// The primary's request for a member's next step while the cluster's CA is
+/// replaced, as the request contains it.
+struct Renew {
+    term: Term,
+    replacement: Replacement,
+    certificate: Option<String>,
+    stage: Stage,
+}
+
+/// Signs `request`, the member `name`'s, with the new CA of the replacement
+/// `cluster` records: the certificate and its fingerprint, or why the
+/// request was refused.
+fn sign_renewal(
+    cluster: &Cluster,
+    certificates: &mut dyn Certificates,
+    name: &str,
+    request: &str,
+) -> Result<Result<Issued, String>, String> {
+    let (ca, ca_key) = cluster.next_authority()?;
+    match certificates.sign(&ca, &ca_key, name, request)? {
+        Ok(certificate) => Ok(Ok(Issued {
+            fingerprint: peer::fingerprint_of(&certificate)?,
+            certificate,
+        })),
+        Err(reason) => Ok(Err(reason)),
+    }
+}
+
+fn refused(reason: &str) -> Reply {
+    Reply::Refused {
         reason: reason.to_owned(),
     }
 }

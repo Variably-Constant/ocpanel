@@ -102,6 +102,14 @@ impl Service {
         for (time, text) in texts {
             self.alerts
                 .raise(time, Topic::Intrusions, &text, &|_admin| true, &owner);
+            notify(
+                store,
+                &mut self.notifications,
+                time,
+                Topic::Intrusions,
+                &text,
+                &|_admin| true,
+            )?;
         }
         Ok(())
     }
@@ -147,7 +155,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let outcome = if matches!(self.role_of(&session)?, Role::Owner) {
             match self.alerted_signature(sid) {
                 Some(signature) => {
                     let mut mutes = Mutes::open(&self.intrusions.mutes)?;
@@ -185,7 +193,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let outcome = if matches!(self.role_of(&session)?, Role::Owner) {
             match Mutes::open(&self.intrusions.mutes)?.unmute(sid)? {
                 Some(muted) => Ok(format!("unmuted signature {sid}, {}", muted.signature)),
                 None => Err(format!("signature {sid} is not muted")),

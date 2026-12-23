@@ -41,30 +41,99 @@ pub const PROFILES: &str = "panel/vpn-users.json";
 /// The setup links sent and not yet used, by their name in a manifest.
 pub const SETUP_LINKS: &str = "panel/setup-links.json";
 
+/// The web apps the user portal opens, by their name in a manifest.
+pub const WEB_APPS: &str = "panel/web-apps.json";
+
+/// The directory of the images admins upload for the portal's apps, by its
+/// name in a manifest; each image is a name below it.
+pub const APP_IMAGES: &str = "panel/app-images";
+
+/// The SSH hosts the user portal opens terminals to, by their name in a
+/// manifest.
+pub const SSH_HOSTS: &str = "panel/ssh-hosts.json";
+
+/// The SSH host keys VPN users accepted, by their name in a manifest.
+pub const SSH_KNOWN_HOSTS: &str = "panel/ssh-known-hosts.json";
+
+/// The VNC desktops the user portal opens, by their name in a manifest.
+pub const VNC_DESKTOPS: &str = "panel/vnc-desktops.json";
+
+/// The VNC desktop keys VPN users accepted, by their name in a manifest.
+pub const VNC_KNOWN_KEYS: &str = "panel/vnc-known-keys.json";
+
+/// The RDP desktops the user portal opens, by their name in a manifest.
+pub const RDP_DESKTOPS: &str = "panel/rdp-desktops.json";
+
+/// The RDP desktop certificates VPN users accepted, by their name in a
+/// manifest.
+pub const RDP_KNOWN_CERTIFICATES: &str = "panel/rdp-known-certificates.json";
+
+/// The apps the user portal signs users in to, by their name in a manifest.
+pub const OIDC_CLIENTS: &str = "panel/oidc-clients.json";
+
+/// The keys the user portal signs its OpenID Connect tokens with, by their
+/// name in a manifest.
+pub const OIDC_SIGNING_KEYS: &str = "panel/oidc-signing-keys.json";
+
+/// Each VPN user's subject identifier for the apps, by their name in a
+/// manifest.
+pub const OIDC_SUBJECTS: &str = "panel/oidc-subjects.json";
+
+/// The identity providers admins sign in through, and who may use the
+/// password form, by their name in a manifest.
+pub const IDENTITY_PROVIDERS: &str = "panel/identity_providers.json";
+
+/// The SCIM directories and what they pushed, by their name in a manifest.
+pub const SCIM_DIRECTORIES: &str = "panel/scim-directories.json";
+
+/// The log streaming destinations, by their name in a manifest. Their
+/// queues stay with the server that keeps them.
+pub const LOG_DESTINATIONS: &str = "panel/siem-destinations.json";
+
+/// The REST API's tokens, by their name in a manifest.
+pub const API_TOKENS: &str = "panel/api-tokens.json";
+
 /// The shared files at fixed places under CONFIG_DIR that the primary's
 /// copy replaces.
 const FIXED: &[&str] = &[
+    "camouflage-secret",
     "geoip/maxmind.conf",
     ADMINS,
     "panel/alerts.json",
+    API_TOKENS,
     "panel/blocklist.json",
     "panel/client-certificates.json",
     "panel/country-rules.json",
     "panel/failover/ca-key.pem",
+    "panel/failover/ca-next-key.pem",
     "panel/failover/ca.pem",
     "panel/failover/members.json",
+    "panel/failover/rotation.json",
     "panel/failover/taken.json",
     "panel/firewall-policy.json",
+    IDENTITY_PROVIDERS,
     "panel/ids-mutes.json",
     "panel/location-checks.json",
     LEARNED,
     "panel/metrics-tokens.json",
+    OIDC_CLIENTS,
+    OIDC_SIGNING_KEYS,
+    OIDC_SUBJECTS,
     "panel/quotas.json",
+    RDP_DESKTOPS,
+    SCIM_DIRECTORIES,
+    RDP_KNOWN_CERTIFICATES,
     "panel/settings.env",
+    LOG_DESTINATIONS,
     "panel/site-rules.json",
+    SSH_HOSTS,
+    SSH_KNOWN_HOSTS,
     USAGE,
+    VNC_DESKTOPS,
+    VNC_KNOWN_KEYS,
     PROFILES,
     SETUP_LINKS,
+    WEB_APPS,
 ];
 
 /// The directories under CONFIG_DIR whose every file is shared.
@@ -95,18 +164,25 @@ pub enum Kind {
 }
 
 /// Where this server keeps the shared files: CONFIG_DIR, the panel's data
-/// directory, where the names under `panel/` are, and the VPN users' files.
+/// directory, where the names under `panel/` are, the VPN users' files, and
+/// the per-user and per-group directories ocserv reads.
 #[derive(Debug, Clone)]
 pub struct Places {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub passwd_file: PathBuf,
     pub otp_file: PathBuf,
+    /// Where the names under `config-per-user/` and `config-per-group/` are:
+    /// CONFIG_DIR's own in the image, and on a plain host the directories
+    /// ocserv.conf's config-per-user and config-per-group options name; none
+    /// for one it names no directory for.
+    pub users_dir: Option<PathBuf>,
+    pub groups_dir: Option<PathBuf>,
 }
 
 /// One shared file as this server has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Held {
+pub struct SharedFile {
     pub kind: Kind,
     pub path: PathBuf,
     pub mode: u32,
@@ -115,13 +191,53 @@ pub struct Held {
 }
 
 /// Every shared file a server has, by name.
-pub type Manifest = std::collections::BTreeMap<String, Held>;
+pub type Manifest = std::collections::BTreeMap<String, SharedFile>;
 
 /// The digest of each shared file a server has, by name: what a replica
 /// tells its primary it has.
 pub type Have = std::collections::BTreeMap<String, String>;
 
 impl Places {
+    /// The places with the per-user and per-group directories under
+    /// `config_dir`, where the image keeps them.
+    pub fn in_config_dir(
+        config_dir: PathBuf,
+        data_dir: PathBuf,
+        passwd_file: PathBuf,
+        otp_file: PathBuf,
+    ) -> Places {
+        Places {
+            users_dir: Some(config_dir.join("config-per-user")),
+            groups_dir: Some(config_dir.join("config-per-group")),
+            config_dir,
+            data_dir,
+            passwd_file,
+            otp_file,
+        }
+    }
+
+    /// These places with the per-user and per-group directories the
+    /// ocserv.conf at `ocserv_config` names, as a plain host keeps them.
+    pub fn on_host(self, ocserv_config: &Path) -> Result<Places, String> {
+        let config = crate::serverconf::ServerConfig::read(ocserv_config)?;
+        let directories = crate::overrides::Directories::of(&config);
+        Ok(Places {
+            users_dir: directories.users,
+            groups_dir: directories.groups,
+            ..self
+        })
+    }
+
+    /// Where the shared directory `directory` is here; none for a per-user
+    /// or per-group directory ocserv.conf names none for.
+    fn shared_dir(&self, directory: &str) -> Option<PathBuf> {
+        match directory {
+            "config-per-user" => self.users_dir.clone(),
+            "config-per-group" => self.groups_dir.clone(),
+            other => Some(self.config_dir.join(other)),
+        }
+    }
+
     /// Where the shared file `name` lives here and how it is kept in step.
     /// A name outside the shared files is refused, so no reply can make a
     /// replica write anywhere else.
@@ -135,18 +251,25 @@ impl Places {
         if name == LOG {
             return Ok((self.under(name), Kind::Log));
         }
-        if FIXED.contains(&name) {
+        if FIXED.contains(&name) || app_image(name).is_some() {
             return Ok((self.under(name), Kind::Whole));
         }
-        let in_directory = name.split_once('/').is_some_and(|(directory, rest)| {
-            DIRECTORIES.contains(&directory) && is_plain_relative(rest)
-        });
-        match in_directory {
-            true => Ok((self.under(name), Kind::Whole)),
-            false => Err(format!(
-                "'{name}' is not a file the servers of a cluster share"
-            )),
+        if let Some((directory, rest)) = name.split_once('/')
+            && DIRECTORIES.contains(&directory)
+            && is_plain_relative(rest)
+        {
+            let Some(base) = self.shared_dir(directory) else {
+                return Err(format!(
+                    "ocserv.conf names no {directory} directory on this server, so it cannot \
+                     take {name}"
+                ));
+            };
+            let path = rest.split('/').fold(base, |path, part| path.join(part));
+            return Ok((path, Kind::Whole));
         }
+        Err(format!(
+            "'{name}' is not a file the servers of a cluster share"
+        ))
     }
 
     fn under(&self, name: &str) -> PathBuf {
@@ -169,16 +292,21 @@ impl Places {
         let mut names = vec![PASSWD.to_owned(), CODES.to_owned()];
         names.extend(FIXED.iter().map(|name| (*name).to_owned()));
         for directory in DIRECTORIES {
-            walk(&self.config_dir.join(directory), directory, &mut names)?;
+            if let Some(dir) = self.shared_dir(directory) {
+                walk(&dir, directory, &mut names)?;
+            }
         }
+        let mut images = Vec::new();
+        walk(&self.under(APP_IMAGES), APP_IMAGES, &mut images)?;
+        names.extend(images.into_iter().filter(|name| app_image(name).is_some()));
         let mut manifest = Manifest::new();
         for name in names {
             let (path, kind) = self.locate(&name)?;
-            if let Some((mode, bytes)) = read_held(&path)? {
+            if let Some((mode, bytes)) = read_present(&path)? {
                 let digest = file_digest(mode, &bytes);
                 manifest.insert(
                     name,
-                    Held {
+                    SharedFile {
                         kind,
                         path,
                         mode,
@@ -189,6 +317,13 @@ impl Places {
         }
         Ok(manifest)
     }
+}
+
+/// The image file `name` names under APP_IMAGES, when it is one of the
+/// names an uploaded image is kept under.
+fn app_image(name: &str) -> Option<&str> {
+    let file = name.strip_prefix(APP_IMAGES)?.strip_prefix('/')?;
+    crate::applook::image_format(file).map(|_| file)
 }
 
 /// Whether `text` is a relative path of plain names: none empty, `.` or
@@ -241,7 +376,7 @@ fn walk(dir: &Path, prefix: &str, names: &mut Vec<String>) -> Result<(), String>
 }
 
 /// The mode and bytes of the file at `path`; none when there is none.
-fn read_held(path: &Path) -> Result<Option<(u32, Vec<u8>)>, String> {
+fn read_present(path: &Path) -> Result<Option<(u32, Vec<u8>)>, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -298,7 +433,7 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> {
 pub fn have(manifest: &Manifest) -> Have {
     manifest
         .iter()
-        .map(|(name, held)| (name.clone(), held.digest.clone()))
+        .map(|(name, shared)| (name.clone(), shared.digest.clone()))
         .collect()
 }
 
@@ -308,16 +443,16 @@ pub fn have(manifest: &Manifest) -> Have {
 /// rewrite in it and admins.json without its sign-in fields.
 pub fn config_digest(manifest: &Manifest) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    for (name, held) in manifest {
+    for (name, shared) in manifest {
         if name == LOG || name == LEARNED {
             continue;
         }
         let digest = if name == CODES {
-            hex_digest(otpfile::fixed_view(&read_text(&held.path)?).as_bytes())
+            hex_digest(otpfile::fixed_view(&read_text(&shared.path)?).as_bytes())
         } else if name == ADMINS {
-            hex_digest(&store::config_view(&read(&held.path)?)?)
+            hex_digest(&store::config_view(&read(&shared.path)?)?)
         } else {
-            held.digest.clone()
+            shared.digest.clone()
         };
         hasher.update(name.as_bytes());
         hasher.update([0]);
@@ -350,15 +485,15 @@ pub struct Body {
 /// [`log_change`].
 pub fn changes(ours: &Manifest, have: &Have) -> Result<Vec<Change>, String> {
     let mut changes = Vec::new();
-    for (name, held) in ours {
-        if held.kind == Kind::Log || have.get(name) == Some(&held.digest) {
+    for (name, shared) in ours {
+        if shared.kind == Kind::Log || have.get(name) == Some(&shared.digest) {
             continue;
         }
         changes.push(Change {
             name: name.clone(),
             file: Some(Body {
-                mode: held.mode,
-                bytes: BASE64.encode(&read(&held.path)?),
+                mode: shared.mode,
+                bytes: BASE64.encode(&read(&shared.path)?),
             }),
         });
     }
@@ -417,7 +552,7 @@ fn keep_path(keep: &Path, name: &str) -> PathBuf {
 
 /// Copies the file at `path`, when there is one, to `to`.
 fn keep_copy(path: &Path, to: &Path) -> Result<(), String> {
-    let Some((mode, bytes)) = read_held(path)? else {
+    let Some((mode, bytes)) = read_present(path)? else {
         return Ok(());
     };
     write(to, &bytes, mode)
@@ -568,12 +703,40 @@ mod tests {
     use crate::testdir::TestDir;
 
     fn places(dir: &Path) -> Places {
-        Places {
-            config_dir: dir.to_owned(),
-            data_dir: dir.join("panel"),
-            passwd_file: dir.join("ocpasswd"),
-            otp_file: dir.join("users.oath"),
-        }
+        Places::in_config_dir(
+            dir.to_owned(),
+            dir.join("panel"),
+            dir.join("ocpasswd"),
+            dir.join("users.oath"),
+        )
+    }
+
+    #[test]
+    fn a_host_s_per_user_files_are_where_ocserv_conf_puts_them() {
+        let dir = TestDir::new();
+        let users = dir.path().join("etc").join("users");
+        let places = Places {
+            users_dir: Some(users.clone()),
+            groups_dir: None,
+            ..places(dir.path())
+        };
+        fs::create_dir_all(&users).unwrap();
+        fs::write(users.join("alex"), "route = 10.0.0.0/8\n").unwrap();
+        assert_eq!(
+            places.locate("config-per-user/alex").unwrap().0,
+            users.join("alex")
+        );
+        assert!(
+            places
+                .manifest()
+                .unwrap()
+                .contains_key("config-per-user/alex")
+        );
+        let error = places.locate("config-per-group/staff").unwrap_err();
+        assert!(
+            error.contains("names no config-per-group directory"),
+            "{error}"
+        );
     }
 
     fn put(dir: &Path, name: &str, text: &str) {
@@ -641,6 +804,39 @@ mod tests {
                 "ocpasswd",
                 "panel/settings.env",
             ]
+        );
+    }
+
+    #[test]
+    fn the_app_images_are_shared_and_nothing_else_beside_them() {
+        let primary = TestDir::new();
+        let replica = TestDir::new();
+        let image = format!("{APP_IMAGES}/{}.png", "ab".repeat(32));
+        put(primary.path(), &image, "png\n");
+        put(primary.path(), "panel/app-images/notes.txt", "mine\n");
+        put(
+            replica.path(),
+            &format!("{APP_IMAGES}/{}.jpg", "cd".repeat(32)),
+            "old\n",
+        );
+        let images = |manifest: &Manifest| {
+            manifest
+                .keys()
+                .filter(|name| name.starts_with(APP_IMAGES))
+                .cloned()
+                .collect::<Vec<String>>()
+        };
+        let ours = places(primary.path()).manifest().unwrap();
+        assert_eq!(images(&ours), vec![image.clone()]);
+        let theirs = places(replica.path()).manifest().unwrap();
+        let sent = changes(&ours, &have(&theirs)).unwrap();
+        apply(&places(replica.path()), &sent, 0, None).unwrap();
+        let after = places(replica.path()).manifest().unwrap();
+        assert_eq!(images(&after), vec![image]);
+        assert!(
+            places(primary.path())
+                .locate("panel/app-images/../ocpasswd")
+                .is_err()
         );
     }
 

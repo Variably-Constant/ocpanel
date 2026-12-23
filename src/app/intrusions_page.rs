@@ -97,15 +97,15 @@ fn card_of(view: IntrusionsView, now: u64) -> IntrusionsCard {
 
 /// The Intrusion detection tab's cards, or the response to give instead.
 pub(super) async fn card(app: &App, who: &Who) -> Result<IntrusionsCard, Box<Response>> {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Intrusions {
+        .call(Call::Intrusions {
             session: who.session.clone(),
         })
         .await;
-    let view = match answer {
-        Ok(Answer::Intrusions { view }) => view,
-        Ok(Answer::Denied) => return Err(Box::new(see_other("/login", &[]))),
+    let view = match reply {
+        Ok(Reply::Intrusions { view }) => view,
+        Ok(Reply::Denied) => return Err(Box::new(see_other("/login", &[]))),
         Ok(other) => {
             return Err(Box::new(failure(&format!(
                 "the helper replied to a request for the intrusion detection with {other:?}"
@@ -174,9 +174,9 @@ pub(super) async fn mute(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::MuteSignature {
+        .call(Call::MuteSignature {
             session: who.session.clone(),
             csrf: form.csrf,
             sid: form.sid,
@@ -186,14 +186,14 @@ pub(super) async fn mute(
         Some((known, _)) => *known,
         None => "all",
     };
-    match answer {
-        Ok(Answer::Done) => {
+    match reply {
+        Ok(Reply::Done) => {
             let page = events_href(kind, false);
             let joint = if page.contains('?') { '&' } else { '?' };
             see_other_to(&format!("{page}{joint}done=muted"))
         }
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let notice = Some(Notice::refused(sentence(&message)));
             events_view(&app, &who, Some(kind), false, notice).await
         }
@@ -221,18 +221,18 @@ pub(super) async fn unmute(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::UnmuteSignature {
+        .call(Call::UnmuteSignature {
             session: who.session.clone(),
             csrf: form.csrf,
             sid: form.sid,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other_to(&format!("/settings/{TAB}?done=unmuted")),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other_to(&format!("/settings/{TAB}?done=unmuted")),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let notice = Some(Notice::refused(sentence(&message)));
             server_settings_view(&app, &who, notice, Some(TAB)).await
         }

@@ -7,7 +7,7 @@ An owner downloads a backup of the server as one file on the **Backups** tab of 
 
 ## What a backup contains
 
-Every file in ocpanel's data directory, `/var/lib/ocpanel`: the panel's admins, settings and records, the failover cluster's certificates, and the country rules' settings. Beside it, the backup carries ocserv's own files that `/etc/ocpanel/ocpanel.env` names and the panel writes: the password file, the one-time password file when ocserv.conf has one, and ocserv.conf itself. A symbolic link stays a link. Left out are:
+Every file in ocpanel's data directory, `/var/lib/ocpanel`: the panel's admins, settings and records, the failover cluster's certificates, and the country rules' settings. Beside it, the backup contains ocserv's own files that `/etc/ocpanel/ocpanel.env` names and the panel writes: the password file, the one-time password file when ocserv.conf has one, and ocserv.conf itself. A symbolic link stays a link. Left out are:
 
 - the location databases in `/var/lib/ocpanel/geoip`, which a restored server downloads again at its next look for data, unless you ask for them;
 - files a writer is on its way to replacing, such as `users.oath.lock` and anything ending in `.new` or `.tmp`;
@@ -47,7 +47,7 @@ rc-service ocpanel restart
 {{< /tab >}}
 {{< /tabs >}}
 
-The start restores the backup before anything reads `/var/lib/ocpanel`. It removes files there that are not in the backup, so the directory then matches the backup. ocserv's files go where this host's `/etc/ocpanel/ocpanel.env` keeps them, never to a path the backup names; one this host names no place for stays out, and the restore says so. A restored ocserv.conf runs this host's session hook again, and ocserv reloads. The start copies every file it replaces or removes to `/var/lib/ocpanel/panel/restore-kept/`, in a folder named by the time, with ocserv's files under `host/` in it, so you can undo the restore by hand. The dialog's two checkboxes, **Remove files not in the backup** and **Keep copies of replaced files**, turn either off. The location databases stay unless the backup includes them. The audit log becomes the backup's as well, with a line for the restore added, and the log it replaced is among the kept files. Until the restart, **Cancel the restore** on the tab drops the waiting restore.
+The start restores the backup before anything reads `/var/lib/ocpanel`. It removes files there that are not in the backup, so the directory then matches the backup. ocserv's files go where this host's `/etc/ocpanel/ocpanel.env` keeps them, never to a path the backup names; one this host names no place for stays out, and the restore names it. A restored ocserv.conf runs this host's session hook again, and ocserv reloads. The start copies every file it replaces or removes to `/var/lib/ocpanel/panel/restore-kept/`, in a folder named by the time, with ocserv's files under `host/` in it, so you can undo the restore by hand. The dialog's two checkboxes, **Remove files not in the backup** and **Keep copies of replaced files**, turn either off. The location databases stay unless the backup includes them. The audit log becomes the backup's as well, with a line for the restore added, and the log it replaced is among the kept files. Until the restart, **Cancel the restore** on the tab drops the waiting restore.
 
 In a [failover cluster](../set-up-failover/), restore on the primary: a replica refuses, since it takes its shared files from the primary.
 
@@ -70,4 +70,4 @@ The **Backups** tab and the [environment](../../reference/environment-variables/
 
 ## When a start cannot apply a restore
 
-A restore that cannot be put in place stops ocpanel's start and stays waiting, so the next start tries it again, and ocpanel's log says why. To give up on it, stop ocpanel and remove `/var/lib/ocpanel/panel/backup/staged`.
+A restore that cannot be put in place stops ocpanel's start and stays waiting, so the next start tries it again, and ocpanel's log says why. To cancel it, stop ocpanel and remove `/var/lib/ocpanel/panel/backup/staged`.

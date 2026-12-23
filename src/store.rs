@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::files;
+use crate::identities::LinkedIdentity;
 
 /// The version of admins.json this program reads and writes.
 const FORMAT_VERSION: u32 = 1;
@@ -64,6 +65,15 @@ pub struct Admin {
     /// made at their first passkey and left out of the file until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_user: Option<String>,
+    /// The outside identities linked to the account, each signing in through
+    /// its provider; left out of the file while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<LinkedIdentity>,
+    /// The provider whose group mappings set the role at the last sign-in
+    /// through it; none while the role is an owner's choice, which setting
+    /// the role by hand makes it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_from: Option<String>,
 }
 
 /// A passkey an admin registered: the name they gave it, when it was added
@@ -262,6 +272,8 @@ mod tests {
             last_login: None,
             passkeys: Vec::new(),
             passkey_user: None,
+            identities: Vec::new(),
+            role_from: None,
         }
     }
 

@@ -1,8 +1,10 @@
-//! Backups of CONFIG_DIR. A backup is a tar archive compressed with gzip
-//! and, unless a plain one is asked for, encrypted with an age passphrase,
-//! so the age tool opens it without a panel. Its first entry, backup.json,
+//! Backups of CONFIG_DIR. A backup is a tar archive compressed with gzip,
+//! one gzip member for each MiB of the archive so that the members compress
+//! side by side, and, unless a plain one is asked for, encrypted with an age
+//! passphrase, so gzip, tar and the age tool open it without a panel. A
+//! restore reads one member or many. Its first entry, backup.json,
 //! says when and where it was made; every other entry sits under config/ by
-//! its path under CONFIG_DIR. On a plain host a backup also carries ocserv's
+//! its path under CONFIG_DIR. On a plain host a backup also contains ocserv's
 //! password file, one-time password file and configuration, each under host/
 //! by its role's name, and a restore writes each where the restoring host's
 //! own settings keep that file. Left out are the panel's working directory for
@@ -25,8 +27,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use age::secrecy::SecretString;
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
+use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
+use flynnel::{JobPlan, LeafShape};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -74,10 +78,18 @@ const SECRET_FILES: &[(&str, &str)] = &[
         "certs/ca-key.pem",
         "the private key of the certificate authority",
     ),
+    (
+        "certs/ca-next-key.pem",
+        "the private key of the certificate authority that replaces it",
+    ),
     ("certs/server-key.pem", "the VPN server's private key"),
     (
         "certs/client-ca-key.pem",
         "the private key of the client certificate authority",
+    ),
+    (
+        "certs/client-ca-next-key.pem",
+        "the private key of the client certificate authority that replaces it",
     ),
     ("panel/tls/key.pem", "the panel's private key"),
     (
@@ -86,7 +98,24 @@ const SECRET_FILES: &[(&str, &str)] = &[
     ),
     (
         "panel/alerts.json",
-        "the alert channels' tokens and webhook addresses, and the mail server's password",
+        "the alert channels' tokens, user keys, signing secrets and webhook addresses, and the \
+         mail server's password",
+    ),
+    (
+        "panel/siem-destinations.json",
+        "the log streaming destinations' tokens and client keys",
+    ),
+    (
+        "panel/identity_providers.json",
+        "the identity providers' client secrets and Google service account keys",
+    ),
+    (
+        "panel/oidc-signing-keys.json",
+        "the private keys the user portal signs its OpenID Connect tokens with",
+    ),
+    (
+        "panel/crowdsec.json",
+        "the CrowdSec bouncer key and machine password",
     ),
     ("geoip/maxmind.conf", "the MaxMind license key"),
     (
@@ -97,15 +126,24 @@ const SECRET_FILES: &[(&str, &str)] = &[
         "panel/failover/member-key.pem",
         "this server's private key in its failover cluster",
     ),
+    (
+        "panel/failover/ca-next-key.pem",
+        "the private key of the failover cluster's authority that replaces it",
+    ),
+    (
+        "panel/failover/member-next-key.pem",
+        "this server's new private key in its failover cluster",
+    ),
 ];
 
 /// Settings the panel saves in panel/settings.env that are secrets.
 const SECRET_SETTINGS: &[(&str, &str)] = &[
     ("RADIUS_SECRET", "the RADIUS shared secret"),
     ("OIDC_CLIENT_SECRET", "the single sign-on client secret"),
+    ("DDNS_TOKEN", "the dynamic DNS token"),
 ];
 
-/// The archive layout of a backup that also carries a plain host's ocserv
+/// The archive layout of a backup that also contains a plain host's ocserv
 /// files, each under host/ by the name its role gives it.
 pub const HOST_FORMAT: u32 = 2;
 
@@ -114,7 +152,7 @@ pub const HOST_FORMAT: u32 = 2;
 const HOST: &str = "host";
 
 /// One of ocserv's files outside CONFIG_DIR that a plain host's backup
-/// carries, by what it is. A restore writes it where the restoring host's
+/// contains, by what it is. A restore writes it where the restoring host's
 /// own settings keep that file, never to a path the archive names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,7 +190,7 @@ impl HostRole {
         }
     }
 
-    /// The secret it holds, for the page that offers a plain backup.
+    /// The secret it contains, for the page that offers a plain backup.
     fn secret(self) -> Option<&'static str> {
         match self {
             HostRole::Passwd => Some("the VPN users' password hashes"),
@@ -173,15 +211,15 @@ pub struct HostFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Places {
     pub config_dir: PathBuf,
-    /// ocserv's files a backup carries beside CONFIG_DIR; none in the image,
-    /// where CONFIG_DIR holds them and the entrypoint writes ocserv.conf.
+    /// ocserv's files a backup contains beside CONFIG_DIR; none in the image,
+    /// where CONFIG_DIR has them and the entrypoint writes ocserv.conf.
     pub host_files: Vec<HostFile>,
 }
 
 impl Places {
     /// The places for `config_dir` and, when `plain_host`, the password
     /// file, the one-time password file and ocserv.conf given, each left out
-    /// when it lies inside CONFIG_DIR, where a backup holds it already.
+    /// when it lies inside CONFIG_DIR, where a backup has it already.
     pub fn new(
         config_dir: PathBuf,
         plain_host: bool,
@@ -430,7 +468,8 @@ pub fn check_passphrase(passphrase: &str, limits: &Limits) -> Result<(), String>
 }
 
 /// Writes the tar of `entries` and then of the host files `host`,
-/// compressed with gzip, to `out`, and returns `out` once both are finished.
+/// compressed as gzip members, to `out`, and returns `out` once both are
+/// finished.
 fn fill<W: Write>(
     out: W,
     places: &Places,
@@ -441,7 +480,7 @@ fn fill<W: Write>(
 ) -> Result<W, String> {
     let written = |error: io::Error| format!("the backup could not be written: {error}");
     let tarred = Capped::new(
-        GzEncoder::new(out, Compression::default()),
+        Members::new(out),
         limits.unpacked_bytes,
         format!(
             "the files to back up come to more than the {} MB BACKUP_UNPACKED_MAX_MB lets a \
@@ -471,6 +510,151 @@ fn fill<W: Write>(
     }
     let tarred = builder.into_inner().map_err(written)?;
     tarred.inner.finish().map_err(written)
+}
+
+/// How many bytes of the archive each gzip member holds.
+const MEMBER_BYTES: usize = 1 << 20;
+
+/// A writer that compresses what it takes as gzip members of MEMBER_BYTES
+/// each, as many at a time as there are cores, on Flynnel's pool in its
+/// background lane, and writes them to `out` in order. A member the lane
+/// leaves when foreground work on the pool stops it is compressed on the
+/// writing thread instead.
+struct Members<W: Write> {
+    out: W,
+    /// How many members compress at a time.
+    at_once: usize,
+    /// The data of the member being filled.
+    filling: Vec<u8>,
+    /// Filled members waiting for the rest of their batch.
+    batch: Vec<Member>,
+    /// Whether a member has been written to `out`.
+    written: bool,
+}
+
+/// A member's data, and its gzip member once the pool has compressed it.
+struct Member {
+    data: Vec<u8>,
+    packed: Option<io::Result<Vec<u8>>>,
+}
+
+impl Member {
+    fn pack(&mut self) {
+        if self.packed.is_none() {
+            self.packed = Some(gzip_member(&self.data));
+        }
+    }
+
+    /// The gzip member, compressed here when the pool left it.
+    fn into_packed(self) -> io::Result<Vec<u8>> {
+        match self.packed {
+            Some(packed) => packed,
+            None => gzip_member(&self.data),
+        }
+    }
+}
+
+/// `data` as one gzip member.
+fn gzip_member(data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(data.len() / 2), Compression::default());
+    encoder.write_all(data)?;
+    encoder.finish()
+}
+
+/// Writes each note Flynnel makes, such as a processor feature it could not
+/// try, as a WARN line of the panel's log.
+fn flynnel_note(note: &str) {
+    crate::console::warn("backup", &format!("Flynnel: {note}"));
+}
+
+/// How many members compress at a time: one for each core the process may
+/// use, or one when the system does not say how many that is.
+fn members_at_once() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(cores) => cores.get(),
+        Err(unknown) => {
+            crate::console::log_warn!(
+                "backup",
+                "the cores this process may use are unknown, so a backup compresses one MiB at a \
+                 time: {unknown}"
+            );
+            1
+        }
+    }
+}
+
+impl<W: Write> Members<W> {
+    fn new(out: W) -> Members<W> {
+        flynnel::notice::set_sink(Some(flynnel_note));
+        Members {
+            out,
+            at_once: members_at_once(),
+            filling: Vec::with_capacity(MEMBER_BYTES),
+            batch: Vec::new(),
+            written: false,
+        }
+    }
+
+    /// Moves the member being filled into the batch, and writes the batch
+    /// once it holds as many members as compress at a time.
+    fn close_member(&mut self) -> io::Result<()> {
+        let data = std::mem::replace(&mut self.filling, Vec::with_capacity(MEMBER_BYTES));
+        self.batch.push(Member { data, packed: None });
+        match self.batch.len() >= self.at_once {
+            true => self.write_batch(),
+            false => Ok(()),
+        }
+    }
+
+    /// Compresses the batch on the pool's background lane and writes its
+    /// members in order.
+    fn write_batch(&mut self) -> io::Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let count = u32::try_from(self.batch.len()).map_err(io::Error::other)?;
+        let plan = JobPlan::new(0, count)
+            .with_leaf_shape(LeafShape::PortCompute)
+            .in_background();
+        for_each_chunk_indexed_min_leaf(&plan, &mut self.batch, 1, |_first, members| {
+            for member in members {
+                member.pack();
+            }
+        });
+        for member in self.batch.drain(..) {
+            self.out.write_all(&member.into_packed()?)?;
+            self.written = true;
+        }
+        Ok(())
+    }
+
+    /// Writes the members left and gives `out` back. An archive of no bytes
+    /// is one empty member, so that what is written is gzip whatever came.
+    fn finish(mut self) -> io::Result<W> {
+        if !self.filling.is_empty() || (self.batch.is_empty() && !self.written) {
+            self.close_member()?;
+        }
+        self.write_batch()?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+impl<W: Write> Write for Members<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let taken = bytes.len().min(MEMBER_BYTES - self.filling.len());
+        self.filling.extend_from_slice(&bytes[..taken]);
+        if self.filling.len() == MEMBER_BYTES {
+            self.close_member()?;
+        }
+        Ok(taken)
+    }
+
+    /// Flushes `out`. The member being filled waits for more, or for
+    /// [`Members::finish`].
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
 }
 
 /// Adds the entry for `entry` under CONFIG_DIR to the archive.
@@ -625,7 +809,8 @@ fn walk(
 /// Whether `path` under CONFIG_DIR belongs in a backup: everything but the
 /// working directory for backups, the copies a restore kept, files a writer
 /// is on its way to replacing, the IDS's rules, which a server downloads
-/// again, the history a server's stop saved for its own next start, and the
+/// again, the history a server's stop saved for its own next start, the
+/// log streaming queues, which belong to the server that sends them, and the
 /// location databases unless `databases`.
 fn in_backup(path: &str, databases: bool) -> bool {
     let within = |directory: &str| {
@@ -639,13 +824,14 @@ fn in_backup(path: &str, databases: bool) -> bool {
         None => path,
     };
     let database = path.starts_with("geoip/") && name.ends_with(".mmdb");
+    let in_data = path
+        .strip_prefix(DATA)
+        .and_then(|rest| rest.strip_prefix('/'));
     !within(WORK)
         && !within(KEPT)
         && !within(crate::ids::KEPT_DIR)
-        && path
-            .strip_prefix(DATA)
-            .and_then(|rest| rest.strip_prefix('/'))
-            != Some(crate::history::SAVED_FILE)
+        && in_data != Some(crate::history::SAVED_FILE)
+        && !in_data.is_some_and(crate::siemdests::is_queue_file)
         && !PASSING.iter().any(|ending| name.ends_with(ending))
         && (databases || !database)
 }
@@ -672,7 +858,7 @@ pub struct Plan {
     pub staged: u64,
     /// What the backup contains, in its order.
     pub entries: Vec<Entry>,
-    /// The plain host's ocserv files it carries.
+    /// The plain host's ocserv files it contains.
     #[serde(default)]
     pub host: Vec<HostRole>,
 }
@@ -731,8 +917,7 @@ pub fn stage(
 }
 
 /// Opens the backup `archive` and unpacks it under `into`, returning its
-/// backup.json, what it contains of CONFIG_DIR and the host files it
-/// carries.
+/// backup.json, what it contains of CONFIG_DIR and the host files in it.
 fn unpack(
     into: &Path,
     archive: impl Read,
@@ -778,9 +963,9 @@ fn unpack(
         let opened = decryptor
             .decrypt(iter::once(&identity as _))
             .map_err(|error| not_opened(&error, limits))?;
-        read_tar(into, GzDecoder::new(opened), limits)
+        read_tar(into, MultiGzDecoder::new(opened), limits)
     } else if start.starts_with(GZIP_MAGIC) {
-        read_tar(into, GzDecoder::new(whole), limits)
+        read_tar(into, MultiGzDecoder::new(whole), limits)
     } else {
         Err("this is not a backup: it is neither an age file nor a gzip archive".to_owned())
     }
@@ -834,7 +1019,7 @@ fn read_tar(
     };
     let root = into.join(ROOT);
     fs::create_dir(&root).map_err(|error| format!("{}: {error}", root.display()))?;
-    let mut held = Vec::new();
+    let mut checked = Vec::new();
     let mut seen = HashSet::new();
     let mut directories = HashSet::new();
     let mut links = HashSet::new();
@@ -849,11 +1034,11 @@ fn read_tar(
             .and_then(|rest| rest.strip_prefix('/'))
         {
             let role = HostRole::of_name(role_name).ok_or_else(|| {
-                format!("{name} is not one of the plain host's files a backup carries")
+                format!("{name} is not one of the plain host's files a backup includes")
             })?;
             if about.format != HOST_FORMAT {
                 return Err(format!(
-                    "{name} is in a backup of format {}, which carries nothing under {HOST}/",
+                    "{name} is in a backup of format {}, which includes nothing under {HOST}/",
                     about.format
                 ));
             }
@@ -933,7 +1118,7 @@ fn read_tar(
                 ));
             }
         };
-        held.push(Entry { path, kind });
+        checked.push(Entry { path, kind });
     }
     let mut rest = archive.into_inner();
     io::copy(&mut rest, &mut io::sink())
@@ -941,7 +1126,7 @@ fn read_tar(
     for (directory, mode) in modes.iter().rev() {
         set_mode(directory, *mode)?;
     }
-    Ok((about, held, host))
+    Ok((about, checked, host))
 }
 
 /// Reads backup.json, which must be the archive's first entry.
@@ -999,7 +1184,7 @@ pub struct Applied {
     pub removed: u64,
     /// The plain host's ocserv files it put back.
     pub host_restored: Vec<HostRole>,
-    /// The host files it carries that this host names no place for, which
+    /// The host files in the backup that this host names no place for, which
     /// stayed out.
     pub host_skipped: Vec<HostRole>,
 }
@@ -1350,18 +1535,18 @@ pub fn work_file(places: &Places, purpose: &str) -> Result<(PathBuf, File), Stri
 
 /// The secrets a backup of CONFIG_DIR would contain, by what they are, for the
 /// page that offers a plain one.
-pub fn secrets_held(places: &Places) -> Result<Vec<&'static str>, String> {
-    let mut held = Vec::new();
+pub fn secrets_present(places: &Places) -> Result<Vec<&'static str>, String> {
+    let mut present = Vec::new();
     for (path, what) in SECRET_FILES {
         if found(&join(&places.config_dir, path))?.is_some() {
-            held.push(*what);
+            present.push(*what);
         }
     }
     for file in &places.host_files {
         if let Some(what) = file.role.secret()
             && found(&file.path)?.is_some()
         {
-            held.push(what);
+            present.push(what);
         }
     }
     let saved = join(&places.config_dir, "panel/settings.env");
@@ -1370,14 +1555,14 @@ pub fn secrets_held(places: &Places) -> Result<Vec<&'static str>, String> {
             for (name, what) in SECRET_SETTINGS {
                 let line = format!("{name}=");
                 if text.lines().any(|saved| saved.starts_with(&line)) {
-                    held.push(*what);
+                    present.push(*what);
                 }
             }
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", saved.display())),
     }
-    Ok(held)
+    Ok(present)
 }
 
 /// The name a backup made at `made` in the container `instance` downloads
@@ -1618,7 +1803,7 @@ mod tests {
         put(dir.path(), "certs/ca-key.pem", "key\n");
         put(dir.path(), "panel/admins.json", "{}\n");
         put(dir.path(), "panel/audit.log", "{\"line\":1}\n");
-        put(dir.path(), "users.oath.lock", "held\n");
+        put(dir.path(), "users.oath.lock", "locked\n");
         put(dir.path(), "panel/admins.json.tmp", "half\n");
         put(dir.path(), "panel/backup/made-old", "an earlier download\n");
         put(dir.path(), "panel/restore-kept/earlier/ocpasswd", "kept\n");
@@ -1644,7 +1829,7 @@ mod tests {
     }
 
     fn names(bytes: &[u8]) -> Vec<String> {
-        let mut archive = tar::Archive::new(GzDecoder::new(bytes));
+        let mut archive = tar::Archive::new(MultiGzDecoder::new(bytes));
         archive
             .entries()
             .unwrap()
@@ -1665,20 +1850,159 @@ mod tests {
         assert_eq!(made.files, 6);
         let names = names(&bytes);
         assert_eq!(names[0], "backup.json");
-        for held in [
+        for expected in [
             "config/ocpasswd",
             "config/certs/ca-key.pem",
             "config/panel/audit.log",
             "config/geoip/maxmind.conf",
             "config/config-per-user",
         ] {
-            assert!(names.iter().any(|name| name == held), "{held} in {names:?}");
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} in {names:?}"
+            );
         }
         for left in ["lock", ".tmp", "panel/backup", "restore-kept", ".mmdb"] {
             assert!(
                 !names.iter().any(|name| name.contains(left)),
                 "{left} in {names:?}"
             );
+        }
+    }
+
+    /// How many gzip members `bytes` holds, each read to its end.
+    fn members_in(mut bytes: &[u8]) -> usize {
+        let mut count = 0;
+        while !bytes.is_empty() {
+            let mut member = flate2::bufread::GzDecoder::new(bytes);
+            io::copy(&mut member, &mut io::sink()).unwrap();
+            bytes = member.into_inner();
+            count += 1;
+        }
+        count
+    }
+
+    /// Two and a half MiB of bytes that are not all the same.
+    fn mebibytes() -> Vec<u8> {
+        (0..5 * MEMBER_BYTES / 2)
+            .map(|at| u8::try_from(at % 251).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_writer_makes_a_member_for_each_mib_and_they_read_as_one_stream() {
+        let data = mebibytes();
+        let mut members = Members::new(Vec::new());
+        members.at_once = 2;
+        for piece in data.chunks(100_000) {
+            members.write_all(piece).unwrap();
+        }
+        let written = members.finish().unwrap();
+        assert_eq!(members_in(&written), 3);
+        let mut read = Vec::new();
+        MultiGzDecoder::new(written.as_slice())
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, data);
+        assert_eq!(members_in(&Members::new(Vec::new()).finish().unwrap()), 1);
+        let left = Member {
+            data: b"left by the lane".to_vec(),
+            packed: None,
+        };
+        let mut read = Vec::new();
+        MultiGzDecoder::new(left.into_packed().unwrap().as_slice())
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, b"left by the lane");
+    }
+
+    #[test]
+    #[ignore = "a timing: run alone, with OCPANEL_TIMING_FILE naming a large file"]
+    fn timing_compression_one_stream_and_members() {
+        let data = fs::read(std::env::var_os("OCPANEL_TIMING_FILE").unwrap()).unwrap();
+        let mut one_stream = Vec::new();
+        let mut members = Vec::new();
+        let mut sizes = (0, 0);
+        for _round in 0..5 {
+            let started = std::time::Instant::now();
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&data).unwrap();
+            sizes.0 = encoder.finish().unwrap().len();
+            one_stream.push(started.elapsed());
+            let started = std::time::Instant::now();
+            let mut writer = Members::new(Vec::new());
+            writer.write_all(&data).unwrap();
+            sizes.1 = writer.finish().unwrap().len();
+            members.push(started.elapsed());
+        }
+        one_stream.sort();
+        members.sort();
+        println!(
+            "compression of {} bytes, median of 5: one stream {:?} to {} bytes; members, {} at a \
+             time, {:?} to {} bytes",
+            data.len(),
+            one_stream[2],
+            sizes.0,
+            members_at_once(),
+            members[2],
+            sizes.1
+        );
+    }
+
+    #[test]
+    #[ignore = "a timing: run alone, with OCPANEL_TIMING_DIR naming a CONFIG_DIR"]
+    fn timing_whole_backup() {
+        let places = Places {
+            config_dir: PathBuf::from(std::env::var_os("OCPANEL_TIMING_DIR").unwrap()),
+            host_files: Vec::new(),
+        };
+        let mut times = Vec::new();
+        let mut made = None;
+        for _round in 0..5 {
+            let started = std::time::Instant::now();
+            let (_sink, this) =
+                make(&places, &about(true), &Seal::Plain, &LIMITS, io::sink()).unwrap();
+            times.push(started.elapsed());
+            made = Some(this);
+        }
+        times.sort();
+        let made = made.unwrap();
+        println!(
+            "whole backup with location databases, median of 5: {:?}, {} bytes, {} files",
+            times[2], made.size, made.files
+        );
+    }
+
+    #[test]
+    fn a_backup_of_several_members_restores_and_so_does_one_of_a_single_member() {
+        let source = server();
+        let big = mebibytes();
+        fs::write(source.path().join("panel/big.bin"), &big).unwrap();
+        let (bytes, _made) = backup(&source, &Seal::Plain, false);
+        assert!(members_in(&bytes) >= 3, "{} members", members_in(&bytes));
+        let mut tarred = Vec::new();
+        MultiGzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut tarred)
+            .unwrap();
+        let mut single = GzEncoder::new(Vec::new(), Compression::default());
+        single.write_all(&tarred).unwrap();
+        let single = single.finish().unwrap();
+        assert_eq!(members_in(&single), 1);
+        for archive in [bytes, single] {
+            let target = TestDir::new();
+            stage(
+                &places(&target),
+                archive.as_slice(),
+                None,
+                WHOLE,
+                &LIMITS,
+                "alex",
+                1_795_870_000,
+            )
+            .unwrap();
+            apply(&places(&target), 1_795_880_000).unwrap().unwrap();
+            assert_eq!(fs::read(target.path().join("panel/big.bin")).unwrap(), big);
+            assert_eq!(read(target.path(), "ocpasswd").unwrap(), "alex:*:$5$hash\n");
         }
     }
 
@@ -1695,6 +2019,10 @@ mod tests {
             "{names:?}"
         );
         assert!(!in_backup("ids", true));
+        assert!(in_backup(
+            &format!("panel/app-images/{}.png", "ab".repeat(32)),
+            false
+        ));
         assert!(!in_backup("ids/rules.json", true));
         assert!(in_backup("idsx/notes.txt", false));
     }
@@ -1712,6 +2040,15 @@ mod tests {
         assert!(!in_backup("panel/history.json", true));
         assert!(in_backup("panel/history.json.d/notes.txt", true));
         assert!(in_backup("history.json", true));
+    }
+
+    #[test]
+    fn log_streaming_queues_stay_with_their_server() {
+        assert!(in_backup("panel/siem-destinations.json", true));
+        assert!(!in_backup("panel/siem-3.queue", true));
+        assert!(!in_backup("panel/siem-3.queue.sent", true));
+        assert!(in_backup("panel/siem-notes.queue", true));
+        assert!(in_backup("panel/notes/siem-3.queue", true));
     }
 
     #[test]
@@ -1745,7 +2082,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_hosts_files_outside_config_dir_are_carried() {
+    fn only_a_plain_hosts_files_outside_config_dir_are_included() {
         let image = Places::new(
             PathBuf::from("/config"),
             false,
@@ -1766,24 +2103,27 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_hosts_backup_carries_ocserv_files_beside_config_dir() {
+    fn a_plain_hosts_backup_includes_ocserv_files_beside_config_dir() {
         let (_config, _etc, host) = host_server();
         let (bytes, made) = make(&host, &about(false), &Seal::Plain, &LIMITS, Vec::new()).unwrap();
         assert_eq!(made.files, 3);
         let names = names(&bytes);
-        for held in [
+        for expected in [
             "config/panel/admins.json",
             "host/ocpasswd",
             "host/ocserv.conf",
         ] {
-            assert!(names.iter().any(|name| name == held), "{held} in {names:?}");
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} in {names:?}"
+            );
         }
         assert!(
             !names.iter().any(|name| name == "host/users.oath"),
             "{names:?}"
         );
         assert!(
-            secrets_held(&host)
+            secrets_present(&host)
                 .unwrap()
                 .contains(&"the VPN users' password hashes")
         );
@@ -1903,7 +2243,7 @@ mod tests {
                     ("backup.json", Regular, plain.as_slice(), ""),
                     ("host/ocpasswd", Regular, X, ""),
                 ],
-                "carries nothing under host/",
+                "includes nothing under host/",
             ),
             (
                 vec![first, ("host/ocpasswd", Symlink, EMPTY, "/etc/shadow")],
@@ -1936,7 +2276,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_makes_config_dir_what_the_backup_held_and_keeps_what_it_replaced() {
+    fn a_restore_makes_config_dir_what_the_backup_had_and_keeps_what_it_replaced() {
         let source = server();
         let (bytes, _) = backup(&source, &sealed(), false);
         assert!(bytes.starts_with(AGE_MAGIC));
@@ -2513,19 +2853,31 @@ mod tests {
     }
 
     #[test]
-    fn the_secrets_named_are_the_ones_config_dir_holds() {
+    fn the_secrets_named_are_the_ones_config_dir_has() {
         let dir = server();
         put(
             dir.path(),
             "panel/settings.env",
             "RADIUS_SECRET=s3cret\nBANNER=hello\n",
         );
+        for file in [
+            "panel/siem-destinations.json",
+            "panel/identity_providers.json",
+            "panel/oidc-signing-keys.json",
+            "panel/crowdsec.json",
+        ] {
+            put(dir.path(), file, "{}");
+        }
         assert_eq!(
-            secrets_held(&places(&dir)).unwrap(),
+            secrets_present(&places(&dir)).unwrap(),
             vec![
                 "the VPN users' password hashes",
                 "the private key of the certificate authority",
                 "the admins' password hashes and authenticator keys",
+                "the log streaming destinations' tokens and client keys",
+                "the identity providers' client secrets and Google service account keys",
+                "the private keys the user portal signs its OpenID Connect tokens with",
+                "the CrowdSec bouncer key and machine password",
                 "the MaxMind license key",
                 "the RADIUS shared secret",
             ]

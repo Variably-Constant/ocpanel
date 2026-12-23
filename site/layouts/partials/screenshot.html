@@ -1,0 +1,31 @@
+{{- /* A panel screenshot in the theme in force: (dict "name" "dashboard" "alt" "..." "sizes" "..." "eager" true).
+Takes assets/screens/light/<name>.png and assets/screens/dark/<name>.png, and offers each as lossless WebP at the widths below that do not exceed it, which keeps the panel's flat colors exact. The dark source has data-scheme, which site.js points at the theme chosen with the switch. */ -}}
+{{- $light := resources.Get (printf "screens/light/%s.png" .name) -}}
+{{- $dark := resources.Get (printf "screens/dark/%s.png" .name) -}}
+{{- $sizes := .sizes | default "(min-width: 76rem) 72rem, calc(100vw - 32px)" -}}
+{{- if not (and $light $dark) -}}
+  {{- if hugo.IsProduction -}}
+    {{- errorf "site: screenshot %s needs assets/screens/light/%s.png and assets/screens/dark/%s.png" .name .name .name -}}
+  {{- else -}}
+    {{- warnf "site: screenshot %s is missing; a placeholder stands in for it" .name -}}
+<div class="shot-missing" role="img" aria-label="{{ .alt }}">Screenshot: {{ .name }}</div>
+  {{- end -}}
+{{- else -}}
+  {{- $widths := slice 640 960 1280 2560 -}}
+  {{- $sets := dict -}}
+  {{- range $scheme, $image := dict "light" $light "dark" $dark -}}
+    {{- $entries := slice -}}
+    {{- range $width := $widths | append $image.Width | uniq | sort -}}
+      {{- if le $width $image.Width -}}
+        {{- $resized := $image.Resize (printf "%dx webp lossless" $width) -}}
+        {{- $entries = $entries | append (printf "%s %dw" $resized.RelPermalink $width) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $sets = merge $sets (dict $scheme (delimit $entries ", ")) -}}
+  {{- end -}}
+  {{- $fallback := $light.Resize (printf "%dx webp lossless" (cond (lt $light.Width 1280) $light.Width 1280)) -}}
+<picture>
+<source data-scheme="dark" media="(prefers-color-scheme: dark)" type="image/webp" srcset="{{ index $sets "dark" }}" sizes="{{ $sizes }}">
+<img src="{{ $fallback.RelPermalink }}" srcset="{{ index $sets "light" }}" sizes="{{ $sizes }}" width="{{ $light.Width }}" height="{{ $light.Height }}" alt="{{ .alt }}"{{ if .eager }} fetchpriority="high"{{ else }} loading="lazy"{{ end }} decoding="async">
+</picture>
+{{- end -}}

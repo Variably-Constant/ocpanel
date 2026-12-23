@@ -1,0 +1,66 @@
+[package]
+name = "ocpanel-remoteapp"
+version = "1.2.0"
+edition = "2024"
+rust-version = "1.100"
+description = "The user portal's RemoteApp client: a browser RDP client on IronRDP's crates that shows one published program's windows"
+license = "GPL-3.0-only"
+repository = "https://github.com/Variably-Constant/ocpanel"
+publish = false
+
+# A workspace of its own, with its own Cargo.lock: IronRDP's connector pins
+# picky, which pins pkcs1 0.8.0-rc.4, and ocpanel's russh needs pkcs1 0.8.0,
+# which one lock file cannot have together. ocpanel's build.rs builds it.
+# The patched crates are dependencies, not members.
+[workspace]
+exclude = ["patched"]
+
+[lib]
+crate-type = ["cdylib"]
+
+# patches/apply.sh makes these from the published crates and patches/*.patch,
+# which move them onto rsa 0.10.0 and heapless 0.9.4, the first releases that
+# cargo deny passes, and keep the password out of the Client Info PDU once
+# CredSSP has signed the user in. Each patch's header names its advisories.
+[patch.crates-io]
+ironrdp-connector = { path = "patched/ironrdp-connector-0.12.0" }
+iso7816 = { path = "patched/iso7816-0.1.4" }
+picky = { path = "patched/picky-7.0.0-rc.26" }
+sspi = { path = "patched/sspi-0.23.0" }
+winscard = { path = "patched/winscard-0.4.0" }
+
+[dependencies]
+bytes = "1"
+futures-channel = "0.3"
+futures-util = { version = "0.3", features = ["io", "sink"] }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom-04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+gloo-net = { version = "0.7", default-features = false, features = ["websocket", "io-util"] }
+ironrdp-connector = "=0.12.0"
+ironrdp-core = "0.3"
+ironrdp-futures = "0.10"
+ironrdp-graphics = "0.11"
+ironrdp-input = "0.9"
+ironrdp-pdu = "0.11"
+ironrdp-rail = "=0.3.0"
+ironrdp-rdcleanpath = "0.3.1"
+ironrdp-session = "=0.13.0"
+ironrdp-svc = "0.10"
+js-sys = "0.3"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["ImageData", "console"] }
+x509-cert = "0.3"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = true
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"

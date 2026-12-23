@@ -2,7 +2,7 @@
 //! directories its `config-per-user` and `config-per-group` options name,
 //! when a user connects. The panel manages a fixed IPv4 address (users
 //! only), routes, DNS servers, download and upload limits, and whether a
-//! user is held to their routes; every other line of a file is kept as it
+//! user is limited to their routes; every other line of a file is kept as it
 //! stands. ocserv reads a user's group file and then the user's own:
 //! routes, DNS servers and the other lists (NetBIOS name servers, domains
 //! resolved through the VPN, networks kept out of the tunnel and published
@@ -1118,11 +1118,11 @@ mod tests {
             let routes: Vec<String> = routes.iter().map(|route| (*route).to_owned()).collect();
             directories.write_site_routes(owner, name, &routes).unwrap()
         };
-        let held = |owner: Owner, name: &str| directories.site_routes(owner, name).unwrap();
+        let routes_of = |owner: Owner, name: &str| directories.site_routes(owner, name).unwrap();
         let both = ["10.99.0.0/16", "10.88.0.0/24"];
         assert!(write(Owner::Group, "staff", &both));
         assert_eq!(directories.read(Owner::Group, "staff").unwrap(), None);
-        assert_eq!(held(Owner::Group, "staff"), both);
+        assert_eq!(routes_of(Owner::Group, "staff"), both);
         assert!(!write(Owner::Group, "staff", &both));
         assert!(write(Owner::Group, "staff", &[]));
         assert!(!groups.join("staff").exists());
@@ -1133,7 +1133,7 @@ mod tests {
         assert_eq!(own.routes, ["10.1.0.0/16"]);
         own.dns = vec!["10.1.0.53".to_owned()];
         directories.write(Owner::User, "alex", &own).unwrap();
-        assert_eq!(held(Owner::User, "alex"), ["10.88.0.0/24"]);
+        assert_eq!(routes_of(Owner::User, "alex"), ["10.88.0.0/24"]);
         assert_eq!(directories.read(Owner::User, "alex").unwrap(), Some(own));
         assert!(write(Owner::User, "alex", &[]));
         let alex = fs::read_to_string(users.join("alex")).unwrap();

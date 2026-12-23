@@ -15,7 +15,7 @@ ocpanel's service, under systemd or OpenRC, runs three steps at every start:
 
 1. `ocpanel restore-staged` moves a restore an owner checked in the panel into place.
 2. `ocpanel host-firewall` loads ocpanel's own firewall, the nftables tables `vpn_gateway` or, with iptables, the `VPN_*` chains, each reached by one jump, with the firewall policy and the country rules. The first time, it writes the policy from the Sites page's rules.
-3. `ocpanel helper`, the root side of the panel, records what `ocserv.conf` holds for each setting the Settings page manages, makes the client CA the first time and writes its revocation list, starts the unprivileged web process, and follows ocserv's log.
+3. `ocpanel helper`, the root side of the panel, records what `ocserv.conf` sets for each setting the Settings page manages, makes the client CA the first time and writes its revocation list, starts the unprivileged web process, and follows ocserv's log.
 
 ## What a save writes
 

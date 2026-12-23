@@ -3,14 +3,14 @@ title: Sign In With Certificates
 weight: 5
 ---
 
-ocserv can sign VPN users in with a client certificate instead of their password, or together with it. ocpanel keeps a certificate authority for that alone, the client CA, in `/var/lib/ocpanel/certs`. It makes the CA when it first starts and signs nothing else with it, so no other certificate, such as the server's, can sign anyone in. To issue them from a CA of your own instead, see [Use your own CA](#use-your-own-ca).
+ocserv can sign VPN users in with a client certificate instead of their password, or together with it. ocpanel keeps a certificate authority for that alone, the client CA, in `/var/lib/ocpanel/certs`. It makes the CA when it first starts and signs nothing else with it, so no other certificate, such as the server's, can sign anyone in. The CA's key and the keys the panel makes for users are P-384 unless [`CERT_KEY_TYPE`](../../reference/environment-variables/#admin-panel) names another kind. To issue them from a CA of your own instead, see [Use your own CA](#use-your-own-ca).
 
 ## 1. Point ocserv at the client CA
 
-On **Certificates**, under **VPN users' certificates**, the panel shows the lines ocserv.conf needs for certificate sign-in, with a button to copy them:
+On **Keys and certificates**, under **VPN users' certificates**, the panel shows the lines ocserv.conf needs for certificate sign-in, with a button to copy them:
 
 ```
-ca-cert = /var/lib/ocpanel/certs/client-ca.pem
+ca-cert = /var/lib/ocpanel/certs/client-ca-bundle.pem
 crl = /var/lib/ocpanel/certs/client-crl.pem
 cert-user-oid = 0.9.2342.19200300.100.1.1
 ```
@@ -35,7 +35,7 @@ The certificate names the user in its user ID field and their groups in its orga
 
 ### In the admin panel
 
-On **Certificates**, under **VPN users' certificates**, choose the user and how the key comes to be, then **Issue a certificate**:
+On **Keys and certificates**, under **VPN users' certificates**, choose the user and how the key comes to be, then **Issue a certificate**:
 
 ![The VPN users' certificates section: the form to issue a certificate, and the certificates issued so far with buttons to renew and revoke each](/images/panel/certificates-users.png)
 
@@ -52,7 +52,7 @@ In a root shell, such as `sudo -i`, make the key and the certificate with the cl
 
 ```bash
 cd /root &&
-  certtool --generate-privkey --key-type=ecdsa --outfile alex-key.pem &&
+  certtool --generate-privkey --key-type=ecdsa --curve=secp384r1 --outfile alex-key.pem &&
   printf "uid = alex\ncn = alex\nunit = staff\nexpiration_days = 365\nsigning_key\ntls_www_client\n" >alex.tmpl &&
   certtool --generate-certificate --load-privkey alex-key.pem \
     --load-ca-certificate /var/lib/ocpanel/certs/client-ca.pem \
@@ -75,7 +75,7 @@ cd /root &&
 
 ### In the admin panel
 
-On **Certificates**, **Renew** issues a new certificate the same way, naming the user's groups as they are then, and leaves the old one valid until it expires. **Revoke** stops one at once and ends its user's sessions. Removing a user revokes their certificates. While certificates sign users in, the panel also refuses a certificate whose user is locked or no longer in the password file. Every issue, renewal and revocation is in the audit log.
+On **Keys and certificates**, **Renew** issues a new certificate the same way, naming the user's groups as they are then, and leaves the old one valid until it expires. **Revoke** stops one at once and ends its user's sessions. Removing a user revokes their certificates. While certificates sign users in, the panel also refuses a certificate whose user is locked or no longer in the password file. Every issue, renewal and revocation is in the audit log.
 
 ### From the command line
 
@@ -89,6 +89,14 @@ sudo systemctl restart ocpanel
 
 The revocation list is valid for a year, and ocpanel writes it again at every start and once a day. On an OpenRC host, restart with `rc-service` instead of `systemctl`.
 
+## Replace the client CA
+
+To move VPN users to a CA on another kind of key, such as ML-DSA, an owner replaces the client CA on **Keys and certificates**. **Replace** on the VPN users' CA makes a new CA on the kind of key `CERT_KEY_TYPE` names, and new certificates come from it. ocserv trusts both CAs at once, with no restart, so users keep signing in with their old certificates while they get new ones. The new CA's card shows how many users have a certificate from it.
+
+Once they all do, **Retire** on the old CA leaves the new one as the only CA at once; its dialog names anyone still without a certificate from the new CA. Sessions already connected stay connected. Both steps are in the audit log.
+
+The panel replaces the CA only while ocserv.conf's `ca-cert` names `/var/lib/ocpanel/certs/client-ca-bundle.pem`, the bundle of both CAs. If it names `client-ca.pem`, as the lines did in ocpanel 1.1.0 and earlier, change it to the bundle and restart ocserv first. A CA that `CLIENT_CA_CERT` names is yours to replace.
+
 ## Use your own CA
 
 To issue VPN users' certificates from a CA of your own, name its certificate and key in `/etc/ocpanel/ocpanel.env` and restart ocpanel:
@@ -98,4 +106,4 @@ CLIENT_CA_CERT=/etc/pki/vpn/client-ca.pem
 CLIENT_CA_KEY=/etc/pki/vpn/client-ca-key.pem
 ```
 
-ocpanel then signs the certificates and the revocation list with that key, keeps the revocation list and the revoked certificates in `/var/lib/ocpanel/certs`, and makes no CA of its own. The lines on **Certificates** name your CA. ocserv signs in every certificate that CA signs with a user ID in it, so use one that signs nothing else.
+ocpanel then signs the certificates and the revocation list with that key, keeps the revocation list and the revoked certificates in `/var/lib/ocpanel/certs`, and makes no CA of its own. The lines on **Keys and certificates** name the bundle, which then contains your CA. ocserv signs in every certificate that CA signs with a user ID in it, so use one that signs nothing else.

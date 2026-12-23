@@ -1,0 +1,42 @@
+{{- $panel := resources.Get "panel/app.css" -}}
+{{- $tokens := findRE `:root\{color-scheme:light;[^}]*\}|@media \(prefers-color-scheme:dark\)\{:root:where\(:not\(\[data-theme="light"\]\)\)\{color-scheme:dark;[^}]*\}\}|:root\[data-theme="dark"\]\{color-scheme:dark;[^}]*\}` $panel.Content -}}
+{{- if ne (len $tokens) 3 -}}{{- errorf "site: expected the panel's three color token blocks in assets/app.css, found %d" (len $tokens) -}}{{- end -}}
+{{- $geist := resources.Get "panel/fonts/geist-1.9.2.woff2" | fingerprint "sha256" -}}
+{{- $mono := resources.Get "panel/fonts/geist-mono-1.9.2.woff2" | fingerprint "sha256" -}}
+{{- $css := resources.Get "css/site.css" | resources.ExecuteAsTemplate "css/site.css" (dict "tokens" (delimit $tokens "\n") "geist" $geist.RelPermalink "mono" $mono.RelPermalink) | minify | fingerprint "sha384" -}}
+{{- $init := resources.Get "js/theme-init.js" | minify | fingerprint "sha256" -}}
+{{- $htmx := resources.Get "js/vendor/htmx-2.0.11.min.js" | fingerprint "sha384" -}}
+{{- $head := resources.Get "js/vendor/head-support-2.0.5.min.js" | fingerprint "sha384" -}}
+{{- $preload := resources.Get "js/vendor/preload-2.1.2.min.js" | fingerprint "sha384" -}}
+{{- $site := resources.Get "js/site.js" | minify | fingerprint "sha384" -}}
+{{- $logo := resources.Get "panel/logo.svg" | fingerprint "sha256" -}}
+{{- $description := .Description | default site.Params.description -}}
+{{- $title := cond .IsHome (printf "ocpanel: %s" (strings.TrimSuffix "." site.Params.description)) (printf "%s · ocpanel" .Title) -}}
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' '{{ $init.Data.Integrity }}'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'">
+<script>{{ $init.Content | safeJS }}</script>
+<title>{{ $title }}</title>
+<meta name="description" content="{{ $description }}">
+<link rel="canonical" href="{{ .Permalink }}">
+<link rel="preload" href="{{ $geist.RelPermalink }}" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ $css.RelPermalink }}" integrity="{{ $css.Data.Integrity }}">
+<link rel="icon" href="{{ $logo.RelPermalink }}" type="image/svg+xml">
+<link rel="icon" href="/favicon-32x32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"globalViewTransitions":true,"historyCacheSize":10,"refreshOnHistoryMiss":true}'>
+<script src="{{ $htmx.RelPermalink }}" integrity="{{ $htmx.Data.Integrity }}" defer></script>
+<script src="{{ $head.RelPermalink }}" integrity="{{ $head.Data.Integrity }}" defer></script>
+<script src="{{ $preload.RelPermalink }}" integrity="{{ $preload.Data.Integrity }}" defer></script>
+<script src="{{ $site.RelPermalink }}" integrity="{{ $site.Data.Integrity }}" defer></script>
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="ocpanel">
+<meta property="og:title" content="{{ $title }}">
+<meta property="og:description" content="{{ $description }}">
+<meta property="og:url" content="{{ .Permalink }}">
+<meta property="og:image" content="{{ absURL "og.png" }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="ocpanel: {{ strings.TrimSuffix "." site.Params.description }}, beside its dashboard">
+<meta name="twitter:card" content="summary_large_image">

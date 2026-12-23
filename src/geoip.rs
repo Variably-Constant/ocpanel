@@ -233,6 +233,7 @@ pub fn download(key: &Key) -> Result<Vec<u8>, String> {
         .https_only(true)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(100)))
+        .tls_config(crate::tls::client())
         .build()
         .into();
     let token = data_encoding::BASE64.encode(format!("{}:{}", key.account, key.license).as_bytes());
@@ -428,6 +429,7 @@ pub fn download_maxmind(key: &Key, locator: Locator) -> Result<Vec<u8>, String> 
         .https_only(true)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(LOCATOR_TIMEOUT))
+        .tls_config(crate::tls::client())
         .build()
         .into();
     let url = format!(
@@ -612,6 +614,7 @@ pub fn download_lite(locator: Locator, (year, month): (u64, u64)) -> Result<Lite
         .https_only(true)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(LOCATOR_TIMEOUT))
+        .tls_config(crate::tls::client())
         .build()
         .into();
     let url = format!(
@@ -663,7 +666,7 @@ pub struct Maxmind {
     pub wake: Option<std::sync::mpsc::Sender<()>>,
     /// On a plain host, where no country database comes with ocpanel, the
     /// config directory whose `geoip/` keeps DB-IP Country Lite current
-    /// while no key is set; none in the image, which carries its own copy.
+    /// while no key is set; none in the image, which has its own copy.
     pub lite: Option<PathBuf>,
 }
 
@@ -956,7 +959,7 @@ mod tests {
         assert_eq!(
             maxmind.take_job(now).unwrap(),
             Job::Idle,
-            "the image carries its own copy"
+            "the image includes its own copy"
         );
         maxmind.lite = Some(config.to_owned());
         assert_eq!(

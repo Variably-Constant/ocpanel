@@ -3,7 +3,7 @@
 {% if setup.cisco %}<div class="tabs" role="tablist" aria-label="Clients" data-tabs hidden><button class="tab on" type="button" role="tab" id="tab-openconnect" aria-controls="setup-openconnect" aria-selected="true">OpenConnect</button><button class="tab" type="button" role="tab" id="tab-cisco" aria-controls="setup-cisco" aria-selected="false" tabindex="-1">Cisco Secure Client</button></div>{% endif %}</div>
 <div class="card-b setup" id="setup-openconnect"{% if setup.cisco %} role="tabpanel" aria-labelledby="tab-openconnect"{% endif %}>
 <h3 class="setup-t">OpenConnect</h3>
-<pre class="code">{{ setup.command }}</pre>
+<div class="copy-row"><pre class="code" id="setup-command">{{ setup.command }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="setup-command" aria-label="Copy the command" data-tip="Copy the command" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></div>
 <ol class="steps">
 <li>Install an OpenConnect client:
 <ul class="clients">
@@ -22,9 +22,10 @@
 <h3 class="setup-t">Cisco Secure Client</h3>
 <ol class="steps">
 <li>Install Cisco Secure Client from the <a href="https://apps.apple.com/app/cisco-secure-client/id1135064690">App Store</a> on an iPhone, iPad or Mac, or from <a href="https://play.google.com/store/apps/details?id=com.cisco.anyconnect.vpn.android.avf">Google Play</a> on Android.</li>
+{% if let Some(source) = setup.profile %}<li>On a computer, before the first connection, put {% match source %}{% when ProfileSource::Download(href) %}the <a href="{{ href }}" download>AnyConnect profile</a>{% when ProfileSource::Portal(connect) %}the AnyConnect profile from the user portal's <a href="{{ connect }}">Connect page</a>{% when ProfileSource::Administrator %}the AnyConnect profile your administrator gives you{% endmatch %} in Cisco Secure Client's profile folder: <span class="mono">%ProgramData%\Cisco\Cisco Secure Client\VPN\Profile</span> on Windows, <span class="mono">/opt/cisco/secureclient/vpn/profile</span> on macOS and Linux. It turns on Disable Captive Portal Detection: that detection checks the address without the secret, which this server refuses.</li>{% endif %}
 <li>Add a connection to <span class="mono">{{ setup.server }}</span>.</li>
 <li>{{ setup.sign_in }}</li>
-<li>Cisco Secure Client does not check the pin. It trusts the server only if the device trusts the authority that issued the server's certificate. If this container issued that certificate, install the authority's certificate, ca.pem, on the device first.</li>
+<li>Cisco Secure Client does not check the pin. It trusts the server only if the device trusts the authority that issued the server's certificate{% if setup.authorities.is_empty() %}; ask your administrator for that authority's certificate if it does not.{% else %}: install {% for file in setup.authorities %}{% if !loop.first %} and {% endif %}<span class="mono">{{ file.name }}</span>{% endfor %}, under Connection, on the device first.{% endif %}</li>
 </ol>
 </div>
 {% endif %}

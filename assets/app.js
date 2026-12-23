@@ -38,6 +38,30 @@
     root.setAttribute('data-theme', chosen);
   }
 
+  // The sidebar as a rail of icons, each browser's own choice, kept as the
+  // theme is and applied before the page draws.
+  var SIDEBAR = 'ocpanel-sidebar';
+
+  function savedSidebar() {
+    try {
+      return window.localStorage.getItem(SIDEBAR);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function saveSidebar(state) {
+    try {
+      window.localStorage.setItem(SIDEBAR, state);
+    } catch (error) {
+      return;
+    }
+  }
+
+  if (savedSidebar() === 'rail') {
+    root.setAttribute('data-sidebar', 'rail');
+  }
+
   function describe(button) {
     var dark = effective() === 'dark';
     var text = dark ? 'Switch to the light theme' : 'Switch to the dark theme';
@@ -48,6 +72,157 @@
       path.setAttribute('d', dark ? SUN : MOON);
     }
   }
+
+  // A dialog the page needs answered as it opens, such as a certificate to
+  // trust before a web app is saved, opens as a modal on load.
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('dialog[data-open-on-load]').forEach(function (dialog) {
+      dialog.showModal();
+    });
+  });
+
+  // An identity provider's dialog shows the fields its kind of provider, its
+  // source of groups and where it signs people in use. A new kind picks the
+  // groups source it most often has: Microsoft Graph for Entra ID, the Admin
+  // SDK for Google, a claim for the others.
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('form[data-provider-form]').forEach(function (form) {
+      var preset = form.querySelector('[data-provider-preset]');
+      var groups = form.querySelector('[data-provider-groups]');
+      var applies = form.querySelector('[data-provider-applies]');
+      if (!preset || !groups) { return; }
+      var show = function () {
+        form.querySelectorAll('[data-groups-field]').forEach(function (field) {
+          field.hidden = field.getAttribute('data-groups-field') !== groups.value;
+        });
+        form.querySelectorAll('[data-preset-field]').forEach(function (field) {
+          field.hidden = field.getAttribute('data-preset-field') !== preset.value;
+        });
+        var where = applies ? applies.value : 'panel';
+        form.querySelectorAll('[data-applies-field]').forEach(function (field) {
+          field.hidden = where !== 'both' && where !== field.getAttribute('data-applies-field');
+        });
+      };
+      preset.addEventListener('change', function () {
+        var usual = { entra: 'microsoft_graph', google: 'google_admin' };
+        groups.value = usual[preset.value] || 'claim';
+        show();
+      });
+      groups.addEventListener('change', show);
+      if (applies) { applies.addEventListener('change', show); }
+      show();
+    });
+  });
+
+  // An LDAP directory's dialog shows the fields its way of checking
+  // passwords, its source of groups and where it signs people in use. A
+  // groups field lists, space-separated, every source that uses it.
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('form[data-directory-form]').forEach(function (form) {
+      var bind = form.querySelector('[data-directory-bind]');
+      var groups = form.querySelector('[data-directory-groups]');
+      var applies = form.querySelector('[data-directory-applies]');
+      if (!bind || !groups) { return; }
+      var show = function () {
+        form.querySelectorAll('[data-bind-field]').forEach(function (field) {
+          field.hidden = field.getAttribute('data-bind-field') !== bind.value;
+        });
+        form.querySelectorAll('[data-ldap-groups-field]').forEach(function (field) {
+          field.hidden = field.getAttribute('data-ldap-groups-field').split(' ').indexOf(groups.value) < 0;
+        });
+        var where = applies ? applies.value : 'panel';
+        form.querySelectorAll('[data-applies-field]').forEach(function (field) {
+          field.hidden = where !== 'both' && where !== field.getAttribute('data-applies-field');
+        });
+      };
+      bind.addEventListener('change', show);
+      groups.addEventListener('change', show);
+      if (applies) { applies.addEventListener('change', show); }
+      show();
+    });
+  });
+
+  // The Alerts page's dialog for a new channel shows the fields of the kind
+  // chosen. The other kinds' fields are disabled, so they are neither checked
+  // nor sent, and a field marked data-required is required while it shows.
+  // Each audit log area's summary counts the actions ticked in it.
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('form[data-channel-form]').forEach(function (form) {
+      var kind = form.querySelector('[data-channel-kind]');
+      if (!kind) { return; }
+      var show = function () {
+        form.querySelectorAll('[data-kind-field]').forEach(function (field) {
+          var off = field.getAttribute('data-kind-field') !== kind.value;
+          field.hidden = off;
+          field.querySelectorAll('input, select, textarea').forEach(function (input) {
+            input.disabled = off;
+            input.required = !off && input.hasAttribute('data-required');
+          });
+        });
+      };
+      kind.addEventListener('change', show);
+      show();
+    });
+    document.querySelectorAll('details.event-area').forEach(function (area) {
+      var count = area.querySelector('summary .cell-sub');
+      var boxes = area.querySelectorAll('input[type="checkbox"]');
+      if (!count) { return; }
+      area.addEventListener('change', function () {
+        var ticked = 0;
+        boxes.forEach(function (box) { if (box.checked) { ticked += 1; } });
+        count.textContent = ticked + ' of ' + boxes.length;
+      });
+    });
+  });
+
+  // The sidebar's Collapse button needs script, so it shows only with it;
+  // Escape inside the rail closes the slide-out.
+  document.addEventListener('DOMContentLoaded', function () {
+    var toggle = document.querySelector('[data-sidebar-toggle]');
+    if (!toggle) {
+      return;
+    }
+    var sidebar = toggle.closest('.sidebar');
+    var word = toggle.querySelector('span');
+    var labelToggle = function () {
+      var rail = root.getAttribute('data-sidebar') === 'rail';
+      var text = rail ? 'Expand the sidebar' : 'Collapse the sidebar';
+      toggle.setAttribute('aria-label', text);
+      toggle.setAttribute('data-tip', text);
+      word.textContent = rail ? 'Expand' : 'Collapse';
+    };
+    toggle.hidden = false;
+    labelToggle();
+    toggle.addEventListener('click', function () {
+      if (root.getAttribute('data-sidebar') === 'rail') {
+        root.removeAttribute('data-sidebar');
+        saveSidebar('full');
+      } else {
+        root.setAttribute('data-sidebar', 'rail');
+        saveSidebar('rail');
+        toggle.blur();
+      }
+      labelToggle();
+    });
+    sidebar.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && root.getAttribute('data-sidebar') === 'rail' && sidebar.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+    });
+  });
+
+  // The portal's account menu sits open in the header on wide screens and
+  // folds behind its button at phone widths.
+  document.addEventListener('DOMContentLoaded', function () {
+    var phone = window.matchMedia('(max-width: 839px)');
+    var fold = function () {
+      document.querySelectorAll('.portal-menu').forEach(function (menu) {
+        menu.open = !phone.matches;
+      });
+    };
+    fold();
+    phone.addEventListener('change', fold);
+  });
 
   document.addEventListener('DOMContentLoaded', function () {
     var button = document.getElementById('theme-toggle');
@@ -330,7 +505,7 @@
 
   // Fills a chart's row of figures: each series now, and the first series'
   // busiest sample with its time; until there is a sample, the status line
-  // says so instead.
+  // shows that the history is still filling in.
   function figures(card, spec, values) {
     var status = card.querySelector('[data-summary]');
     var row = card.querySelector('[data-figures]');
@@ -501,7 +676,7 @@
   }
 
   function fillTable(card, spec, values) {
-    var holder = card.querySelector('[data-table]');
+    var tableBox = card.querySelector('[data-table]');
     var every = Math.max(1, Math.round(900 / history.interval));
     var rows = ['<table class="t t-keep"><thead><tr><th scope="col">Time</th>'];
     spec.series.forEach(function (series) { rows.push('<th scope="col">' + series.name + '</th>'); });
@@ -514,7 +689,7 @@
       rows.push('</tr>');
     }
     rows.push('</tbody></table>');
-    holder.innerHTML = rows.join('');
+    tableBox.innerHTML = rows.join('');
   }
 
   function drawAll() {
@@ -660,7 +835,15 @@
     var name = document.createElement('strong');
     if (row.name_mono) { name.className = 'mono'; }
     name.textContent = row.name;
-    title.appendChild(name);
+    if (row.user_link) {
+      var link = document.createElement('a');
+      link.className = 'ev-name';
+      link.href = row.user_link;
+      link.appendChild(name);
+      title.appendChild(link);
+    } else {
+      title.appendChild(name);
+    }
     var state = document.createElement('span');
     state.className = 'pill ' + row.state.class;
     state.textContent = row.state.label;
@@ -755,6 +938,252 @@
         pill.textContent = 'Not updating';
         pill.title = error.message;
         announce.textContent = error.message;
+      });
+    }, EVENT_POLL_MS);
+  });
+
+  // Notifications. The bell's popover lists the admin's notifications not
+  // archived, and opening it marks them seen; a row's close button archives
+  // it, and Clear all archives every row shown. Every EVENT_POLL_MS the
+  // page asks for newer ones and shows each as a toast at the bottom right
+  // for TOAST_MS, kept while the pointer or keyboard focus is on it; past
+  // TOASTS_SHOWN at once, one card counts the rest.
+  var TOAST_MS = 8000;
+  var TOASTS_SHOWN = 3;
+
+  document.addEventListener('DOMContentLoaded', function () {
+    var button = document.querySelector('[data-notify-button]');
+    var pop = document.querySelector('[data-notify-pop]');
+    var toasts = document.querySelector('[data-toasts]');
+    if (!button || !pop || !toasts) { return; }
+    var count = button.querySelector('[data-notify-count]');
+    var list = pop.querySelector('[data-notify-list]');
+    var empty = pop.querySelector('[data-notify-empty]');
+    var problem = pop.querySelector('[data-notify-problem]');
+    var clear = pop.querySelector('[data-notify-clear]');
+    var csrf = pop.getAttribute('data-csrf');
+    var closeIcon = pop.getAttribute('data-close-icon');
+    var newest = Number(pop.getAttribute('data-newest')) || 0;
+
+    function setUnread(unread) {
+      count.textContent = String(unread);
+      count.hidden = unread === 0;
+      button.setAttribute('aria-label', unread ? 'Notifications, ' + unread + ' unread' : 'Notifications');
+    }
+
+    function report(message) {
+      problem.textContent = message;
+      problem.hidden = !message;
+    }
+
+    function load(after) {
+      var query = after > 0 ? '?after=' + after : '';
+      return fetch('/api/notifications' + query, { credentials: 'same-origin', cache: 'no-store' }).then(function (response) {
+        if (response.status === 401) { throw new Error('Sign in again to see new notifications.'); }
+        if (!response.ok) { throw new Error('Notifications could not be loaded (' + response.status + ').'); }
+        return response.json();
+      });
+    }
+
+    function send(path, fields) {
+      var body = new URLSearchParams();
+      body.append('csrf', csrf);
+      fields.forEach(function (field) { body.append(field[0], field[1]); });
+      return fetch(path, { method: 'POST', credentials: 'same-origin', body: body }).then(function (response) {
+        if (!response.ok) { throw new Error('The change was not saved (' + response.status + ').'); }
+      });
+    }
+
+    function svg(path) {
+      var space = 'http://www.w3.org/2000/svg';
+      var icon = document.createElementNS(space, 'svg');
+      icon.setAttribute('class', 'ic');
+      icon.setAttribute('viewBox', '0 0 256 256');
+      icon.setAttribute('aria-hidden', 'true');
+      var shape = document.createElementNS(space, 'path');
+      shape.setAttribute('d', path);
+      icon.appendChild(shape);
+      return icon;
+    }
+
+    // A notification as notifications.html draws a row: its icon, title,
+    // words, time and link, and a button labeled `label` that calls `close`.
+    function card(row, tag, label, close) {
+      var item = document.createElement(tag);
+      item.className = 'notify-row' + (row.seen || row.archived ? '' : ' unseen');
+      var mark = document.createElement('span');
+      mark.className = 'notify-ic';
+      mark.setAttribute('aria-hidden', 'true');
+      mark.appendChild(svg(row.icon));
+      var body = document.createElement('div');
+      body.className = 'notify-body';
+      var title = document.createElement('div');
+      title.className = 'notify-title';
+      title.textContent = row.title;
+      var text = document.createElement('div');
+      text.className = 'notify-text';
+      text.textContent = row.text;
+      var meta = document.createElement('div');
+      meta.className = 'notify-meta';
+      var time = document.createElement('time');
+      time.setAttribute('datetime', row.iso);
+      time.setAttribute('data-local-time', 'date');
+      time.textContent = row.when + ' UTC';
+      var link = document.createElement('a');
+      link.href = row.href;
+      link.textContent = row.link;
+      meta.appendChild(time);
+      meta.appendChild(link);
+      body.appendChild(title);
+      body.appendChild(text);
+      body.appendChild(meta);
+      var shut = document.createElement('button');
+      shut.type = 'button';
+      shut.className = 'btn btn-ghost btn-sm btn-icon';
+      shut.setAttribute('aria-label', label);
+      shut.setAttribute('data-tip', label);
+      shut.appendChild(svg(closeIcon));
+      shut.addEventListener('click', close);
+      item.appendChild(mark);
+      item.appendChild(body);
+      item.appendChild(shut);
+      localTimes(item);
+      return item;
+    }
+
+    function settled() {
+      empty.hidden = list.children.length > 0;
+      clear.hidden = list.children.length === 0;
+    }
+
+    function archive(numbers) {
+      return send('/notifications/archive', numbers.map(function (number) { return ['number', String(number)]; }));
+    }
+
+    function fill(rows) {
+      list.replaceChildren();
+      rows.filter(function (row) { return !row.archived; }).forEach(function (row) {
+        var item = card(row, 'li', 'Archive', function () {
+          archive([row.number]).then(function () {
+            item.remove();
+            settled();
+            report('');
+          }).catch(function (error) { report(error.message); });
+        });
+        item.setAttribute('data-number', String(row.number));
+        list.appendChild(item);
+      });
+      settled();
+    }
+
+    // Fills the open popover and marks everything in it seen.
+    function refresh() {
+      return load(0).then(function (data) {
+        fill(data.notifications);
+        report('');
+        var top = data.notifications.length ? data.notifications[0].number : 0;
+        newest = Math.max(newest, top);
+        if (data.unread === 0) { return; }
+        return send('/notifications/seen', [['through', String(top)]]).then(function () { setUnread(0); });
+      }).catch(function (error) { report(error.message); });
+    }
+
+    pop.addEventListener('toggle', function (event) {
+      if (event.newState === 'open') { refresh(); }
+    });
+
+    clear.addEventListener('click', function () {
+      var numbers = Array.prototype.map.call(list.children, function (item) {
+        return Number(item.getAttribute('data-number'));
+      });
+      archive(numbers).then(function () {
+        list.replaceChildren();
+        settled();
+        report('');
+      }).catch(function (error) { report(error.message); });
+    });
+
+    var shown = [];
+    var more = null;
+    var unshown = 0;
+
+    // Calls `done` TOAST_MS after the pointer and keyboard focus last left
+    // `item`.
+    function timed(item, done) {
+      var timer = 0;
+      function start() {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(done, TOAST_MS);
+      }
+      function stop() { window.clearTimeout(timer); }
+      item.addEventListener('pointerenter', stop);
+      item.addEventListener('pointerleave', function () {
+        if (!item.contains(document.activeElement)) { start(); }
+      });
+      item.addEventListener('focusin', stop);
+      item.addEventListener('focusout', function (event) {
+        if (!item.contains(event.relatedTarget) && !item.matches(':hover')) { start(); }
+      });
+      start();
+    }
+
+    function dropMore() {
+      if (!more) { return; }
+      more.remove();
+      more = null;
+      unshown = 0;
+    }
+
+    function countMore() {
+      if (!more) {
+        more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'toast toast-more';
+        more.addEventListener('click', function () {
+          dropMore();
+          pop.showPopover();
+        });
+        toasts.appendChild(more);
+        timed(more, dropMore);
+      }
+      more.textContent = unshown === 1 ? '1 more notification' : unshown + ' more notifications';
+    }
+
+    function toast(row) {
+      if (shown.length >= TOASTS_SHOWN) {
+        unshown += 1;
+        countMore();
+        return;
+      }
+      var item = card(row, 'div', 'Close', function () { dismiss(); });
+      function dismiss() {
+        var at = shown.indexOf(item);
+        if (at < 0) { return; }
+        shown.splice(at, 1);
+        item.remove();
+      }
+      item.classList.add('toast');
+      toasts.insertBefore(item, more);
+      shown.push(item);
+      timed(item, dismiss);
+    }
+
+    var timer = window.setInterval(function () {
+      load(newest).then(function (data) {
+        setUnread(data.unread);
+        if (!data.notifications.length) { return; }
+        newest = Math.max(newest, data.notifications[0].number);
+        var room = Math.max(TOASTS_SHOWN - shown.length, 0);
+        var older = data.notifications.length - room;
+        if (older > 0) {
+          unshown += older;
+          countMore();
+        }
+        data.notifications.slice(0, room).reverse().forEach(toast);
+        if (pop.matches(':popover-open')) { refresh(); }
+      }).catch(function (error) {
+        report(error.message);
+        if (/Sign in again/.test(error.message)) { window.clearInterval(timer); }
       });
     }, EVENT_POLL_MS);
   });
@@ -869,7 +1298,7 @@
       return closed || 'The passkey prompt was closed or ran out of time. Try again when you are ready.';
     }
     if (error.name === 'InvalidStateError') {
-      return 'This device already holds one of your passkeys. Use another device or security key.';
+      return 'This device already has one of your passkeys. Use another device or security key.';
     }
     if (error.name === 'SecurityError') {
       return 'This browser refused a passkey for this address: ' + error.message;
@@ -909,8 +1338,8 @@
             csrf: csrf,
             credential: JSON.stringify(registration(credential))
           });
-        }).then(function (answer) {
-          window.location.assign(answer.next);
+        }).then(function (reply) {
+          window.location.assign(reply.next);
         }).catch(function (error) {
           button.disabled = false;
           showProblem(box, promptProblem(error));
@@ -949,8 +1378,8 @@
           return post(use.getAttribute('data-finish') || '/second-factor/passkey', {
             credential: JSON.stringify(assertion(credential))
           });
-        }).then(function (answer) {
-          window.location.assign(answer.next);
+        }).then(function (reply) {
+          window.location.assign(reply.next);
         }).catch(function (error) {
           use.disabled = false;
           showProblem(box, promptProblem(error, use.getAttribute('data-closed')));
@@ -961,6 +1390,207 @@
 
   // The onboarding kit: Print and Copy work only with this script, so they
   // show only with it, and the client sections become tabs.
+  // The firewall's rules table: its headers sort the rules, and while they
+  // are in the order they are checked in, a row dropped in a new place
+  // moves the rule there in the draft, as its arrows do. The End row stays
+  // last.
+  document.addEventListener('DOMContentLoaded', function () {
+    var table = document.querySelector('[data-rules-table]');
+    if (!table) {
+      return;
+    }
+    var body = table.tBodies[0];
+    var end = body.querySelector('[data-rule-end]');
+    var rows = Array.prototype.slice.call(body.querySelectorAll('[data-rule-row]'));
+    var drop = document.getElementById('rule-drop');
+    var heads = Array.prototype.slice.call(table.querySelectorAll('th[data-sort]'));
+    var svg = 'http://www.w3.org/2000/svg';
+    var keys = {
+      order: function (row) { return Number(row.getAttribute('data-order')); },
+      id: function (row) { return Number(row.getAttribute('data-id')); },
+      rule: function (row) { return row.cells[2].textContent.trim().toLowerCase(); },
+      hits: function (row) { return Number(row.getAttribute('data-hits')); },
+      state: function (row) { return Number(row.getAttribute('data-state')); }
+    };
+    function draggable(on) {
+      rows.forEach(function (row) {
+        row.draggable = on;
+        var handle = row.querySelector('.drag-handle');
+        if (handle) {
+          handle.hidden = !on;
+        }
+      });
+      table.classList.toggle('rules-draggable', on);
+    }
+    function arrange(key, descending) {
+      var by = keys[key];
+      rows.slice().sort(function (a, b) {
+        var x = by(a);
+        var y = by(b);
+        var order = x < y ? -1 : (x > y ? 1 : 0);
+        if (order === 0) {
+          order = keys.order(a) - keys.order(b);
+        }
+        return descending ? -order : order;
+      }).forEach(function (row) {
+        body.insertBefore(row, end);
+      });
+      heads.forEach(function (head) {
+        var path = head.querySelector('.sort-ic path');
+        if (head.getAttribute('data-sort') === key) {
+          head.setAttribute('aria-sort', descending ? 'descending' : 'ascending');
+          path.setAttribute('d', table.getAttribute(descending ? 'data-down' : 'data-up'));
+          path.parentNode.style.visibility = '';
+        } else {
+          head.removeAttribute('aria-sort');
+          path.parentNode.style.visibility = 'hidden';
+        }
+      });
+      draggable(Boolean(drop) && key === 'order' && !descending);
+    }
+    heads.forEach(function (head) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'th-sort';
+      while (head.firstChild) {
+        button.appendChild(head.firstChild);
+      }
+      var icon = document.createElementNS(svg, 'svg');
+      icon.setAttribute('class', 'sort-ic');
+      icon.setAttribute('viewBox', '0 0 256 256');
+      icon.setAttribute('aria-hidden', 'true');
+      icon.appendChild(document.createElementNS(svg, 'path'));
+      button.appendChild(icon);
+      head.appendChild(button);
+      button.addEventListener('click', function () {
+        arrange(head.getAttribute('data-sort'), head.getAttribute('aria-sort') === 'ascending');
+      });
+    });
+    var dragged = null;
+    function clear() {
+      rows.forEach(function (row) {
+        row.classList.remove('drop-before', 'drop-after');
+      });
+    }
+    function below(row, event) {
+      var box = row.getBoundingClientRect();
+      return event.clientY > box.top + box.height / 2;
+    }
+    rows.forEach(function (row) {
+      row.addEventListener('dragstart', function (event) {
+        dragged = row;
+        row.classList.add('dragging');
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', row.getAttribute('data-id'));
+      });
+      row.addEventListener('dragend', function () {
+        row.classList.remove('dragging');
+        dragged = null;
+        clear();
+      });
+      row.addEventListener('dragover', function (event) {
+        if (!dragged || dragged === row) {
+          return;
+        }
+        event.preventDefault();
+        clear();
+        row.classList.add(below(row, event) ? 'drop-after' : 'drop-before');
+      });
+      row.addEventListener('drop', function (event) {
+        if (!dragged || dragged === row) {
+          return;
+        }
+        event.preventDefault();
+        var from = keys.order(dragged) - 1;
+        var to = keys.order(row) - 1 + (below(row, event) ? 1 : 0);
+        if (from < to) {
+          to -= 1;
+        }
+        clear();
+        if (to === from) {
+          return;
+        }
+        drop.querySelector('[name=id]').value = dragged.getAttribute('data-id');
+        drop.querySelector('[name=to]').value = String(to);
+        drop.submit();
+      });
+    });
+    arrange('order', false);
+  });
+
+  // The portal's Apps search narrows every view as the user types: an app
+  // shows while its title or description contains every word, a section while
+  // it shows an app, and the Recent row only while the box is empty. The
+  // form submits the same search to the server without this script.
+  document.addEventListener('DOMContentLoaded', function () {
+    var box = document.querySelector('[data-app-search]');
+    if (!box) {
+      return;
+    }
+    var count = document.getElementById('app-count');
+    var none = document.getElementById('app-none');
+    var recent = document.querySelector('[data-app-recent]');
+    var apps = Array.prototype.slice.call(document.querySelectorAll('[data-app-words]'));
+    var sections = document.querySelectorAll('[data-app-section]');
+    function narrow() {
+      var words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
+      var shown = 0;
+      apps.forEach(function (app) {
+        var appWords = app.getAttribute('data-app-words');
+        var match = words.every(function (word) { return appWords.indexOf(word) !== -1; });
+        app.hidden = !match;
+        if (match) { shown += 1; }
+      });
+      sections.forEach(function (section) {
+        section.hidden = !section.querySelector('[data-app-words]:not([hidden])');
+      });
+      if (recent) { recent.hidden = words.length > 0; }
+      count.hidden = words.length === 0;
+      count.textContent = shown + ' of ' + apps.length + ' apps';
+      none.hidden = shown > 0;
+    }
+    box.addEventListener('input', narrow);
+    box.form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      narrow();
+    });
+  });
+
+  // The VPN users page's selection: the header box picks every user shown,
+  // each [data-bulk-count] says how many are picked, and the bulk actions
+  // wait until one is.
+  document.addEventListener('DOMContentLoaded', function () {
+    var picks = Array.prototype.slice.call(document.querySelectorAll('[data-bulk-pick]'));
+    if (picks.length === 0) {
+      return;
+    }
+    var all = document.querySelector('[data-bulk-all]');
+    var counts = document.querySelectorAll('[data-bulk-count]');
+    var actions = document.querySelectorAll('[data-bulk-action]');
+    document.querySelectorAll('[data-bulk-status]').forEach(function (status) {
+      status.hidden = false;
+    });
+    function update() {
+      var picked = picks.filter(function (box) { return box.checked; }).length;
+      counts.forEach(function (count) {
+        count.textContent = picked === 1 ? '1 user' : picked + ' users';
+      });
+      actions.forEach(function (action) { action.disabled = picked === 0; });
+      if (all) {
+        all.checked = picked === picks.length;
+        all.indeterminate = picked > 0 && picked < picks.length;
+      }
+    }
+    if (all) {
+      all.addEventListener('change', function () {
+        picks.forEach(function (box) { box.checked = all.checked; });
+        update();
+      });
+    }
+    picks.forEach(function (box) { box.addEventListener('change', update); });
+    update();
+  });
+
   document.addEventListener('DOMContentLoaded', function () {
     var print = document.querySelector('[data-print]');
     if (print) {
@@ -1031,7 +1661,7 @@
     document.querySelectorAll('[data-password-choice]').forEach(function (set) {
       var typed = set.querySelector('[data-typed-password]');
       var box = set.querySelector('[data-typed-box]') || typed;
-      var linkBox = set.querySelector('[data-link-box]');
+      var linkEmail = set.form ? set.form.querySelector('[data-link-email]') : null;
       function update() {
         var chosen = set.querySelector('input[name="password_choice"]:checked');
         var typing = Boolean(chosen) && chosen.value === 'type';
@@ -1041,11 +1671,9 @@
           typed.value = '';
           typed.dispatchEvent(new Event('input'));
         }
-        // The setup link's email shows, and is needed, for its choice alone.
-        if (linkBox) {
-          var linking = Boolean(chosen) && chosen.value === 'link';
-          linkBox.hidden = !linking;
-          linkBox.querySelector('input').required = linking;
+        // The form's email is needed for a setup link alone.
+        if (linkEmail) {
+          linkEmail.required = Boolean(chosen) && chosen.value === 'link';
         }
       }
       set.addEventListener('change', update);
@@ -1088,6 +1716,27 @@
       }
       select.addEventListener('change', update);
       update();
+    });
+    // An image file larger than its field takes is refused as it is chosen,
+    // in the server's words and units: KB below a megabyte, else MB to one
+    // decimal place, each rounded up.
+    document.querySelectorAll('input[type=file][data-max-bytes]').forEach(function (input) {
+      var most = Number(input.getAttribute('data-max-bytes'));
+      var role = input.getAttribute('data-role');
+      function amount(bytes) {
+        if (bytes < 1048576) {
+          return Math.ceil(bytes / 1024) + ' KB';
+        }
+        var tenths = Math.ceil(bytes * 10 / 1048576);
+        return (tenths % 10 === 0 ? String(tenths / 10) : (tenths / 10).toFixed(1)) + ' MB';
+      }
+      input.addEventListener('change', function () {
+        var file = input.files && input.files[0];
+        input.setCustomValidity(file && file.size > most
+          ? 'The ' + role + ' image is ' + amount(file.size) + ', over the ' + amount(most) + ' limit.'
+          : '');
+        input.reportValidity();
+      });
     });
   });
 
@@ -1196,8 +1845,8 @@
   window.addEventListener('hashchange', flashTarget);
   document.addEventListener('DOMContentLoaded', flashTarget);
 
-  // The top bar's search box. Each change asks /api/search for what
-  // matches, dropping the answer to an earlier change, and the drop-down
+  // The top bar's search box. Each change requests what matches from
+  // /api/search, dropping the reply to an earlier change, and the drop-down
   // lists every hit best first. The arrow keys pick a hit, Enter follows
   // it, Escape closes the list, and Ctrl+K or / focuses the box unless the
   // cursor is already in a field.
@@ -1295,7 +1944,7 @@
         signal: asked.signal
       }).then(function (response) {
         if (response.status === 401) { throw new Error('Sign in again to search.'); }
-        if (!response.ok) { throw new Error('The search failed: the panel answered ' + response.status + '.'); }
+        if (!response.ok) { throw new Error('The search failed: the panel returned ' + response.status + '.'); }
         return response.json();
       }).then(function (found) {
         if (searching !== asked) { return; }
@@ -1366,5 +2015,98 @@
         searchInput.select();
       }
     });
+  });
+
+  // A setting's ? shows its help on hover or keyboard focus while the
+  // pointer or focus stays on it or its help, and a click or tap pins it
+  // until Escape, a press elsewhere or another click on the ?.
+  document.addEventListener('DOMContentLoaded', function () {
+    var buttons = document.querySelectorAll('[data-help]');
+    if (!buttons.length) { return; }
+    var open = null;
+    var pinned = false;
+    var waiting = 0;
+
+    function popOf(button) {
+      return document.getElementById(button.getAttribute('aria-controls'));
+    }
+
+    function place(button, pop) {
+      var at = button.getBoundingClientRect();
+      var edge = 8;
+      var left = Math.max(edge, Math.min(at.left, window.innerWidth - edge - pop.offsetWidth));
+      var top = at.bottom + 6;
+      if (top + pop.offsetHeight > window.innerHeight - edge) {
+        top = Math.max(edge, at.top - 6 - pop.offsetHeight);
+      }
+      pop.style.left = Math.round(left) + 'px';
+      pop.style.top = Math.round(top) + 'px';
+    }
+
+    function hide() {
+      window.clearTimeout(waiting);
+      if (!open) { return; }
+      var pop = popOf(open);
+      if (pop && pop.matches(':popover-open')) { pop.hidePopover(); }
+      open.setAttribute('aria-expanded', 'false');
+      open = null;
+      pinned = false;
+    }
+
+    function show(button, keep) {
+      window.clearTimeout(waiting);
+      if (open && open !== button) { hide(); }
+      var pop = popOf(button);
+      if (!pop) { return; }
+      if (!pop.matches(':popover-open')) { pop.showPopover(); }
+      place(button, pop);
+      button.setAttribute('aria-expanded', 'true');
+      open = button;
+      pinned = keep;
+    }
+
+    function within(node) {
+      return Boolean(open && node && (open.contains(node) || popOf(open).contains(node)));
+    }
+
+    buttons.forEach(function (button) {
+      button.addEventListener('click', function () {
+        if (open === button && pinned) { hide(); } else { show(button, true); }
+      });
+      button.addEventListener('pointerenter', function (event) {
+        if (event.pointerType === 'touch') { return; }
+        window.clearTimeout(waiting);
+        waiting = window.setTimeout(function () {
+          if (open !== button) { show(button, false); }
+        }, HOVER_MS);
+      });
+      button.addEventListener('pointerleave', function (event) {
+        window.clearTimeout(waiting);
+        if (open === button && !pinned && !within(event.relatedTarget)) { hide(); }
+      });
+      button.addEventListener('focus', function () {
+        if (open !== button && focusVisible(button)) { show(button, false); }
+      });
+      button.addEventListener('blur', function (event) {
+        if (open === button && !pinned && !within(event.relatedTarget)) { hide(); }
+      });
+    });
+    document.querySelectorAll('.help-pop').forEach(function (pop) {
+      pop.addEventListener('pointerleave', function (event) {
+        if (open && !pinned && !within(event.relatedTarget)) { hide(); }
+      });
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && open) { hide(); }
+    });
+    document.addEventListener('pointerdown', function (event) {
+      if (open && !within(event.target)) { hide(); }
+    }, true);
+    window.addEventListener('resize', function () {
+      if (open) { place(open, popOf(open)); }
+    });
+    window.addEventListener('scroll', function () {
+      if (open) { place(open, popOf(open)); }
+    }, true);
   });
 })();

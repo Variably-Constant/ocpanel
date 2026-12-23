@@ -1,8 +1,8 @@
 # Publishes a release when a version tag vX.Y.Z is pushed, and puts its
-# packages on packages.variablyconstant.com. The tag must name the crate's
+# packages on packages.ocpanel.app. The tag must name the crate's
 # version, and the release notes are that version's CHANGELOG.md entry.
 #
-# The release carries:
+# The release contains:
 # - the source archive, made with git archive, which leaves the wiki out as
 #   .gitattributes says, and its SHA-256;
 # - for x86_64, aarch64 and armv7, a static ocpanel built for the
@@ -13,12 +13,12 @@
 # - SHA256SUMS over every file, and SHA256SUMS.asc, its OpenPGP signature.
 # The publish job then puts the packages into the site's apt, dnf and apk
 # repositories, newest only, signs them, and pushes the site to
-# Variably-Constant/packages as one commit.
+# Variably-Constant/ocpanel-packages as one commit.
 #
-# The release environment holds the secrets: OPENPGP_SIGNING_KEY, the
+# The release environment has the secrets: OPENPGP_SIGNING_KEY, the
 # armored OpenPGP private key without a passphrase; APK_SIGNING_KEY, the RSA
 # private key in PEM; and PACKAGES_DEPLOY_KEY, a deploy key that can push to
-# Variably-Constant/packages alone.
+# Variably-Constant/ocpanel-packages alone.
 name: Release
 
 on:
@@ -79,29 +79,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The runner's own platform links with the image's gcc, and the others
-      # cross-compile with zig, as docker-openconnect's image builds them.
-      # No target CPU is set: each target's default is its architecture's
-      # baseline, and cargo-zigbuild hands a set one to zig, whose generic
-      # ARM CPU cannot assemble the bx instruction in musl's ARM code.
+      # CI builds with the same script, so a change that breaks a release's
+      # build fails CI on main before a tag is pushed.
       - name: Build the static binary for ${{ matrix.arch }}
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          docker run --rm -v "$PWD:/src" -w /src -e TARGET \
-            -e CARGO_TARGET_DIR=/tmp/target \
-            rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 \
-            sh -euc '
-              rustup target add "$TARGET"
-              if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
-                cargo build --locked --release --target "$TARGET"
-              else
-                apk add --no-cache zig
-                (cd / && cargo install --locked cargo-zigbuild@0.24.1)
-                ulimit -Sn "$(ulimit -Hn)"
-                cargo zigbuild --locked --release --target "$TARGET"
-              fi
-              install -D -m 0755 "/tmp/target/$TARGET/release/ocpanel" /src/out/ocpanel'
+        run: sh packaging/build-binary.sh "$TARGET" out docker
       - name: Pack it with the installer
         env:
           ARCH: ${{ matrix.arch }}
@@ -111,7 +94,8 @@ jobs:
           dir=ocpanel-$version-$ARCH-linux
           mkdir -p "dist/$dir"
           cp out/ocpanel packaging/install.sh packaging/session-hook packaging/ocpanel.service \
-            packaging/ocpanel.openrc LICENSE "dist/$dir/"
+            packaging/ocpanel.openrc packaging/ocpanel-failover.service \
+            packaging/ocpanel-failover.openrc LICENSE "dist/$dir/"
           tar -czf "dist/$dir.tar.gz" -C dist "$dir"
           cp out/ocpanel "dist/ocpanel-$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -146,16 +130,16 @@ jobs:
           keys=$RUNNER_TEMP/keys
           mkdir -p "$keys"
           (umask 077 && printf '%s\n' "$OPENPGP_SIGNING_KEY" >"$keys/openpgp.asc")
-          (umask 077 && printf '%s\n' "$APK_SIGNING_KEY" >"$keys/packages.variablyconstant.com.rsa")
-          openssl rsa -in "$keys/packages.variablyconstant.com.rsa" -pubout \
-            -out "$keys/packages.variablyconstant.com.rsa.pub"
+          (umask 077 && printf '%s\n' "$APK_SIGNING_KEY" >"$keys/packages.ocpanel.app.rsa")
+          openssl rsa -in "$keys/packages.ocpanel.app.rsa" -pubout \
+            -out "$keys/packages.ocpanel.app.rsa.pub"
           export GNUPGHOME=$RUNNER_TEMP/gnupg
           mkdir -m 0700 "$GNUPGHOME"
           gpg --batch --quiet --import "$keys/openpgp.asc"
           {
             echo "GNUPGHOME=$GNUPGHOME"
             echo "OPENPGP_SIGNING_KEY_FILE=$keys/openpgp.asc"
-            echo "APK_SIGNING_KEY_FILE=$keys/packages.variablyconstant.com.rsa"
+            echo "APK_SIGNING_KEY_FILE=$keys/packages.ocpanel.app.rsa"
           } >>"$GITHUB_ENV"
       # The archive is checked against the release's checksums before use.
       - name: Install nfpm
@@ -214,7 +198,7 @@ jobs:
           path: ocpanel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: Variably-Constant/packages
+          repository: Variably-Constant/ocpanel-packages
           ssh-key: ${{ secrets.PACKAGES_DEPLOY_KEY }}
           path: site
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -229,13 +213,13 @@ jobs:
           keys=$RUNNER_TEMP/keys
           mkdir -p "$keys"
           (umask 077 && printf '%s\n' "$OPENPGP_SIGNING_KEY" >"$keys/openpgp.asc")
-          (umask 077 && printf '%s\n' "$APK_SIGNING_KEY" >"$keys/packages.variablyconstant.com.rsa")
-          openssl rsa -in "$keys/packages.variablyconstant.com.rsa" -pubout \
-            -out "$keys/packages.variablyconstant.com.rsa.pub"
+          (umask 077 && printf '%s\n' "$APK_SIGNING_KEY" >"$keys/packages.ocpanel.app.rsa")
+          openssl rsa -in "$keys/packages.ocpanel.app.rsa" -pubout \
+            -out "$keys/packages.ocpanel.app.rsa.pub"
           OPENPGP_SIGNING_KEY_FILE=$keys/openpgp.asc \
-            APK_SIGNING_KEY_FILE=$keys/packages.variablyconstant.com.rsa \
+            APK_SIGNING_KEY_FILE=$keys/packages.ocpanel.app.rsa \
             sh ocpanel/packaging/build-repositories.sh site packages docker
-          echo packages.variablyconstant.com >site/CNAME
+          echo packages.ocpanel.app >site/CNAME
           touch site/.nojekyll
       - name: Publish the site as one commit
         working-directory: site

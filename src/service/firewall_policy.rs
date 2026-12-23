@@ -3,11 +3,12 @@
 //! the draft to the firewall, and dropping it; and for its Devices tab, the
 //! VPN clients and the neighbors the server has seen.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
+use crate::exclusive::Exclusive;
 use crate::net::Network;
 use crate::policy::{
     Address, AddressGroup, Device as PolicyDevice, Keeper, Policy, Rule as PolicyRule,
@@ -18,13 +19,13 @@ use crate::scan;
 
 /// Whether CLIENT_TO_CLIENT in the environment keeps the isolation rule,
 /// as firewall.sh passes it to the helper.
-fn isolation_kept() -> bool {
+pub(super) fn isolation_kept() -> bool {
     std::env::var_os("PANEL_CLIENT_TO_CLIENT_SET").is_some_and(|value| value == "true")
 }
 
 /// A device name for `found`: its NetBIOS name, else the first label of its
 /// reverse DNS name, else its address. A character a name does not allow
-/// becomes a hyphen, and the name keeps to 56 characters, leaving room for a
+/// becomes a hyphen, and the name stays within 56 characters, leaving room for a
 /// number after it.
 fn found_name(found: &scan::Found) -> String {
     let label = found
@@ -142,10 +143,10 @@ impl Service {
     pub(super) fn scan_progress(&self) -> Result<Option<scan::Progress>, String> {
         match &self.scan {
             None => Ok(None),
-            Some(running) => match running.progress.lock() {
+            Some(running) => match running.progress.claim() {
                 Ok(progress) => Ok(Some(progress.clone())),
-                Err(poisoned) => Err(format!(
-                    "the scan's progress is unusable after a failure: {poisoned}"
+                Err(broken) => Err(format!(
+                    "the scan's progress is unusable after a failure: {broken}"
                 )),
             },
         }
@@ -179,7 +180,7 @@ impl Service {
             });
         }
         let settings = scan::Settings::open(&self.scan_settings)?;
-        let progress = Arc::new(Mutex::new(scan::Progress::start(
+        let progress = Arc::new(Exclusive::new(scan::Progress::start(
             network,
             &session.admin,
             now,
@@ -274,7 +275,7 @@ impl Service {
             "firewall.scan",
             Outcome::Allowed,
             &format!(
-                "set scans to {rate}, ports {}, and {} s for each probe's answer",
+                "set scans to {rate}, ports {}, and {} s for each probe's reply",
                 ports.join(", "),
                 settings.wait_seconds
             ),
@@ -284,7 +285,7 @@ impl Service {
 
     /// Puts the hosts at `addresses` the last scan found into the draft:
     /// each as a device, unless a device has its address already, and an
-    /// address group `group` holding them all. Needs an owner or operator.
+    /// address group `group` containing them all. Needs an owner or operator.
     pub(super) fn add_found(
         &mut self,
         token: &str,
@@ -374,7 +375,7 @@ impl Service {
             };
             Ok(format!(
                 "added to the draft {devices} the scan of {network} found, and the address group \
-                 {group} holding {hosts}{unread}"
+                 {group} containing {hosts}{unread}"
             ))
         });
         match made {
@@ -518,7 +519,7 @@ fn rule_of(id: u64, form: &RuleForm, by: &str, created: u64) -> PolicyRule {
 /// Makes `edit` in `draft`, whose applied policy is `applied`, for `admin`
 /// at `now`; what it did, for the audit log. While `kept`, the isolation
 /// rule is CLIENT_TO_CLIENT's to set, and only its place can change.
-fn change_draft(
+pub(super) fn change_draft(
     draft: &mut Policy,
     applied: &Policy,
     edit: &FirewallEdit,

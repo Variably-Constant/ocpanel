@@ -1,0 +1,24 @@
+{% extends "portal_shell.html" %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">{% if first %}Your key file{% else %}Your new key file{% endif %}</h1><p class="sub">{% if first %}Valid until{% else %}From the new CA, valid until{% endif %} <time datetime="{{ until.iso }}" data-local-time="date">{{ until.text }} UTC</time></p></div></div>
+<section class="card" aria-labelledby="key-title">
+<div class="card-h"><h2 class="card-t" id="key-title">Key file</h2><span class="pill pill-warn">Shown only now</span></div>
+<div class="card-b stack">
+<p>Download the file and note the passphrase now. Neither is kept here.</p>
+<dl class="kv">
+<dt>Passphrase</dt><dd><span class="copy-row"><span class="mono" id="key-passphrase">{{ key_file.passphrase }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="key-passphrase" aria-label="Copy the passphrase" data-tip="Copy the passphrase" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></span></dd>
+<dt>Encryption</dt><dd>{{ key_file.encryption }}</dd>
+</dl>
+<div><a class="btn btn-primary btn-icon" href="data:application/x-pkcs12;base64,{{ key_file.p12_base64 }}" download="{{ user }}.p12" aria-label="Download {{ user }}.p12" data-tip="Download {{ user }}.p12"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DOWNLOAD_SIMPLE }}"></path></svg></a></div>
+</div>
+</section>
+<section class="card" aria-labelledby="use-title">
+<div class="card-h"><h2 class="card-t" id="use-title">Connecting with it</h2></div>
+<div class="card-b stack">
+<p>OpenConnect asks for the passphrase:</p>
+<pre class="code">openconnect --certificate {{ user }}.p12 {% for pin in pins %}--servercert {{ pin }} {% endfor %}{{ url }}</pre>
+<p>Cisco Secure Client and AnyConnect use the certificate once {{ user }}.p12 is imported into the device's certificate store. On Windows, macOS, iOS and Android, opening the file imports it.</p>
+</div>
+</section>
+<p><a class="btn btn-icon" href="/" aria-label="Back to Connect to the VPN" data-tip="Back to Connect to the VPN"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a></p>
+{% endblock %}

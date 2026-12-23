@@ -1,15 +1,16 @@
-//! The network scan's probes and what their answers say: the addresses a
+//! The network scan's probes and what their replies show: the addresses a
 //! scan covers, an ICMP echo request and its reply, a reverse DNS (PTR)
-//! query and its answer, and a NetBIOS node status query and the
-//! workstation name in its answer.
+//! query and its reply, and a NetBIOS node status query and the
+//! workstation name in its reply.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exclusive::Exclusive;
 use crate::net::Network;
 
 /// What a scan probes, and how.
@@ -18,18 +19,18 @@ pub struct Plan {
     pub ports: Vec<u16>,
     /// Probes a second; none to send as fast as the sockets go.
     pub rate: Option<u32>,
-    /// How long each probe waits for its answer.
+    /// How long each probe waits for its reply.
     pub wait: Duration,
     /// The resolver reverse lookups go to; none to make none.
     pub resolver: Option<IpAddr>,
 }
 
-/// A host that answered a scan.
+/// A host that replied to a scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Found {
     pub address: IpAddr,
-    /// Whether it answered the echo request.
+    /// Whether it replied to the echo request.
     pub pinged: bool,
     /// Its open ports from the plan's list.
     pub open: Vec<u16>,
@@ -44,27 +45,27 @@ pub enum Step {
     /// One more address has had every probe.
     Probed,
     Found(Found),
-    /// An answer or a query went wrong without stopping the scan.
+    /// A reply or a query went wrong without stopping the scan.
     Problem(String),
 }
 
 /// What runs a scan, on a thread of its own: the scanner on Linux, a
 /// stand-in elsewhere. It writes each step into the progress, sets the
 /// progress's state when it ends, and ends early once the flag is set.
-pub type Engine = fn(Plan, Arc<AtomicBool>, Arc<Mutex<Progress>>);
+pub type Engine = fn(Plan, Arc<AtomicBool>, Arc<Exclusive<Progress>>);
 
 /// A scan the helper started: the progress its thread writes, and the flag
 /// that stops it.
 pub struct Running {
-    pub progress: Arc<Mutex<Progress>>,
+    pub progress: Arc<Exclusive<Progress>>,
     pub stop: Arc<AtomicBool>,
 }
 
 /// The engine of the development server and the tests: of the network's
-/// addresses, the first answers as a router and the fifteenth as a printer,
+/// addresses, the first replies as a router and the fifteenth as a printer,
 /// and every address counts as probed, unless the flag stops it first.
 #[cfg(any(test, debug_assertions))]
-pub fn sample_engine(plan: Plan, stop: Arc<AtomicBool>, progress: Arc<Mutex<Progress>>) {
+pub fn sample_engine(plan: Plan, stop: Arc<AtomicBool>, progress: Arc<Exclusive<Progress>>) {
     let found = |address: IpAddr, index: usize| match index {
         0 => Some(Found {
             address,
@@ -82,12 +83,10 @@ pub fn sample_engine(plan: Plan, stop: Arc<AtomicBool>, progress: Arc<Mutex<Prog
         }),
         _ => None,
     };
-    let mut progress = match progress.lock() {
+    let mut progress = match progress.claim() {
         Ok(progress) => progress,
-        Err(poisoned) => {
-            eprintln!(
-                "ocpanel: the sample scan's progress is unusable after a failure: {poisoned}"
-            );
+        Err(broken) => {
+            eprintln!("ocpanel: the sample scan's progress is unusable after a failure: {broken}");
             return;
         }
     };
@@ -126,13 +125,13 @@ pub fn first_nameserver(text: &str) -> Result<Option<IpAddr>, String> {
     Ok(None)
 }
 
-/// The file in the data directory holding the scan settings.
+/// The file in the data directory with the scan settings.
 pub const SETTINGS_FILE: &str = "scan-settings.json";
 
 /// The ports a scan tries unless an admin sets others: common services.
 pub const DEFAULT_PORTS: [u16; 11] = [21, 22, 23, 53, 80, 139, 443, 445, 3389, 8080, 8443];
 
-/// How long each probe waits for its answer unless an admin sets otherwise.
+/// How long each probe waits for its reply unless an admin sets otherwise.
 pub const DEFAULT_WAIT_SECONDS: u32 = 2;
 
 /// How an admin set scans to run.
@@ -144,7 +143,7 @@ pub struct Settings {
     pub rate: Option<u32>,
     /// The TCP ports each address is tried on.
     pub ports: Vec<u16>,
-    /// How long each probe waits for its answer, in seconds.
+    /// How long each probe waits for its reply, in seconds.
     pub wait_seconds: u32,
 }
 
@@ -180,7 +179,7 @@ impl Settings {
             return Err("a scan's rate must be at least 1 probe a second".to_owned());
         }
         if self.wait_seconds == 0 {
-            return Err("a probe must wait at least 1 s for its answer".to_owned());
+            return Err("a probe must wait at least 1 s for its reply".to_owned());
         }
         let mut seen = std::collections::BTreeSet::new();
         for port in &self.ports {
@@ -245,7 +244,7 @@ pub struct Progress {
     #[serde(with = "u128_text")]
     pub probed: u128,
     pub found: Vec<Found>,
-    /// How many answers or queries went wrong without stopping it, and the
+    /// How many replies or queries went wrong without stopping it, and the
     /// first of them; each also goes to the container log.
     pub problems: u64,
     pub first_problem: Option<String>,
@@ -289,7 +288,7 @@ const ECHO_REPLY_V4: u8 = 0;
 const ECHO_REQUEST_V6: u8 = 128;
 const ECHO_REPLY_V6: u8 = 129;
 
-/// What an echo request carries after its header.
+/// What an echo request contains after its header.
 const ECHO_PAYLOAD: &[u8; 8] = b"ocpanel\0";
 
 /// DNS's PTR record type and its Internet class.
@@ -304,9 +303,9 @@ const NAME_GROUP: u16 = 0x8000;
 
 /// The first and last addresses a scan of `network` probes, as numbers:
 /// every address of an IPv4 network but its network and broadcast
-/// addresses, unless it holds two or fewer; every address of an IPv6
+/// addresses, unless it has two or fewer; every address of an IPv6
 /// network but its first, the subnet-router anycast address, unless it
-/// holds one.
+/// has one.
 fn host_span(network: &Network) -> (u128, u128) {
     let (first, last) = match network.edges() {
         (IpAddr::V4(first), IpAddr::V4(last)) => {
@@ -407,7 +406,7 @@ pub fn echo_request(v6: bool, id: u16, sequence: u16) -> Vec<u8> {
     packet
 }
 
-/// The id and sequence of the echo reply `packet` holds: for IPv4 after
+/// The id and sequence of the echo reply `packet` contains: for IPv4 after
 /// the IP header a raw socket reads with it, for IPv6 alone. None for any
 /// other ICMP message.
 pub fn echo_reply(v6: bool, packet: &[u8]) -> Option<(u16, u16)> {
@@ -479,7 +478,7 @@ fn word(packet: &[u8], at: usize) -> Result<u16, String> {
     match packet.get(at..at + 2) {
         Some([high, low]) => Ok(u16::from_be_bytes([*high, *low])),
         Some(_) | None => Err(format!(
-            "an answer of {} bytes ends before byte {}",
+            "a reply of {} bytes ends before byte {}",
             packet.len(),
             at + 2
         )),
@@ -495,7 +494,7 @@ fn name_at(packet: &[u8], at: usize) -> Result<(String, usize), String> {
     for _ in 0..128 {
         let length = *packet
             .get(position)
-            .ok_or_else(|| format!("a name runs past the answer's end at byte {position}"))?;
+            .ok_or_else(|| format!("a name runs past the reply's end at byte {position}"))?;
         match length {
             0 => {
                 let end = match end {
@@ -515,37 +514,37 @@ fn name_at(packet: &[u8], at: usize) -> Result<(String, usize), String> {
                 let start = position + 1;
                 let label = packet
                     .get(start..start + usize::from(length))
-                    .ok_or_else(|| format!("a label runs past the answer's end at byte {start}"))?;
+                    .ok_or_else(|| format!("a label runs past the reply's end at byte {start}"))?;
                 labels.push(String::from_utf8_lossy(label).into_owned());
                 position = start + usize::from(length);
             }
         }
     }
-    Err("a name in the answer points in a loop".to_owned())
+    Err("a name in the reply points in a loop".to_owned())
 }
 
-/// The name the DNS answer `packet` to query `id` gives in its first PTR
-/// record; none when it holds no PTR record or says the name does not
-/// exist. An answer to another query, or a malformed one, is an error.
-pub fn ptr_answer(id: u16, packet: &[u8]) -> Result<Option<String>, String> {
+/// The name the DNS reply `packet` to query `id` gives in its first PTR
+/// record; none when it has no PTR record or reports that the name does not
+/// exist. A reply to another query, or a malformed one, is an error.
+pub fn ptr_name(id: u16, packet: &[u8]) -> Result<Option<String>, String> {
     if word(packet, 0)? != id {
-        return Err("the answer is to another query".to_owned());
+        return Err("the reply is to another query".to_owned());
     }
     let flags = word(packet, 2)?;
     if flags & 0x8000 == 0 {
-        return Err("the packet is a query, not an answer".to_owned());
+        return Err("the packet is a query, not a reply".to_owned());
     }
     if flags & 0x000f != 0 {
         return Ok(None);
     }
     let questions = word(packet, 4)?;
-    let answers = word(packet, 6)?;
+    let records = word(packet, 6)?;
     let mut at = 12;
     for _ in 0..questions {
         let (_name, end) = name_at(packet, at)?;
         at = end + 4;
     }
-    for _ in 0..answers {
+    for _ in 0..records {
         let (_name, end) = name_at(packet, at)?;
         let kind = word(packet, end)?;
         let length = usize::from(word(packet, end + 8)?);
@@ -577,13 +576,13 @@ pub fn nbstat_query(id: u16) -> Vec<u8> {
     packet
 }
 
-/// The workstation name the node status answer `packet` to query `id`
+/// The workstation name the node status reply `packet` to query `id`
 /// lists: its first unique name of suffix 0x00, without the padding. None
-/// when it lists none; an answer to another query or a malformed one is an
+/// when it lists none; a reply to another query or a malformed one is an
 /// error.
 pub fn nbstat_name(id: u16, packet: &[u8]) -> Result<Option<String>, String> {
     if word(packet, 0)? != id {
-        return Err("the answer is to another query".to_owned());
+        return Err("the reply is to another query".to_owned());
     }
     let (_name, end) = name_at(packet, 12)?;
     if word(packet, end)? != TYPE_NBSTAT {
@@ -592,15 +591,15 @@ pub fn nbstat_name(id: u16, packet: &[u8]) -> Result<Option<String>, String> {
     let data = end + 10;
     let count = *packet
         .get(data)
-        .ok_or("the node status answer ends before its name count")?;
+        .ok_or("the node status reply ends before its name count")?;
     for index in 0..usize::from(count) {
         let entry = data + 1 + index * 18;
         let name = packet
             .get(entry..entry + 15)
-            .ok_or("the node status answer ends inside its names")?;
+            .ok_or("the node status reply ends inside its names")?;
         let suffix = *packet
             .get(entry + 15)
-            .ok_or("the node status answer ends inside its names")?;
+            .ok_or("the node status reply ends inside its names")?;
         let flags = word(packet, entry + 16)?;
         if suffix == 0 && flags & NAME_GROUP == 0 {
             let text = String::from_utf8_lossy(name).trim_end().to_owned();
@@ -713,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn an_echo_request_carries_its_id_and_a_valid_checksum() {
+    fn an_echo_request_has_its_id_and_a_valid_checksum() {
         let request = echo_request(false, 0x1234, 7);
         assert_eq!(&request[..2], &[ECHO_REQUEST_V4, 0]);
         assert_eq!(&request[4..8], &[0x12, 0x34, 0, 7]);
@@ -746,7 +745,7 @@ mod tests {
         assert!(v6.ends_with("0.0.d.f.ip6.arpa"), "{v6}");
     }
 
-    /// The answer a resolver gives to `query` with one PTR record naming
+    /// The reply a resolver gives to `query` with one PTR record naming
     /// `name`, pointing back at the question's name.
     fn ptr_reply(query: &[u8], name: &str) -> Vec<u8> {
         let mut reply = query.to_vec();
@@ -766,20 +765,20 @@ mod tests {
     }
 
     #[test]
-    fn a_ptr_answer_gives_the_name() {
+    fn a_ptr_reply_gives_the_name() {
         let query = ptr_query(0x4242, "10.20.0.15".parse().unwrap());
         let reply = ptr_reply(&query, "printer.lab.example");
         assert_eq!(
-            ptr_answer(0x4242, &reply).unwrap().as_deref(),
+            ptr_name(0x4242, &reply).unwrap().as_deref(),
             Some("printer.lab.example")
         );
-        assert!(ptr_answer(0x4343, &reply).is_err());
-        assert!(ptr_answer(0x4242, &query).is_err());
+        assert!(ptr_name(0x4343, &reply).is_err());
+        assert!(ptr_name(0x4242, &query).is_err());
         let mut missing = query.clone();
         missing[2] = 0x81;
         missing[3] = 0x83;
-        assert_eq!(ptr_answer(0x4242, &missing).unwrap(), None);
-        assert!(ptr_answer(0x4242, &reply[..reply.len() - 3]).is_err());
+        assert_eq!(ptr_name(0x4242, &missing).unwrap(), None);
+        assert!(ptr_name(0x4242, &reply[..reply.len() - 3]).is_err());
     }
 
     #[test]
@@ -789,10 +788,10 @@ mod tests {
         reply[7] = 1;
         let at = reply.len();
         reply.extend_from_slice(&[0xc0, u8::try_from(at).unwrap()]);
-        assert!(ptr_answer(1, &reply).is_err());
+        assert!(ptr_name(1, &reply).is_err());
     }
 
-    /// A node status answer to `id` listing `names`, each with its suffix
+    /// A node status reply to `id` listing `names`, each with its suffix
     /// and whether it is a group name.
     fn nbstat_reply(id: u16, names: &[(&str, u8, bool)]) -> Vec<u8> {
         let mut reply = nbstat_query(id);

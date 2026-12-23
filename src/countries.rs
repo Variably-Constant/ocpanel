@@ -40,7 +40,7 @@ impl Countries {
         Ok(Countries { reader })
     }
 
-    /// A database held in memory, as a download before it is installed.
+    /// A database kept in memory, as a download before it is installed.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Countries, String> {
         let reader = Reader::from_source(bytes)
             .map_err(|error| format!("the data is not a country database: {error}"))?;
@@ -236,6 +236,99 @@ pub fn write_stored(path: &Path, stored: &Stored) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(stored)
         .map_err(|error| format!("the country rules cannot be written: {error}"))?;
     files::write_private(path, &text)
+}
+
+/// The countries a new server's rules block from its first start: Iran and
+/// North Korea, the two on FATF's call for action, OFAC's sanctioned
+/// jurisdictions and the main cyber threats of the US Annual Threat
+/// Assessment alike.
+pub const NEW_SERVER_BLOCKS: [&str; 2] = ["IR", "KP"];
+
+/// Starts a new server's country rules at `path`: the rule blocks
+/// NEW_SERVER_BLOCKS, unless `here`, the code of the country this server's
+/// address is in, is one of them, when no rule is written and the rules stay
+/// off. Rules stored already are left as they are. Returns the rules written.
+pub fn start_new_server(path: &Path, here: Option<&str>) -> Result<Option<Stored>, String> {
+    match fs::metadata(path) {
+        Ok(_metadata) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    }
+    if here.is_some_and(|code| NEW_SERVER_BLOCKS.contains(&code)) {
+        return Ok(None);
+    }
+    if let Some(parent) = path.parent() {
+        files::create_private_dir(parent)?;
+    }
+    let stored = Stored {
+        rule: "block".to_owned(),
+        countries: NEW_SERVER_BLOCKS
+            .iter()
+            .map(|code| (*code).to_owned())
+            .collect(),
+    };
+    write_stored(path, &stored)?;
+    Ok(Some(stored))
+}
+
+/// Starts a new server's country rules from the environment `get` reads, as
+/// the entrypoint asks at a first start with an empty CONFIG_DIR: finds the
+/// country this server is in and calls [`start_new_server`]. A country that
+/// cannot be found counts as none of NEW_SERVER_BLOCKS. Returns a line for
+/// the log.
+pub fn start_new_server_rules<F>(get: &F) -> Result<String, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let config_dir = crate::config::config_dir(get).map_err(|error| error.to_string())?;
+    let (here, how) = match country_here(get, &config_dir) {
+        Ok(Some(code)) => (
+            Some(code.clone()),
+            format!("this server's address is in {code}"),
+        ),
+        Ok(None) => (
+            None,
+            "the country database places this server's address in no country".to_owned(),
+        ),
+        Err(why) => (None, format!("this server's country is unknown: {why}")),
+    };
+    let written = start_new_server(&stored_path(&config_dir), here.as_deref())?;
+    Ok(match (written, here) {
+        (Some(stored), _here) => format!(
+            "country rules: a new server blocks {}; {how}",
+            stored.countries.join(", ")
+        ),
+        (None, Some(code)) if NEW_SERVER_BLOCKS.contains(&code.as_str()) => {
+            format!("country rules: a new server in {code} blocks no country")
+        }
+        (None, _here) => "country rules: the stored rules stay as they are".to_owned(),
+    })
+}
+
+/// The code of the country the country database places this server in: the
+/// address VPN_ADDRESS, SRV_CN or PANEL_HOSTNAME names, or the first address
+/// its host name resolves to that the database places in a country.
+fn country_here<F>(get: &F, config_dir: &Path) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let address = crate::config::vpn_address(get).map_err(|error| error.to_string())?;
+    let named = Named::open(&database_path(config_dir)?)?;
+    let candidates: Vec<IpAddr> = match &address.host {
+        crate::config::Host::Address(ip) => vec![*ip],
+        crate::config::Host::Name(name) => {
+            std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), address.port))
+                .map_err(|error| format!("{name} cannot be looked up: {error}"))?
+                .map(|socket| socket.ip())
+                .collect()
+        }
+    };
+    for candidate in candidates {
+        if let Some(code) = named.countries.lookup(candidate)? {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
 }
 
 /// What the container's environment gives the country rules: the rule and
@@ -436,7 +529,7 @@ fn load_nft(input: Option<&RuleInput>, config_dir: &Path) -> Result<(), String> 
     } else {
         Loaded::default()
     };
-    for script in nft_loads(input, &ranges(&v4)?, &ranges(&v6)?, &loaded) {
+    for script in nft_loads(input, &ranges(&v4)?, &ranges(&v6)?, &loaded)? {
         run_nft(&script)?;
     }
     Ok(())
@@ -819,9 +912,11 @@ pub fn drop_count(listing: &str) -> Result<(u64, u64), String> {
 /// netlink batch, which must fit the socket's send buffer, and a container
 /// in a user namespace cannot raise that buffer past the host's
 /// net.core.wmem_max: there, with the default limit, a batch of about 5,600
-/// ranges loads and one of about 11,000 does not. nft reads a set's
-/// elements back before each batch it adds to the set, so each batch of
-/// listed networks fills a set of its own.
+/// ranges loads and one of about 11,000 does not. Before an add element into
+/// an interval set, or into a set with auto-merge, nft 1.1 reads back the
+/// elements of every set in the ruleset, so each batch of listed networks is
+/// a set of its own, declared with its elements, which nft does not read
+/// back.
 const BATCH: usize = 4000;
 
 /// Loopback, private, link-local and shared ranges, which belong to no
@@ -1068,7 +1163,7 @@ pub fn ranges(networks: &[Network]) -> Result<Vec<String>, String> {
 
 /// `networks`, all of one family, as the fewest networks that cover the
 /// same addresses, each with a prefix of at least 1, as ipset's hash:net
-/// sets take them, since they hold no first-last range of IPv6 addresses.
+/// sets take them, since they cannot contain a first-last range of IPv6 addresses.
 pub fn blocks(networks: &[Network]) -> Result<Vec<String>, String> {
     let (v4, joined) = spans(networks)?;
     let widest = if v4 { 31 } else { 127 };
@@ -1153,11 +1248,18 @@ fn range_text(v4: bool, first: u128, last: u128) -> String {
 /// and `v6`, the listed countries' networks as `ranges` joins them.
 ///
 /// The first script makes the table and chain where missing and deletes
-/// every set the rules do not read. The new generation's sets follow: the
-/// ports and exempt networks, which merge what overlaps as it is added, and
-/// the listed networks, BATCH to a set. One script then points the rules at
-/// them, and the last deletes the generation they read before.
-pub fn nft_loads(input: &RuleInput, v4: &[String], v6: &[String], loaded: &Loaded) -> Vec<String> {
+/// every set the rules do not read. The new generation's sets follow, each
+/// declared with its elements: the ports, the exempt networks joined as
+/// `ranges` joins them, and the listed networks, BATCH to a set. A set of
+/// more than BATCH elements, which only a long exempt list makes, takes the
+/// rest by add element. One script then points the rules at the sets, and
+/// the last deletes the generation they read before.
+pub fn nft_loads(
+    input: &RuleInput,
+    v4: &[String],
+    v6: &[String],
+    loaded: &Loaded,
+) -> Result<Vec<String>, String> {
     let new = match loaded.live {
         Some(Generation::A) => Generation::B,
         Some(Generation::B) | None => Generation::A,
@@ -1174,40 +1276,46 @@ pub fn nft_loads(input: &RuleInput, v4: &[String], v6: &[String], loaded: &Loade
     }
     let mut loads = vec![first];
 
-    let mut exempt4: Vec<String> = ALWAYS_V4.iter().map(|net| (*net).to_owned()).collect();
-    let mut exempt6: Vec<String> = ALWAYS_V6.iter().map(|net| (*net).to_owned()).collect();
-    for network in &input.exempt {
-        let list = if network.is_ipv4() {
-            &mut exempt4
+    let (mut exempt4, mut exempt6) = (Vec::new(), Vec::new());
+    for text in ALWAYS_V4.iter().chain(ALWAYS_V6.iter()) {
+        let network = Network::parse(text)?;
+        if network.is_ipv4() {
+            exempt4.push(network);
         } else {
-            &mut exempt6
-        };
-        let text = network.to_string();
-        if !list.contains(&text) {
-            list.push(text);
+            exempt6.push(network);
+        }
+    }
+    for network in &input.exempt {
+        if network.is_ipv4() {
+            exempt4.push(*network);
+        } else {
+            exempt6.push(*network);
         }
     }
     let ports: Vec<String> = input.ports.iter().map(u16::to_string).collect();
-    let mut script = format!(
-        "add set {TABLE} {p}ports {{ type inet_service; }}\n\
-         add set {TABLE} {p}exempt4 {{ type ipv4_addr; flags interval; auto-merge; }}\n\
-         add set {TABLE} {p}exempt6 {{ type ipv6_addr; flags interval; auto-merge; }}\n"
-    );
+    let mut script = String::new();
     let mut count = 0;
-    for (name, items) in [
-        ("ports", &ports),
-        ("exempt4", &exempt4),
-        ("exempt6", &exempt6),
+    for (name, kind, interval, items) in [
+        ("ports", "inet_service", false, ports),
+        ("exempt4", "ipv4_addr", true, ranges(&exempt4)?),
+        ("exempt6", "ipv6_addr", true, ranges(&exempt6)?),
     ] {
-        for chunk in items.chunks(BATCH) {
+        if items.is_empty() {
+            script.push_str(&declared(&format!("{p}{name}"), kind, interval, &[]));
+        }
+        for (k, chunk) in items.chunks(BATCH).enumerate() {
             if count + chunk.len() > BATCH {
                 loads.push(std::mem::take(&mut script));
                 count = 0;
             }
-            script.push_str(&format!(
-                "add element {TABLE} {p}{name} {{ {} }}\n",
-                chunk.join(", ")
-            ));
+            if k == 0 {
+                script.push_str(&declared(&format!("{p}{name}"), kind, interval, chunk));
+            } else {
+                script.push_str(&format!(
+                    "add element {TABLE} {p}{name} {{ {} }}\n",
+                    chunk.join(", ")
+                ));
+            }
             count += chunk.len();
         }
     }
@@ -1220,11 +1328,7 @@ pub fn nft_loads(input: &RuleInput, v4: &[String], v6: &[String], loaded: &Loade
     {
         for (k, chunk) in items.chunks(BATCH).enumerate() {
             let name = format!("{p}listed{family}_{k}");
-            loads.push(format!(
-                "add set {TABLE} {name} {{ type {kind}; flags interval; }}\n\
-                 add element {TABLE} {name} {{ {} }}\n",
-                chunk.join(", ")
-            ));
+            loads.push(declared(&name, kind, true, chunk));
             listed[index].push(name);
         }
     }
@@ -1241,7 +1345,22 @@ pub fn nft_loads(input: &RuleInput, v4: &[String], v6: &[String], loaded: &Loade
             loads.push(gone);
         }
     }
-    loads
+    Ok(loads)
+}
+
+/// The script that declares the set `name` of the table, of type `kind`, an
+/// interval set when `interval`, with `elements` where there are any. nft
+/// reads no set's elements back to load it.
+fn declared(name: &str, kind: &str, interval: bool, elements: &[String]) -> String {
+    let mut set = format!("table {TABLE} {{\n\tset {name} {{\n\t\ttype {kind}\n");
+    if interval {
+        set.push_str("\t\tflags interval\n");
+    }
+    if !elements.is_empty() {
+        set.push_str(&format!("\t\telements = {{ {} }}\n", elements.join(", ")));
+    }
+    set.push_str("\t}\n}\n");
+    set
 }
 
 /// Databases built in memory for the tests, in the MaxMind DB format: IPv4
@@ -1411,6 +1530,37 @@ mod tests {
     }
 
     #[test]
+    fn a_new_server_blocks_iran_and_north_korea_unless_it_is_in_one_of_them() {
+        let listed = vec!["IR".to_owned(), "KP".to_owned()];
+        let dir = crate::testdir::TestDir::new();
+        let path = stored_path(dir.path());
+        let started = start_new_server(&path, Some("DE")).unwrap();
+        let blocking = Stored {
+            rule: "block".to_owned(),
+            countries: listed.clone(),
+        };
+        assert_eq!(started, Some(blocking.clone()));
+        assert_eq!(read_stored(&path).unwrap(), blocking);
+        let kept = Stored {
+            rule: "allow".to_owned(),
+            countries: vec!["DE".to_owned()],
+        };
+        write_stored(&path, &kept).unwrap();
+        assert_eq!(start_new_server(&path, None).unwrap(), None);
+        assert_eq!(read_stored(&path).unwrap(), kept);
+
+        let inside = crate::testdir::TestDir::new();
+        let inside_path = stored_path(inside.path());
+        assert_eq!(start_new_server(&inside_path, Some("KP")).unwrap(), None);
+        assert_eq!(read_stored(&inside_path).unwrap(), Stored::default());
+
+        let unknown = crate::testdir::TestDir::new();
+        let unknown_path = stored_path(unknown.path());
+        let started = start_new_server(&unknown_path, None).unwrap();
+        assert_eq!(started.map(|stored| stored.countries), Some(listed));
+    }
+
+    #[test]
     fn the_database_is_maxminds_then_the_newest_dbip_copy_then_the_images() {
         use crate::geoip::{Locator, database_file, install, install_lite, lite_file};
         let dir = crate::testdir::TestDir::new();
@@ -1488,13 +1638,34 @@ mod tests {
              \tset stray {\n\t\tip saddr @a_exempt4 accept\n}",
         );
         assert_eq!(loaded.live, Some(Generation::A));
-        let loads = nft_loads(&input, &v4, &[], &loaded);
+        let loads = nft_loads(&input, &v4, &[], &loaded).unwrap();
         assert!(loads[0].contains("delete set inet vpn_countries stray"));
         assert!(!loads[0].contains("a_ports"));
-        assert!(loads[1].contains("add set inet vpn_countries b_ports"));
+        assert!(
+            loads[1].contains(
+                "table inet vpn_countries {\n\tset b_ports {\n\t\ttype inet_service\n\t\t\
+                 elements = { 4443, 8443 }\n\t}\n}\n"
+            ),
+            "{}",
+            loads[1]
+        );
         assert!(loads[1].contains("198.51.100.7/32") && loads[1].contains("127.0.0.0/8"));
         assert!(loads[2].contains("b_listed4_0") && loads[3].contains("b_listed4_1"));
+        assert!(
+            loads[2].starts_with(
+                "table inet vpn_countries {\n\tset b_listed4_0 {\n\t\ttype ipv4_addr\n\t\t\
+                 flags interval\n\t\telements = { 11.0.0.0/24, "
+            ),
+            "{}",
+            loads[2]
+        );
         assert_eq!(loads[3].matches("11.").count(), 1);
+        assert!(
+            loads
+                .iter()
+                .all(|load| !load.contains("add element") && !load.contains("auto-merge")),
+            "{loads:?}"
+        );
         let swap = &loads[4];
         assert!(swap.starts_with("flush chain inet vpn_countries input"));
         let blocked = "ip saddr @b_listed4_0 meta l4proto { tcp, udp } th dport @b_ports \
@@ -1504,12 +1675,59 @@ mod tests {
         assert!(loads[5].contains("delete set inet vpn_countries a_listed4_0"));
         assert_eq!(loads.len(), 6);
         let allow = rule_input("allow", "DE", &[4443], &[]).unwrap();
-        let fresh = nft_loads(&allow, &["5.0.0.0/8".to_owned()], &[], &Loaded::default());
+        let fresh = nft_loads(&allow, &["5.0.0.0/8".to_owned()], &[], &Loaded::default()).unwrap();
         let swap = &fresh[fresh.len() - 1];
         assert!(swap.contains("ip saddr @a_listed4_0 accept"));
         assert!(swap.ends_with(
             "meta l4proto { tcp, udp } th dport @a_ports counter name \"dropped\" drop\n"
         ));
+    }
+
+    #[test]
+    fn exempt_networks_are_joined_and_a_long_list_continues_by_add_element() {
+        let exempt = [
+            net("10.1.0.0/16"),
+            net("192.0.2.0/25"),
+            net("192.0.2.128/25"),
+            net("2001:db8::/32"),
+        ];
+        let input = rule_input("block", "CN", &[443], &exempt).unwrap();
+        let loads = nft_loads(&input, &[], &[], &Loaded::default()).unwrap();
+        assert!(
+            loads[1].contains(
+                "\tset a_exempt4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { \
+                 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, \
+                 192.0.2.0/24, 192.168.0.0/16 }\n"
+            ),
+            "{}",
+            loads[1]
+        );
+        assert!(
+            loads[1].contains(
+                "\tset a_exempt6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { \
+                 ::1/128, 2001:db8::/32, fc00::/7, fe80::/10 }\n"
+            ),
+            "{}",
+            loads[1]
+        );
+        assert_eq!(loads.len(), 3);
+
+        let many: Vec<Network> = (0..4001)
+            .map(|n| net(&format!("198.18.{}.{}/32", (2 * n) / 256, (2 * n) % 256)))
+            .collect();
+        let input = rule_input("block", "CN", &[443], &many).unwrap();
+        let loads = nft_loads(&input, &[], &[], &Loaded::default()).unwrap();
+        assert!(loads[1].contains("\tset a_ports {") && !loads[1].contains("a_exempt4"));
+        assert!(loads[2].contains("\tset a_exempt4 {"), "{}", loads[2]);
+        assert_eq!(loads[2].matches(", ").count(), BATCH - 1);
+        assert!(
+            loads[3].starts_with("add element inet vpn_countries a_exempt4 { "),
+            "{}",
+            loads[3]
+        );
+        assert!(loads[3].contains("\tset a_exempt6 {"), "{}", loads[3]);
+        assert!(loads.iter().all(|load| !load.contains("auto-merge")));
+        assert_eq!(loads.len(), 5);
     }
 
     #[test]

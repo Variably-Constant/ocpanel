@@ -1,0 +1,230 @@
+# Builds the openconnect client's .deb packages, openconnect, libopenconnect5
+# and libopenconnect-dev, from the newest signed openconnect release, linked
+# to the newest signed GnuTLS release built with the newest signed
+# leancrypto, both private to libopenconnect, and with the newest signed
+# nettle 3 release too on a release whose own nettle is older than GnuTLS
+# needs (Ubuntu 24.04's), from the debian directory beside
+# openconnect/build.sh, for Debian 13, Ubuntu 24.04 and Ubuntu 26.04 on amd64,
+# arm64 and armhf, and publishes the packages and their source packages to
+# packages.ocpanel.app's apt repository, each release in its own suite:
+# trixie, noble and resolute.
+#
+# It runs daily, on demand, on a push to main that changes the build, and on
+# pull requests that do. A daily run builds only when a release's suite has
+# no published build of the newest openconnect, or has one on another GnuTLS,
+# leancrypto or nettle than the newest, which the package's description names; a
+# push to main, or a manual run asked to rebuild, builds again. A build of a
+# version already published takes the next pkgrel. Each .deb is installed and
+# run in a clean container of its release before anything is published. Pull
+# requests publish nothing.
+#
+# The release environment has the secrets: OPENPGP_SIGNING_KEY, the armored
+# OpenPGP private key that signs each suite's Release, and
+# PACKAGES_DEPLOY_KEY, a deploy key that can push to
+# Variably-Constant/ocpanel-packages alone. That repository needs a main
+# branch and serves Pages from it. Each publish replaces its history with one
+# commit of the whole site.
+name: openconnect
+
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "openconnect/**"
+      - "ocserv/releases.sh"
+      - "ocserv/private-gnutls.mk"
+      - "ocserv/latest-version.sh"
+      - "ocserv/gnutls-signing-keys.asc"
+      - "ocserv/leancrypto-signing-keys.asc"
+      - "packaging/apt-index.sh"
+      - ".github/workflows/openconnect.yml"
+  pull_request:
+    paths:
+      - "openconnect/**"
+      - "ocserv/releases.sh"
+      - "ocserv/private-gnutls.mk"
+      - "ocserv/latest-version.sh"
+      - "ocserv/gnutls-signing-keys.asc"
+      - "ocserv/leancrypto-signing-keys.asc"
+      - "packaging/apt-index.sh"
+      - ".github/workflows/openconnect.yml"
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Build the published openconnect release again with the next pkgrel
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openconnect-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      gnutls: ${{ steps.plan.outputs.gnutls }}
+      leancrypto: ${{ steps.plan.outputs.leancrypto }}
+      nettle: ${{ steps.plan.outputs.nettle }}
+      releases: ${{ steps.plan.outputs.releases }}
+      pkgrel: ${{ steps.plan.outputs.pkgrel }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.determine.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Find the newest openconnect, GnuTLS, leancrypto and nettle releases and what the package site publishes
+        id: plan
+        env:
+          SITE: ${{ github.event_name != 'pull_request' && 'https://packages.ocpanel.app' || '' }}
+          REBUILD: ${{ github.event_name == 'push' || inputs.rebuild == true }}
+        run: sh openconnect/plan.sh | tee -a "$GITHUB_OUTPUT"
+      - name: Determine whether to publish
+        id: determine
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BUILD: ${{ steps.plan.outputs.build }}
+        run: |
+          publish=false
+          if [[ $EVENT != pull_request && $REF == refs/heads/main && $BUILD == true ]]; then
+            publish=true
+          fi
+          echo "build $BUILD, publish $publish"
+          echo "publish=$publish" >>"$GITHUB_OUTPUT"
+
+  deb:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.plan.outputs.releases) }}
+        arch: [amd64, arm64, armhf]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: armhf
+            runner: ubuntu-24.04
+            platform: linux/arm/v7
+    runs-on: ${{ matrix.runner }}
+    env:
+      IMAGE: ${{ matrix.release.image }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      GNUTLS_VERSION: ${{ needs.plan.outputs.gnutls }}
+      LEANCRYPTO_VERSION: ${{ needs.plan.outputs.leancrypto }}
+      NETTLE_VERSION: ${{ needs.plan.outputs.nettle }}
+      PKGREL: ${{ needs.plan.outputs.pkgrel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # armhf builds under QEMU, as ocserv's armhf .deb does.
+      - if: matrix.arch == 'armhf'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Build the .deb for ${{ matrix.release.suite }} ${{ matrix.arch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm --platform "$PLATFORM" -v "$PWD:/src:ro" -v "$RUNNER_TEMP/out:/out" \
+            -e GNUTLS_VERSION -e LEANCRYPTO_VERSION -e NETTLE_VERSION \
+            "$IMAGE" sh /src/openconnect/build.sh deb-package "$VERSION" "$PKGREL" /out
+      - name: Install and check it in a clean container
+        run: |
+          docker run --rm --platform "$PLATFORM" -v "$PWD:/src:ro" -v "$RUNNER_TEMP/out:/out" \
+            "$IMAGE" sh /src/openconnect/build.sh deb-smoke /out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb-${{ matrix.release.suite }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/*.deb
+          if-no-files-found: error
+          retention-days: 7
+      - if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-${{ matrix.release.suite }}
+          path: |
+            ${{ runner.temp }}/out/*.dsc
+            ${{ runner.temp }}/out/*.debian.tar.xz
+            ${{ runner.temp }}/out/*.orig*.tar.*
+            ${{ runner.temp }}/out/*.sig
+            ${{ runner.temp }}/out/*.asc
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [plan, deb]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    concurrency:
+      group: packages-site
+      cancel-in-progress: false
+    env:
+      RELEASES: ${{ needs.plan.outputs.releases }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      PKGREL: ${{ needs.plan.outputs.pkgrel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ocpanel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Variably-Constant/ocpanel-packages
+          ssh-key: ${{ secrets.PACKAGES_DEPLOY_KEY }}
+          path: site
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - name: Put each release's .deb files and source package in its suite's pool
+        run: |
+          for suite in $(jq -r '.[].suite' <<<"$RELEASES"); do
+            pool=site/apt/pool/main/o/openconnect/$suite
+            mkdir -p "$pool"
+            rm -f "$pool"/*
+            cp artifacts/deb-"$suite"-*/*.deb artifacts/source-"$suite"/* "$pool/"
+          done
+          echo packages.ocpanel.app >site/CNAME
+          touch site/.nojekyll
+      - name: Index and sign each release's suite
+        env:
+          OPENPGP_SIGNING_KEY: ${{ secrets.OPENPGP_SIGNING_KEY }}
+        run: |
+          if [[ -z $OPENPGP_SIGNING_KEY ]]; then
+            echo "the release environment has no OPENPGP_SIGNING_KEY" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/keys"
+          (umask 077 && printf '%s\n' "$OPENPGP_SIGNING_KEY" >"$RUNNER_TEMP/keys/openpgp.asc")
+          mapfile -t suites < <(jq -r '.[].suite' <<<"$RELEASES")
+          # shellcheck disable=SC2016 # the container's shell expands this script
+          docker run --rm -v "$PWD/ocpanel/packaging:/packaging:ro" -v "$PWD/site:/site" \
+            -v "$RUNNER_TEMP/keys:/keys:ro" debian:trixie sh -euc '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                apt-utils gnupg >/dev/null
+              export GNUPGHOME=$(mktemp -d)
+              gpg --batch --quiet --import /keys/openpgp.asc
+              for suite in "$@"; do
+                sh /packaging/apt-index.sh /site/apt "$suite"
+              done' sh "${suites[@]}"
+      - name: Publish the site as one commit
+        working-directory: site
+        run: |
+          git checkout -q --orphan next
+          git add -A
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "openconnect $VERSION-1+ocpanel$((PKGREL + 1))"
+          git push --force origin next:main

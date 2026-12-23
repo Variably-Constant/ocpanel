@@ -1,5 +1,8 @@
 #!/sbin/openrc-run
-# ocserv in the foreground under supervise-daemon, logging to syslog.
+# ocserv in the foreground under supervise-daemon, logging to syslog. What
+# its connect-script and disconnect-script print goes to syslog too, tagged
+# ocserv like ocserv's own lines; ocserv writes its own lines to syslog alone
+# unless -d, -e or -s is given, so none of them arrives twice.
 # OCSERV_CONFIG in /etc/conf.d/ocserv names another configuration file.
 
 name="ocserv"
@@ -7,6 +10,8 @@ description="OpenConnect VPN server"
 supervisor="supervise-daemon"
 command="/usr/sbin/ocserv"
 command_args="--foreground --config ${OCSERV_CONFIG:-/etc/ocserv/ocserv.conf}"
+output_logger="logger -t ocserv -p daemon.info"
+error_logger="logger -t ocserv -p daemon.err"
 extra_started_commands="reload"
 
 depend() {

@@ -9,56 +9,83 @@
 //! call is unused there.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+mod adminviews;
 mod alert_send;
 mod alerts;
 mod anyconnect;
+mod apitokens;
 mod app;
+mod applook;
 mod assets;
+mod attention;
 mod audit;
+mod audit_actions;
 mod backup;
 mod backup_command;
 mod blocklist;
+mod brands;
+mod catalog;
+mod check_slots;
 mod client;
 mod clientcerts;
 mod clock;
+mod cloudflare_ranges;
 mod cluster;
 mod command;
 mod config;
+mod console;
 mod countries;
 mod crowdsec;
+mod ddns;
+#[cfg(debug_assertions)]
+mod demo;
+mod der;
 #[cfg(debug_assertions)]
 mod dev;
+mod event_text;
 mod events;
+mod exclusive;
 mod exposure;
 mod extras;
 mod failover;
 #[cfg(any(test, debug_assertions))]
 mod failover_fixtures;
-// Release builds' one use of rcgen, the failover fixtures' dependency.
-#[cfg(not(any(test, debug_assertions)))]
-use rcgen as _;
 #[cfg(unix)]
 mod failover_run;
+mod fanout;
 mod files;
 mod firewall;
 mod geoip;
+mod googlepull;
 #[cfg(unix)]
 mod helper;
 mod history;
 mod host_config;
 mod host_firewall;
 mod icons;
+mod identities;
 mod ids;
+mod imageca;
 mod kit;
 #[cfg(unix)]
 mod launch;
+mod ldapclient;
+mod ldapdirs;
 mod location;
 mod metrics;
 mod neighbors;
 mod net;
 mod nflog;
+mod notifications;
 mod occtl;
 mod oidc;
+mod oidcclient;
+mod oidcclients;
+mod oidcexchange;
+mod oidcgrants;
+mod oidckeys;
+mod oidcprovider;
+mod oidcsubjects;
 mod onboarding;
 mod otpfile;
 mod outbox;
@@ -67,42 +94,62 @@ mod passkey;
 mod passphrase;
 mod password;
 mod peer;
+mod pki;
 mod policy;
 mod policy_firewall;
 mod portal;
+mod private_key;
 mod profiles;
 mod protocol;
 mod qr;
 mod quota;
+mod rdpdesktops;
+mod rdpwire;
 mod replica;
 mod replication;
+mod restapi;
 mod scan;
 #[cfg(target_os = "linux")]
 mod scanner;
+mod scim;
+mod scimdirs;
 mod search;
 mod secret;
 mod server;
 mod server_settings;
 mod serverconf;
+mod serverkey;
 mod service;
 mod session_lists;
 mod sessions;
+mod settings_help;
+mod siem;
+mod siemdests;
+mod siemsend;
+mod signin;
 mod site_routes;
 mod sites;
+mod sshhosts;
 mod store;
 #[cfg(test)]
 mod testdir;
 mod tls;
 mod totp;
 mod units;
+mod views;
+mod vncdesktops;
 mod vpnusers;
 #[cfg(unix)]
 mod web;
+mod webapps;
 #[cfg(unix)]
 mod witness;
 
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::ExitCode;
+
+use console::log_error;
 
 const USAGE: &str = "\
 Usage: ocpanel <command>
@@ -154,7 +201,9 @@ Commands:
   sign-in-methods   Print the AUTH_METHOD values the panel names, one a line
   anyconnect-profile <path>
                     Write to the path the AnyConnect profile that lists the
-                    servers in BACKUP_SERVERS, each a backup of the others
+                    servers in BACKUP_SERVERS, each a backup of the others;
+                    with CAMOUFLAGE_SECRET, every address carries the secret
+                    and the clients' captive portal detection is off
   oidc-config <path>
                     Write to the path, for root only, the configuration of the
                     OIDC browser login OIDC_ISSUER and OIDC_CLIENT_ID turn on
@@ -163,6 +212,9 @@ Commands:
                     bundle ocserv's libcurl reads
   country-sync      Load the country rules, the environment's or the panel's,
                     into the firewall, or remove them while the rule is off
+  country-defaults  Start a new server's country rules: block Iran and North
+                    Korea, unless the country database places this server's
+                    address in one of them, or rules are stored already
   geoip-update      With a MaxMind key, download GeoLite2 Country when there is
                     no copy or the copy is three days old
   ids-unpack        Unpack the ET Open rules kept in CONFIG_DIR/ids into
@@ -191,10 +243,19 @@ Commands:
   restore-staged    Move a staged restore into place; the entrypoint runs it at
                     every start
   witness           Run a cluster's witness, as FAILOVER_ROLE=witness does
+  witness --check   Exit with 1, saying why, where the witness stays off: on a
+                    plain host with ocpanel's server installed
   helper           Run the root side of the panel, which starts the web side
   web <socket>      Run the unprivileged side of the panel (started by the helper)
-  log-relay         Copy ocserv's log from standard input to standard error, and
-                    record its failed sign-ins and bans in $PANEL_EVENTS_DIR
+  log-relay         Copy ocserv's log from standard input to standard error,
+                    each line in the container log's shape, and record its
+                    failed sign-ins and bans in $PANEL_EVENTS_DIR when it is set
+  log <info|warn|error> <source> <message>...
+                    Write one line to the container log, INFO to standard
+                    output and WARN and ERROR to standard error, colored as
+                    LOG_COLOR, NO_COLOR and the terminal allow
+  banner            Print the banner the container starts with: the ocpanel
+                    logo beside its name, version, company and author
   record-event      Record the connect or disconnect that ocserv's session
                     script reports in $PANEL_EVENTS_DIR
   --version         Print the version
@@ -219,6 +280,7 @@ fn main() -> ExitCode {
         [command] if command == "allowed-networks" => allowed_networks(),
         [command] if command == "port" => port(),
         [command] if command == "portal-port" => portal_port(),
+        [command] if command == "apps-port" => apps_port(),
         [command] if command == "metrics-port" => metrics_port(),
         [command] if command == "metrics-networks" => metrics_networks(),
         [command] if command == "blocked-networks" => blocked_networks(),
@@ -281,7 +343,20 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         [command] if command == "check-location" => check_location(),
         [command] if command == "portal-networks" => portal_networks(),
+        [command] if command == "cloudflare-ports" => cloudflare_ports(),
         [command] if command == "log-relay" => log_relay(),
+        [command, level, source, message @ ..] if command == "log" => {
+            log_line(level, source, message)
+        }
+        [command] if command == "banner" => {
+            match console::print_banner(env!("CARGO_PKG_VERSION")) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("ocpanel banner: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [command] if command == "record-event" => record_event(),
         #[cfg(unix)]
         [command] if command == "site-sync" => site_sync(None),
@@ -291,6 +366,18 @@ fn main() -> ExitCode {
         [command] if command == "site-routes" => print_site_routes(),
         #[cfg(unix)]
         [command] if command == "quota-report-time" => print_quota_report_time(),
+        [command] if command == "country-defaults" => {
+            match countries::start_new_server_rules(&|name: &str| std::env::var_os(name)) {
+                Ok(note) => {
+                    println!("{note}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("ocpanel country-defaults: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         #[cfg(unix)]
         [command] if command == "country-sync" => {
             match countries::sync(&|name: &str| std::env::var_os(name)) {
@@ -319,15 +406,27 @@ fn main() -> ExitCode {
         [command, rest @ ..] if command == "restore" => backup_command::restore(rest),
         [command] if command == "restore-staged" => backup_command::restore_staged(),
         #[cfg(unix)]
+        [command, flag] if command == "witness" && flag == "--check" => {
+            match witness::stands_down_here() {
+                Some(reason) => {
+                    println!("{reason}");
+                    ExitCode::FAILURE
+                }
+                None => ExitCode::SUCCESS,
+            }
+        }
+        #[cfg(unix)]
         [command] if command == "witness" => match witness::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("ocpanel witness: {error}");
+                log_error!("witness", "{error}");
                 ExitCode::FAILURE
             }
         },
         #[cfg(debug_assertions)]
         [command, port] if command == "dev-server" => dev::run(&port.to_string_lossy()),
+        #[cfg(debug_assertions)]
+        [command] if command == "demo-server" => demo::run(),
         #[cfg(unix)]
         [command] if command == "helper" => helper::run(),
         #[cfg(unix)]
@@ -528,7 +627,7 @@ fn ids_rules(version: &str) -> ExitCode {
     match ids::keep_current(&places, version) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ocpanel ids-rules: {error}");
+            log_error!("ids", "{error}");
             ExitCode::FAILURE
         }
     }
@@ -545,7 +644,7 @@ fn ids_log() -> ExitCode {
     match ids::log_alerts(&places) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ocpanel ids-log: {error}");
+            log_error!("ids", "{error}");
             ExitCode::FAILURE
         }
     }
@@ -589,7 +688,9 @@ fn failover_start() -> ExitCode {
             failover::Kind::Server,
             failover,
             join,
-            &mut cluster::System,
+            &mut cluster::System {
+                key_type: failover.key_type,
+            },
         ) {
             Ok(_joined) => println!(
                 "failover: {} joined the cluster of {}",
@@ -601,11 +702,31 @@ fn failover_start() -> ExitCode {
             }
         }
     }
-    let places = replication::Places {
-        config_dir: settings.config_dir.clone(),
-        data_dir: data_dir.clone(),
-        passwd_file: settings.passwd_file.clone(),
-        otp_file: settings.otp_file.clone(),
+    let places = replication::Places::in_config_dir(
+        settings.config_dir.clone(),
+        data_dir.clone(),
+        settings.passwd_file.clone(),
+        settings.otp_file.clone(),
+    );
+    // On a plain host the env file names ocserv.conf, whose per-user and
+    // per-group directories contain files the cluster shares, and into which
+    // the cluster's settings are written before ocserv starts.
+    let host_config = match (
+        std::env::var_os("PANEL_HOST"),
+        std::env::var_os("OCSERV_CONFIG"),
+    ) {
+        (Some(host), Some(conf)) if host == "true" => Some(std::path::PathBuf::from(conf)),
+        (Some(_) | None, Some(_) | None) => None,
+    };
+    let places = match &host_config {
+        Some(conf) => match places.on_host(conf) {
+            Ok(places) => places,
+            Err(error) => {
+                eprintln!("ocpanel failover-start: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => places,
     };
     let beat = failover.timings.beat();
     let pulled = clock::now().and_then(|now| replica::pull_once(&data_dir, &places, now, beat));
@@ -616,7 +737,35 @@ fn failover_start() -> ExitCode {
              the shared files it already has: {error}"
         ),
     }
+    if let Some(conf) = &host_config
+        && let Err(error) = write_host_settings(&data_dir, conf)
+    {
+        eprintln!(
+            "ocpanel failover-start: the cluster's settings could not be written into {}: {error}",
+            conf.display()
+        );
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
+}
+
+/// Writes the panel's stored settings into this plain host's ocserv.conf
+/// at `config` before ocserv starts, every one of them, since none is yet a
+/// value ocserv started with; the file it replaces stays beside it.
+#[cfg(unix)]
+fn write_host_settings(data_dir: &std::path::Path, config: &std::path::Path) -> Result<(), String> {
+    let state = data_dir.join("settings-record");
+    match std::fs::remove_file(&state) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", state.display())),
+    }
+    let mut host = host_config::Host {
+        config: config.to_owned(),
+        state: state.clone(),
+        stored: data_dir.join("settings.env"),
+    };
+    server_settings::rebuild(&mut host, config, &state).map(|_installed| ())
 }
 
 /// Prints this server's role in its cluster and exits with 0 only on a
@@ -652,10 +801,10 @@ fn role() -> ExitCode {
                 println!("none");
                 return ExitCode::FAILURE;
             };
-            match status_answer(failover.status_port) {
-                Ok(answer) => {
-                    println!("{answer}");
-                    match answer.as_str() {
+            match status_reply(failover.status_port) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    match reply.as_str() {
                         "primary" => ExitCode::SUCCESS,
                         _ => ExitCode::FAILURE,
                     }
@@ -677,7 +826,7 @@ fn role() -> ExitCode {
 }
 
 /// The line the helper's status port on 127.0.0.1:`port` replies with.
-fn status_answer(port: u16) -> Result<String, String> {
+fn status_reply(port: u16) -> Result<String, String> {
     use std::io::Read;
     let wait = std::time::Duration::from_secs(2);
     let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
@@ -686,30 +835,62 @@ fn status_answer(port: u16) -> Result<String, String> {
     stream
         .set_read_timeout(Some(wait))
         .map_err(|error| error.to_string())?;
-    let mut answer = String::new();
+    let mut reply = String::new();
     stream
-        .read_to_string(&mut answer)
+        .read_to_string(&mut reply)
         .map_err(|error| error.to_string())?;
-    Ok(answer.trim().to_owned())
+    Ok(reply.trim().to_owned())
 }
 
 /// Copies ocserv's log from standard input to standard error, line by line,
 /// and records the failed sign-ins and bans it reports. Ends with ocserv's
 /// log; the entrypoint stops the container if it ends sooner.
 fn log_relay() -> ExitCode {
-    let spool = match events::spool_dir(|name: &str| std::env::var_os(name)) {
-        Ok(dir) => events::Spool::new(dir),
-        Err(error) => {
-            eprintln!("ocpanel log-relay: {error}");
-            return ExitCode::from(EXIT_USAGE);
-        }
+    let spool = match std::env::var_os(events::SPOOL_VARIABLE) {
+        None => None,
+        Some(_) => match events::spool_dir(|name: &str| std::env::var_os(name)) {
+            Ok(dir) => Some(events::Spool::new(dir)),
+            Err(error) => {
+                log_error!("log-relay", "{error}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        },
     };
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stderr().lock();
-    match events::relay(&mut input, &mut output, &spool, clock::now) {
+    match events::relay(
+        &mut input,
+        &mut output,
+        spool.as_ref(),
+        clock::now,
+        console::stderr_line,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ocpanel log-relay: {error}");
+            log_error!("log-relay", "{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Writes one container log line for the entrypoint: its level, its source
+/// and its message, the message's words joined by spaces.
+fn log_line(level: &OsStr, source: &OsStr, message: &[OsString]) -> ExitCode {
+    let level = match console::Level::parse(&level.to_string_lossy()) {
+        Ok(level) => level,
+        Err(error) => {
+            eprintln!("ocpanel log: {error}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let words: Vec<String> = message
+        .iter()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    match console::log(level, &source.to_string_lossy(), &words.join(" ")) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ocpanel log: {error}");
             ExitCode::FAILURE
         }
     }
@@ -972,8 +1153,8 @@ fn ask_location(
         .and_then(|()| stream.set_write_timeout(Some(wait)))
         .map_err(|error| format!("the connection to the helper could not be set up: {error}"))?;
     protocol::encode(sign_in).and_then(|bytes| protocol::write_message(&mut stream, &bytes))?;
-    let answer = match protocol::read_message(&mut stream) {
-        Ok(Some(answer)) => answer,
+    let reply = match protocol::read_message(&mut stream) {
+        Ok(Some(reply)) => reply,
         Ok(None) => {
             return Err(
                 "the admin panel's helper closed the connection without replying".to_owned(),
@@ -987,7 +1168,7 @@ fn ask_location(
         }
         Err(error) => return Err(format!("the admin panel's helper did not reply: {error}")),
     };
-    protocol::decode(&answer).map(Some)
+    protocol::decode(&reply).map(Some)
 }
 
 /// Fetches MaxMind GeoLite2 at start when a key is set and the copy is
@@ -1113,6 +1294,7 @@ fn sync_site_route_files(
     let mut file = vpnusers::Ocpasswd {
         passwd_file,
         otp_file: config_dir.join("users.oath"),
+        hash_rounds: vpnusers::DEFAULT_HASH_ROUNDS,
     };
     let users: Vec<(String, Vec<String>)> = file
         .list()?
@@ -1219,17 +1401,54 @@ fn portal_port() -> ExitCode {
     }
 }
 
-/// Prints the networks PANEL_PORTAL_NETWORKS narrows the user portal to, one
-/// per line; nothing when the portal is off or open to every address.
-fn portal_networks() -> ExitCode {
+/// Prints the port the user portal's web apps are served on, in decimal,
+/// when the portal is on, for the container firewall's rules on it;
+/// nothing when it is off.
+fn apps_port() -> ExitCode {
     match config::Settings::from_env(|name: &str| std::env::var_os(name)) {
         Ok(settings) => {
-            for network in settings
-                .portal
-                .into_iter()
-                .flat_map(|portal| portal.networks)
-            {
+            if let Some(portal) = settings.portal {
+                println!("{}", portal.apps_port);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("ocpanel: {error}");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Prints the networks the user portal and its web apps are narrowed to,
+/// one per line, for the container firewall's rules on their ports: those
+/// Cloudflare Access in front of the portal leaves, or PANEL_PORTAL_NETWORKS;
+/// nothing when the portal is off or open to every address.
+fn portal_networks() -> ExitCode {
+    let listed = config::Settings::from_env(|name: &str| std::env::var_os(name))
+        .map_err(|error| error.to_string())
+        .and_then(|settings| exposure::portal_on_this_host(&settings));
+    match listed {
+        Ok(networks) => {
+            for network in networks {
                 println!("{network}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("ocpanel: {error}");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Prints the ports behind Cloudflare's proxy, one per line, for the
+/// container firewall's rules that admit Cloudflare's ranges on them;
+/// nothing unless PANEL_ACCESS_PROXIED is true.
+fn cloudflare_ports() -> ExitCode {
+    match config::Settings::from_env(|name: &str| std::env::var_os(name)) {
+        Ok(settings) => {
+            for port in cloudflare_ranges::ports(&settings) {
+                println!("{port}");
             }
             ExitCode::SUCCESS
         }
@@ -1317,6 +1536,38 @@ fn check_config() -> ExitCode {
             "lan networks: {}; a password alone signs in from them",
             networks.join(", ")
         );
+    }
+    match &settings.access {
+        None => println!("cloudflare access: off"),
+        Some(access) => {
+            let fronted: Vec<&str> = [
+                access.panel_aud.as_ref().map(|_| "the panel"),
+                access.portal_aud.as_ref().map(|_| "the portal"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            println!(
+                "cloudflare access: {} in front of {}; requests from outside the lan networks \
+                 need its token",
+                access.team,
+                fronted.join(" and ")
+            );
+            if !access.connectors.is_empty() {
+                let connectors: Vec<String> =
+                    access.connectors.iter().map(ToString::to_string).collect();
+                println!(
+                    "cloudflare tunnel connectors: {}; requests from them need the token too",
+                    connectors.join(", ")
+                );
+            }
+            if access.proxied {
+                println!(
+                    "cloudflare proxy: the ports behind access admit cloudflare's published \
+                     ranges, read every 5 minutes"
+                );
+            }
+        }
     }
     println!(
         "sessions: end after {} idle minutes or {} hours",

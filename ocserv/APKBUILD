@@ -4,36 +4,55 @@
 # the release and OCSERV_PKGREL the build of it. OCSERV_FLAVOR=oidc builds
 # ocserv-oidc, with single sign-on, whose cjose and libcurl link against
 # OpenSSL; it provides ocserv, so either one satisfies ocpanel.
+#
+# ocserv links to a GnuTLS of its own, GNUTLS_VERSION built with leancrypto
+# LEANCRYPTO_VERSION for ML-KEM key exchange and ML-DSA keys, which Alpine's
+# GnuTLS lacks. It lives in /usr/lib/ocserv/gnutls with leancrypto's library
+# and its certtool and gnutls-cli, ocserv finds GnuTLS and GnuTLS finds
+# leancrypto through their run paths, and the system's GnuTLS stays as it is.
 _makedepends="
-	gnutls-dev
+	bash
+	brotli-dev
 	gperf
 	libev-dev
+	libidn2-dev
+	libkcapi-dev
 	libnl3-dev
 	libseccomp-dev
+	libtasn1-dev
+	libunistring-dev
 	linux-headers
 	lz4-dev
 	meson
 	nettle-dev
 	oath-toolkit-dev
+	p11-kit-dev
 	protobuf-c-compiler
 	protobuf-c-dev
 	radcli-dev
 	readline-dev
 	samurai
 	talloc-dev
+	zlib-dev
+	zstd-dev
 	"
 pkgver=$OCSERV_VERSION
 pkgrel=${OCSERV_PKGREL:-0}
+_gnutls=$GNUTLS_VERSION
+_leancrypto=$LEANCRYPTO_VERSION
+# plan.sh reads which GnuTLS and leancrypto a published build has from this
+# ending of its description.
+_with="(GnuTLS $_gnutls, leancrypto $_leancrypto)"
 case "${OCSERV_FLAVOR:-default}" in
 default)
 	pkgname=ocserv
-	pkgdesc="OpenConnect VPN server"
+	pkgdesc="OpenConnect VPN server $_with"
 	makedepends="$_makedepends"
 	_oidc=disabled
 	;;
 oidc)
 	pkgname=ocserv-oidc
-	pkgdesc="OpenConnect VPN server with single sign-on"
+	pkgdesc="OpenConnect VPN server with single sign-on $_with"
 	makedepends="$_makedepends cjose-dev curl-dev jansson-dev"
 	provides="ocserv=$pkgver-r$pkgrel"
 	_oidc=enabled
@@ -45,9 +64,13 @@ oidc)
 esac
 url="https://ocserv.openconnect-vpn.net/"
 arch="x86_64 aarch64 armv7"
-license="GPL-2.0-or-later"
+license="GPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-3.0-or-later AND (BSD-3-Clause OR GPL-2.0-only)"
 options="!check"
-source="ocserv-$pkgver.tar.xz ocserv.initd"
+# The private GnuTLS's soname is ocserv's own: other packages that need
+# libgnutls.so.30 take the system's.
+sonameprefix="$pkgname:"
+_private=/usr/lib/ocserv/gnutls
+source="ocserv-$pkgver.tar.xz gnutls-$_gnutls.tar.xz leancrypto-$_leancrypto.tar.xz ocserv.initd"
 for _patch in "$startdir"/*.patch; do
 	source="$source ${_patch##*/}"
 done
@@ -59,14 +82,69 @@ prepare() {
 	rm -f src/*.pb-c.c src/*.pb-c.h
 }
 
+# leancrypto as a shared library without the parts GnuTLS does not use, its
+# assembly or its test programs, installed in ocserv's own prefix in this build's
+# container beside GnuTLS, which finds it by its run path. A shared build runs
+# leancrypto's FIPS integrity checker, a bash script. Its CFLAGS have no
+# fortify pair: leancrypto sets _FORTIFY_SOURCE itself, at 3 where the
+# compiler supports it, and meson keeps only the last of identical -U flags,
+# so an added pair drops leancrypto's own.
+_build_leancrypto() {
+	cd "$srcdir/leancrypto-$_leancrypto" || return 1
+	meson setup build --prefix="$_private" --libdir=lib --buildtype=plain \
+		-Ddefault_library=shared -Ddisable-asm=true -Dapps=disabled -Dtests=disabled \
+		-Dascon=disabled -Dascon_keccak=disabled \
+		-Dbike_5=disabled -Dbike_3=disabled -Dbike_1=disabled \
+		-Dkyber_x25519=disabled -Ddilithium_ed25519=disabled \
+		-Dslh_dsa_ascon_128s=disabled -Dslh_dsa_ascon_128f=disabled \
+		-Dx509_parser=disabled -Dx509_generator=disabled \
+		-Dx509_csr_parser=disabled -Dx509_csr_generator=disabled \
+		-Dpkcs7_parser=disabled -Dpkcs7_generator=disabled \
+		-Dpkcs8_parser=disabled -Dpkcs8_generator=disabled \
+		-Dsha2-256=disabled \
+		-Daes_block=disabled -Daes_gcm=disabled -Daes_cbc=disabled -Daes_ctr=disabled \
+		-Daes_xts=disabled -Daes_kw=disabled \
+		-Dchacha20=disabled -Dchacha20poly1305=disabled -Dchacha20_drng=disabled \
+		-Ddrbg_ctr=disabled -Ddrbg_hash=disabled -Ddrbg_hmac=disabled -Dhash_crypt=disabled \
+		-Dhmac=disabled -Dhkdf=disabled \
+		-Dkdf_ctr=disabled -Dkdf_fb=disabled -Dkdf_dpi=disabled -Dpbkdf2=disabled \
+		-Dkmac_drng=disabled -Dcshake_drng=disabled -Dhotp=disabled -Dtotp=disabled
+	meson compile -C build
+	meson install -C build
+}
+
+# GnuTLS with leancrypto, installed in ocserv's own prefix in this build's
+# container, where ocserv links to it and package() takes it from. Its
+# configure options are Alpine's, with leancrypto, without the C++ library,
+# which nothing here uses, and without GnuTLS's developer warning set, which
+# is for work on GnuTLS itself.
+_build_gnutls() {
+	cd "$srcdir/gnutls-$_gnutls" || return 1
+	LEANCRYPTO_CFLAGS="-I$_private/include" \
+		LEANCRYPTO_LIBS="-L$_private/lib -lleancrypto" \
+		LDFLAGS="$LDFLAGS -Wl,-rpath,$_private/lib" \
+		./configure --prefix="$_private" --sysconfdir=/etc --enable-ktls \
+		--disable-openssl-compatibility --disable-rpath --disable-static \
+		--disable-valgrind-tests --disable-doc --disable-cxx --disable-gcc-warnings \
+		--with-leancrypto
+	make
+	make install
+}
+
 build() {
-	local hardening="-fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security"
+	local hardening="-fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security"
 	case "$CARCH" in
 	x86_64) hardening="$hardening -fcf-protection=full" ;;
 	esac
 	export CFLAGS="-O2 -pipe $hardening"
 	export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,--as-needed"
-	meson setup build \
+	_build_leancrypto
+	export CFLAGS="$CFLAGS -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2"
+	_build_gnutls
+	cd "$builddir" || return 1
+	PKG_CONFIG_PATH="$_private/lib/pkgconfig" \
+		LDFLAGS="$LDFLAGS -Wl,-rpath,$_private/lib" \
+		meson setup build \
 		--prefix=/usr --sysconfdir=/etc --localstatedir=/var \
 		--buildtype=plain -Db_ndebug=false -Db_pie=true \
 		-Dpam=disabled -Dradius=enabled -Dgssapi=disabled -Dliboath=enabled \
@@ -83,4 +161,9 @@ package() {
 	rm -rf "$pkgdir"/usr/share/man "$pkgdir"/usr/share/doc
 	install -Dm644 doc/sample.config "$pkgdir"/etc/ocserv/ocserv.conf
 	install -Dm755 "$srcdir"/ocserv.initd "$pkgdir"/etc/init.d/ocserv
+	# The GnuTLS ocserv links to, the leancrypto GnuTLS links to, and the
+	# certtool and gnutls-cli built with them.
+	install -d "$pkgdir$_private/lib" "$pkgdir$_private/bin"
+	cp -a "$_private"/lib/libgnutls.so.30* "$_private"/lib/libleancrypto.so.* "$pkgdir$_private/lib/"
+	install -m755 "$_private/bin/certtool" "$_private/bin/gnutls-cli" "$pkgdir$_private/bin/"
 }

@@ -1,0 +1,35 @@
+{% extends "portal_shell.html" %}
+{% macro tile_icon(icon) %}<span class="app-icon">{% match icon %}{% when TileIcon::Glyph(path) %}<svg viewBox="0 0 256 256" aria-hidden="true"><path d="{{ path }}"></path></svg>{% when TileIcon::Image(url) %}<img src="{{ url }}" alt="">{% endmatch %}</span>{% endmacro %}
+{% macro pin(tile, csrf) %}<form class="pin-form" method="post" action="/apps-pin"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="app" value="{{ tile.key }}"><input type="hidden" name="pinned" value="{% if tile.pinned %}false{% else %}true{% endif %}"><button class="pin-btn{% if tile.pinned %} on{% endif %}" type="submit" aria-label="Pin {{ tile.title }}" aria-pressed="{% if tile.pinned %}true{% else %}false{% endif %}" data-tip="{% if tile.pinned %}Unpin{% else %}Pin{% endif %}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="{% if tile.pinned %}{{ crate::icons::PUSH_PIN_FILL }}{% else %}{{ crate::icons::PUSH_PIN }}{% endif %}"></path></svg></button></form>{% endmacro %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">Apps</h1><p class="sub">What you can open from here, without the VPN</p></div>
+{% if views.len() > 1 %}<form class="view-switch" method="post" action="/apps-view" aria-label="View"><input type="hidden" name="csrf" value="{{ csrf }}">{% for option in views %}<button class="btn btn-sm btn-icon{% if *option == view %} on{% endif %}" type="submit" name="view" value="{{ option.name() }}" aria-label="{{ option.label() }}" aria-pressed="{% if *option == view %}true{% else %}false{% endif %}" data-tip="{{ option.label() }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ option.icon() }}"></path></svg></button>{% endfor %}</form>{% endif %}</div>
+<form class="app-search" method="get" action="/" role="search"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg><label class="sr-only" for="app-q">Search apps</label><input class="input" type="search" id="app-q" name="q" value="{{ q }}" placeholder="Search apps" autocomplete="off" data-app-search></form>
+<p class="hint" id="app-count" role="status"{% if q.is_empty() %} hidden{% endif %}>{{ matching }} of {{ total }} apps</p>
+<p class="empty" id="app-none"{% if matching > 0 %} hidden{% endif %}>No app matches the search.</p>
+{% if !recent.is_empty() %}<section class="app-section" aria-labelledby="recent-title" data-app-recent{% if !q.is_empty() %} hidden{% endif %}><h2 class="app-section-t" id="recent-title">Recent</h2>
+<ul class="app-icons">{% for tile in recent %}<li class="{{ tile.accent }}"><a href="{{ tile.href }}">{% call tile_icon(&tile.icon) %}{% endcall %}<span class="app-title">{{ tile.title }}</span></a></li>{% endfor %}</ul>
+</section>{% endif %}
+{% match view %}
+{% when crate::applook::View::Details %}
+<section class="card" aria-label="Apps" data-app-section{% if matching == 0 %} hidden{% endif %}><div class="table-wrap"><table class="t app-details">
+<thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Description</th><th scope="col">Where it opens</th><th scope="col">Last opened</th><th class="actions" scope="col"><span class="sr-only">Pin</span></th></tr></thead>
+<tbody>
+{% for section in sections %}{% for tile in section.tiles %}<tr class="{{ tile.accent }}" data-app-words="{{ tile.search }}"{% if !tile.shown %} hidden{% endif %}><td><a class="app-name" href="{{ tile.href }}">{% call tile_icon(&tile.icon) %}{% endcall %}<span>{{ tile.title }}</span></a></td><td data-label="Kind">{{ tile.kind.label() }}</td><td data-label="Description">{{ tile.description }}</td><td class="mono" data-label="Where it opens">{{ tile.place }}</td><td data-label="Last opened">{% if let Some(opened) = tile.opened %}<time datetime="{{ opened.iso }}" data-local-time="date">{{ opened.text }} UTC</time>{% else %}<span class="cell-sub">Never</span>{% endif %}</td><td class="actions">{% call pin(tile, csrf) %}{% endcall %}</td></tr>
+{% endfor %}{% endfor %}
+</tbody></table></div></section>
+{% when crate::applook::View::List %}
+{% for section in sections %}<section class="card" aria-labelledby="apps-{{ loop.index }}" data-app-section{% if !section.shown %} hidden{% endif %}>
+<div class="card-h"><h2 class="card-t" id="apps-{{ loop.index }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ section.icon }}"></path></svg>{{ section.title }}</h2></div>
+<ul class="app-list">{% for tile in section.tiles %}<li class="{{ tile.accent }}" data-app-words="{{ tile.search }}"{% if !tile.shown %} hidden{% endif %}><a href="{{ tile.href }}">{% call tile_icon(&tile.icon) %}{% endcall %}<span class="app-text"><span class="app-title">{{ tile.title }}</span>{% if !tile.description.is_empty() %}<span class="hint">{{ tile.description }}</span>{% endif %}</span></a>{% call pin(tile, csrf) %}{% endcall %}</li>{% endfor %}</ul>
+</section>{% endfor %}
+{% when crate::applook::View::Panels %}
+{% for section in sections %}<section class="app-section" aria-labelledby="apps-{{ loop.index }}" data-app-section{% if !section.shown %} hidden{% endif %}><h2 class="app-section-t" id="apps-{{ loop.index }}">{{ section.title }}</h2>
+<ul class="app-panels">{% for tile in section.tiles %}<li class="{{ tile.accent }}" data-app-words="{{ tile.search }}"{% if !tile.shown %} hidden{% endif %}><a href="{{ tile.href }}"><span class="app-preview">{% if let Some(preview) = tile.preview %}<img src="{{ preview }}" alt="">{% else %}{% call tile_icon(&tile.icon) %}{% endcall %}{% endif %}</span><span class="app-text"><span class="app-title">{{ tile.title }}</span>{% if !tile.description.is_empty() %}<span class="hint">{{ tile.description }}</span>{% endif %}</span></a>{% call pin(tile, csrf) %}{% endcall %}</li>{% endfor %}</ul>
+</section>{% endfor %}
+{% when crate::applook::View::Icons %}
+{% for section in sections %}<section class="app-section" aria-labelledby="apps-{{ loop.index }}" data-app-section{% if !section.shown %} hidden{% endif %}><h2 class="app-section-t" id="apps-{{ loop.index }}">{{ section.title }}</h2>
+<ul class="app-icons">{% for tile in section.tiles %}<li class="{{ tile.accent }}" data-app-words="{{ tile.search }}"{% if !tile.shown %} hidden{% endif %}><a href="{{ tile.href }}">{% call tile_icon(&tile.icon) %}{% endcall %}<span class="app-title">{{ tile.title }}</span></a>{% call pin(tile, csrf) %}{% endcall %}</li>{% endfor %}</ul>
+</section>{% endfor %}
+{% endmatch %}
+{% endblock %}

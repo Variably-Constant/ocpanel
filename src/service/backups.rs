@@ -1,7 +1,7 @@
 //! The service's part in backups: the Settings page's Backups tab, a backup
 //! made for download and read in pieces, and a restore received in pieces,
 //! checked whole and staged for the next start. Making a backup and
-//! checking a restore are slow, so [`super::slow::answer`] runs them
+//! checking a restore are slow, so [`super::slow::respond`] runs them
 //! outside the service's lock, between a begin and a finish.
 
 use std::fs::File;
@@ -26,6 +26,9 @@ pub const BACKUP_PIECE: usize = (MAX_MESSAGE >> 1) as usize;
 /// What the service keeps for backups between requests.
 pub struct Backups {
     places: Places,
+    /// CONFIG_DIR as the pages name it, which a staged restore's audit
+    /// detail says it replaces.
+    shown_dir: String,
     /// The container's host name, which backup.json names.
     instance: String,
     /// Made backups waiting to be read, by their ids.
@@ -37,10 +40,22 @@ pub struct Backups {
 impl Backups {
     pub fn new(places: Places, instance: String) -> Backups {
         Backups {
+            shown_dir: places.config_dir.display().to_string(),
             places,
             instance,
             made: HashMap::new(),
             uploads: HashMap::new(),
+        }
+    }
+
+    /// These backups naming CONFIG_DIR `dir` in the audit log: the
+    /// development server's own is a temporary folder, so it names the
+    /// directory a real server keeps.
+    #[cfg(debug_assertions)]
+    pub fn shown_as(self, dir: &str) -> Backups {
+        Backups {
+            shown_dir: dir.to_owned(),
+            ..self
         }
     }
 }
@@ -135,7 +150,7 @@ impl Service {
         Ok(Response::Backups {
             view: BackupsView {
                 waiting,
-                secrets: backup::secrets_held(&self.backups.places)?
+                secrets: backup::secrets_present(&self.backups.places)?
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
@@ -164,14 +179,14 @@ impl Service {
         let action = "backup.make";
         let session = match self.checked_session(token, csrf, action, now)? {
             Ok(session) => session,
-            Err(refused) => return Ok(Step::Answered(refused)),
+            Err(refused) => return Ok(Step::Ready(refused)),
         };
         if !matches!(session.scope, Scope::Full) {
-            return Ok(Step::Answered(Response::Denied));
+            return Ok(Step::Ready(Response::Denied));
         }
         let from = session.from.to_string();
         let limits = self.backup_limits()?;
-        let refusal = if !matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let refusal = if !matches!(self.role_of(&session)?, Role::Owner) {
             Some(BACKUP_OWNERS.to_owned())
         } else {
             match passphrase {
@@ -191,7 +206,7 @@ impl Service {
                 Outcome::Denied,
                 &message,
             )?;
-            return Ok(Step::Answered(Response::Invalid { message }));
+            return Ok(Step::Ready(Response::Invalid { message }));
         }
         let seal = match passphrase {
             Some(passphrase) => Seal::Passphrase(Zeroizing::new(passphrase.to_owned())),
@@ -232,13 +247,13 @@ impl Service {
         let action = "backup.restore";
         let session = match self.checked_session(token, csrf, action, now)? {
             Ok(session) => session,
-            Err(refused) => return Ok(Step::Answered(refused)),
+            Err(refused) => return Ok(Step::Ready(refused)),
         };
         if !matches!(session.scope, Scope::Full) {
-            return Ok(Step::Answered(Response::Denied));
+            return Ok(Step::Ready(Response::Denied));
         }
         let from = session.from.to_string();
-        let refusal = if !matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let refusal = if !matches!(self.role_of(&session)?, Role::Owner) {
             Some(BACKUP_OWNERS.to_owned())
         } else {
             match self.backups.uploads.get(id) {
@@ -257,7 +272,7 @@ impl Service {
                 Outcome::Denied,
                 &message,
             )?;
-            return Ok(Step::Answered(Response::Invalid { message }));
+            return Ok(Step::Ready(Response::Invalid { message }));
         }
         let upload = self
             .backups
@@ -329,7 +344,7 @@ impl Service {
                     from,
                     "backup.restore",
                     Outcome::Allowed,
-                    &staged_detail(&plan),
+                    &staged_detail(&plan, &self.backups.shown_dir),
                 )?;
                 Ok(Response::RestoreStaged {
                     waiting: waiting_view(&plan)?,
@@ -419,7 +434,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let refusal = if !matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let refusal = if !matches!(self.role_of(&session)?, Role::Owner) {
             Some(BACKUP_OWNERS)
         } else if backup::waiting(&self.backups.places)?.is_some() {
             Some("a restore already waits for the next start; cancel it first")
@@ -528,7 +543,7 @@ impl Service {
             return Ok(Response::Denied);
         }
         let from = session.from.to_string();
-        if !matches!(self.admin_of(&session)?.role, Role::Owner) {
+        if !matches!(self.role_of(&session)?, Role::Owner) {
             self.audit.record(
                 now,
                 &session.admin,
@@ -590,9 +605,9 @@ fn make_file(
     }
 }
 
-/// Checks and stages the backup received in `upload`, which goes either
-/// way; one that cannot go is left for the helper's next start to clear,
-/// and said so in the container log.
+/// Checks and stages the backup received in `upload`, then removes `upload`
+/// whether or not the check passes; one that cannot be removed is left for
+/// the helper's next start to clear, and the container log names it.
 fn check_file(
     places: &Places,
     upload: &Path,
@@ -616,8 +631,9 @@ fn check_file(
             )
         });
     if let Err(error) = fs::remove_file(upload) {
-        eprintln!(
-            "ocpanel helper: the received backup {} could not be removed: {error}",
+        crate::console::log_warn!(
+            "helper",
+            "the received backup {} could not be removed: {error}",
             upload.display()
         );
     }
@@ -664,6 +680,7 @@ fn waiting_view(plan: &backup::Plan) -> Result<WaitingRestore, String> {
         keep_replaced: plan.choices.keep_replaced,
         files: u64::try_from(files)
             .map_err(|error| format!("the number of files does not fit: {error}"))?,
+        ocserv_files: !plan.host.is_empty(),
     })
 }
 
@@ -691,8 +708,9 @@ fn made_detail(made: &backup::Made, about: &backup::About, sealed: bool) -> Stri
     detail
 }
 
-/// The audit detail of a restore staged for the next start.
-fn staged_detail(plan: &backup::Plan) -> String {
+/// The audit detail of a restore staged for the next start, which replaces
+/// `dir`, CONFIG_DIR as the pages name it.
+fn staged_detail(plan: &backup::Plan, dir: &str) -> String {
     let missing = match plan.choices.remove_missing {
         true => "removing files not in the backup",
         false => "leaving files not in the backup",
@@ -701,10 +719,59 @@ fn staged_detail(plan: &backup::Plan) -> String {
         true => "keeping what it replaces",
         false => "keeping no copies",
     };
+    let ocserv = match plan.host.is_empty() {
+        true => "",
+        false => " and ocserv's files it includes",
+    };
     format!(
-        "checked the backup made at {} in {}, which replaces /config at the next start, \
+        "checked the backup made at {} in {}, which replaces {dir}{ocserv} at the next start, \
          {missing} and {kept}",
         clock::rfc3339(plan.about.made),
         plan.about.instance
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(host: Vec<backup::HostRole>) -> backup::Plan {
+        backup::Plan {
+            about: backup::About {
+                format: backup::FORMAT,
+                made: 0,
+                image: String::new(),
+                ocpanel: Some("1.1.0".to_owned()),
+                instance: "vpn1".to_owned(),
+                location_databases: false,
+            },
+            choices: Choices {
+                remove_missing: true,
+                keep_replaced: true,
+            },
+            by: "admin".to_owned(),
+            staged: 0,
+            entries: Vec::new(),
+            host,
+        }
+    }
+
+    #[test]
+    fn a_staged_restore_names_the_directory_and_ocserv_s_files_it_replaces() {
+        let image = staged_detail(&plan(Vec::new()), "/config");
+        assert!(
+            image.ends_with(
+                "in vpn1, which replaces /config at the next start, removing files not in the \
+                 backup and keeping what it replaces"
+            ),
+            "{image}"
+        );
+        let host = staged_detail(&plan(vec![backup::HostRole::Passwd]), "/var/lib/ocpanel");
+        assert!(
+            host.contains(
+                "which replaces /var/lib/ocpanel and ocserv's files it includes at the next start"
+            ),
+            "{host}"
+        );
+    }
 }

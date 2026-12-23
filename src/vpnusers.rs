@@ -1,26 +1,37 @@
-//! The VPN users in ocserv's password file, and changes to them. Writes go
-//! through ocpasswd, which keeps the file's format and its lock: the file
-//! named after it with .tmp added, which exists while one writer works. A
-//! change of groups alone, which ocpasswd makes only with the password, is
-//! written here under the same lock.
+//! The VPN users in ocserv's password file, and changes to them. Passwords
+//! and groups are written here, under ocpasswd's lock: the file named after
+//! it with .tmp added, which exists while one writer works. Locking,
+//! unlocking and removing a user go through ocpasswd.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha_crypt::{PasswordVerifier, ShaCrypt};
+use sha_crypt::{Algorithm, Params, PasswordHasher, PasswordVerifier, ShaCrypt};
 use zeroize::Zeroizing;
 
 use crate::otpfile::{self, CodeCheck};
 use crate::{command, files, secret};
 
-/// The longest VPN user password accepted, in characters. VPN passwords have
-/// no minimum length, as with ocpasswd.
-pub const MAX_PASSWORD_LEN: usize = 1024;
+/// The longest VPN user password accepted, in bytes: the most that musl's
+/// crypt(), which ocserv checks passwords with in the image, accepts. VPN
+/// passwords have no minimum length, as with ocpasswd.
+pub const MAX_PASSWORD_BYTES: usize = 256;
+
+/// The most rounds a SHA-crypt hash may ask for: the most that musl's crypt()
+/// accepts. glibc accepts up to 999,999,999.
+pub const MAX_HASH_ROUNDS: u32 = 9_999_999;
+
+/// The fewest rounds a SHA-crypt hash may ask for.
+pub const MIN_HASH_ROUNDS: u32 = Params::ROUNDS_MIN;
+
+/// The rounds of each VPN password hash when PANEL_VPN_PASSWORD_ROUNDS is not
+/// set.
+pub const DEFAULT_HASH_ROUNDS: u32 = 200_000;
 
 /// The longest user or group name accepted, in bytes.
-const MAX_NAME_LEN: usize = 64;
+pub const MAX_NAME_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +108,23 @@ const DUMMY_HASH: &str = "$5$Ab3dE6gH9jK2mN5p$aJqvosbo9w1hzXE/qpdfhNWRyjaJ4TBceG
 /// The alphabet crypt(3) writes salts and hashes in.
 const CRYPT_ALPHABET: &[u8; 64] =
     b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Hashes `password` for the password file as SHA-512-crypt with `rounds`
+/// rounds, written into the hash, and a random 16-character salt.
+pub fn hash_password(password: &str, rounds: u32) -> Result<String, String> {
+    if rounds > MAX_HASH_ROUNDS {
+        return Err(format!(
+            "a password hash may take at most {MAX_HASH_ROUNDS} rounds, the most musl's crypt() checks, not {rounds}"
+        ));
+    }
+    let params = Params::new(rounds)
+        .map_err(|error| format!("a password hash cannot take {rounds} rounds: {error}"))?;
+    let salt = secret::random_bytes::<12>()?;
+    ShaCrypt::new(Algorithm::Sha512Crypt, params)
+        .hash_password_with_salt(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|error| format!("the password could not be hashed: {error}"))
+}
 
 /// Checks `password` against `hash` from the password file: SHA-256-crypt,
 /// which ocpasswd writes when built with glibc or with this image's patch,
@@ -207,10 +235,43 @@ fn push_crypt64(text: &mut String, value: u32, count: u32) {
     }
 }
 
-/// Checks the password of `name` against the password file's text, as
-/// ocserv does at sign-in. A locked user's hash is checked too, so that no
-/// reply comes sooner than another.
-pub fn check_in(text: &str, name: &str, password: &str) -> PasswordCheck {
+/// A VPN user's stored hash, found for a check that runs later, with what
+/// the password file says of the user. An unknown user is checked against a
+/// dummy hash and a locked one against their locked hash, so that a check
+/// takes as long whatever the file holds, as ocserv's does at sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lookup {
+    against: String,
+    found: Found,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Unknown,
+    Locked,
+    Present,
+}
+
+impl Lookup {
+    /// What checking `password` against the stored hash finds.
+    pub fn check(&self, password: &str) -> PasswordCheck {
+        let checked = check_hash(&self.against, password);
+        match self.found {
+            Found::Unknown => {
+                std::hint::black_box(checked);
+                PasswordCheck::Unknown
+            }
+            Found::Locked => {
+                std::hint::black_box(checked);
+                PasswordCheck::Locked
+            }
+            Found::Present => checked,
+        }
+    }
+}
+
+/// The lookup of `name` in `text`, the password file's contents.
+pub fn lookup_in(text: &str, name: &str) -> Lookup {
     let hash = text.lines().find_map(|line| {
         let mut fields = line.splitn(3, ':');
         let user = fields.next()?;
@@ -224,15 +285,20 @@ pub fn check_in(text: &str, name: &str, password: &str) -> PasswordCheck {
                 .find_map(|line| line.splitn(3, ':').nth(2))
                 .is_some_and(|first| first.trim_start_matches('!').starts_with("$1$"));
             let dummy = if md5 { DUMMY_MD5_HASH } else { DUMMY_HASH };
-            std::hint::black_box(check_hash(dummy, password));
-            PasswordCheck::Unknown
+            Lookup {
+                against: dummy.to_owned(),
+                found: Found::Unknown,
+            }
         }
         Some(hash) => match hash.strip_prefix('!') {
-            Some(locked) => {
-                std::hint::black_box(check_hash(locked, password));
-                PasswordCheck::Locked
-            }
-            None => check_hash(hash, password),
+            Some(locked) => Lookup {
+                against: locked.to_owned(),
+                found: Found::Locked,
+            },
+            None => Lookup {
+                against: hash.to_owned(),
+                found: Found::Present,
+            },
         },
     }
 }
@@ -302,8 +368,53 @@ pub fn with_groups(text: &str, name: &str, groups: &[String]) -> Result<String, 
     Ok(changed)
 }
 
-/// A VPN password the panel may set: at least `min` characters, and one
-/// that ocpasswd can take on one line of standard input.
+/// `text`, the password file, with `name`'s line set to `groups` and `hash`,
+/// or a line for `name` added at the end when it has none. A locked user's
+/// line keeps the `!` before the new hash.
+pub fn with_password(text: &str, name: &str, groups: &[String], hash: &str) -> String {
+    let field = match groups {
+        [] => "*".to_owned(),
+        groups => groups.join(","),
+    };
+    let mut found = false;
+    let mut changed = String::with_capacity(text.len() + name.len() + field.len() + hash.len() + 4);
+    for line in text.split_inclusive('\n') {
+        let mut fields = line.splitn(3, ':');
+        if let (Some(user), Some(_groups), Some(rest)) =
+            (fields.next(), fields.next(), fields.next())
+            && user == name
+        {
+            found = true;
+            changed.push_str(user);
+            changed.push(':');
+            changed.push_str(&field);
+            changed.push(':');
+            if rest.starts_with('!') {
+                changed.push('!');
+            }
+            changed.push_str(hash);
+            changed.push('\n');
+            continue;
+        }
+        changed.push_str(line);
+    }
+    if !found {
+        if !changed.is_empty() && !changed.ends_with('\n') {
+            changed.push('\n');
+        }
+        changed.push_str(name);
+        changed.push(':');
+        changed.push_str(&field);
+        changed.push(':');
+        changed.push_str(hash);
+        changed.push('\n');
+    }
+    changed
+}
+
+/// A VPN password the panel may set: at least `min` characters, at most
+/// `MAX_PASSWORD_BYTES` bytes, and one that ocpasswd can take on one line of
+/// standard input.
 pub fn check_password(password: &str, min: usize) -> Result<(), String> {
     if password.is_empty() {
         return Err("the password cannot be empty".to_owned());
@@ -317,9 +428,9 @@ pub fn check_password(password: &str, min: usize) -> Result<(), String> {
             "the password must be at least {min} characters long"
         ));
     }
-    if length > MAX_PASSWORD_LEN {
+    if password.len() > MAX_PASSWORD_BYTES {
         return Err(format!(
-            "the password must be at most {MAX_PASSWORD_LEN} characters long"
+            "the password must be at most {MAX_PASSWORD_BYTES} bytes long; accented letters and other scripts take two to four bytes each"
         ));
     }
     Ok(())
@@ -328,10 +439,17 @@ pub fn check_password(password: &str, min: usize) -> Result<(), String> {
 /// The VPN users' password file.
 pub trait UserFile: Send {
     fn list(&mut self) -> Result<Vec<VpnUser>, String>;
-    /// Sets the password and groups of `name`, adding the user when new; a
-    /// locked user stays locked.
-    fn set_password(&mut self, name: &str, groups: &[String], password: &str)
-    -> Result<(), String>;
+    /// Sets the password hash and groups of `name`, adding the user when
+    /// new; a locked user stays locked. The hash is made with
+    /// [`hash_password`] at [`UserFile::hash_rounds`], away from the file.
+    fn set_password_hash(
+        &mut self,
+        name: &str,
+        groups: &[String],
+        hash: &str,
+    ) -> Result<(), String>;
+    /// The SHA-512-crypt rounds of each new password hash.
+    fn hash_rounds(&self) -> u32;
     /// Sets the groups of `name`, none when `groups` is empty, keeping their
     /// password and whether they are locked.
     fn set_groups(&mut self, name: &str, groups: &[String]) -> Result<(), String>;
@@ -346,17 +464,22 @@ pub trait UserFile: Send {
     /// Removes `name`'s secret from the one-time password file; true when
     /// they had one. A missing file has none.
     fn remove_otp(&mut self, name: &str) -> Result<bool, String>;
-    /// Checks `name`'s password as ocserv does at sign-in.
-    fn check_password(&mut self, name: &str, password: &str) -> Result<PasswordCheck, String>;
+    /// Finds `name`'s stored hash for a check that runs later, with
+    /// [`Lookup::check`], which checks the password as ocserv does at
+    /// sign-in.
+    fn look_up_password(&mut self, name: &str) -> Result<Lookup, String>;
     /// Checks `name`'s code at Unix time `now` as ocserv's liboath does, and
     /// records an accepted one so that it is not accepted again.
     fn check_code(&mut self, name: &str, code: &str, now: u64) -> Result<CodeCheck, String>;
 }
 
-/// The password file, read directly and changed with ocpasswd.
+/// The password file, read and written here, and changed with ocpasswd to
+/// lock, unlock and remove users.
 pub struct Ocpasswd {
     pub passwd_file: PathBuf,
     pub otp_file: PathBuf,
+    /// The SHA-512-crypt rounds of each password hash written.
+    pub hash_rounds: u32,
 }
 
 impl Ocpasswd {
@@ -384,27 +507,33 @@ impl UserFile for Ocpasswd {
         parse_passwd(&read_if_present(&self.passwd_file)?, &otp_users)
     }
 
-    fn set_password(
+    fn set_password_hash(
         &mut self,
         name: &str,
         groups: &[String],
-        password: &str,
+        hash: &str,
     ) -> Result<(), String> {
-        let was_locked = self
-            .list()?
-            .iter()
-            .any(|user| user.name == name && user.locked);
-        let groups = if groups.is_empty() {
-            "*".to_owned()
-        } else {
-            groups.join(",")
-        };
-        let input = Zeroizing::new(format!("{password}\n"));
-        self.ocpasswd(&["-g", &groups, "--", name], input.as_bytes())?;
-        if was_locked {
-            self.lock(name)?;
+        match fs::symlink_metadata(&self.passwd_file) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let mut file = files::create_private(&self.passwd_file)?;
+                let text = with_password("", name, groups, hash);
+                return file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all())
+                    .map_err(|error| format!("{}: {error}", self.passwd_file.display()));
+            }
+            Err(error) => return Err(format!("{}: {error}", self.passwd_file.display())),
         }
-        Ok(())
+        let mut lock = self.passwd_file.as_os_str().to_owned();
+        lock.push(".tmp");
+        files::replace_under_lock(&self.passwd_file, Path::new(&lock), |text| {
+            Ok(with_password(text, name, groups, hash))
+        })
+    }
+
+    fn hash_rounds(&self) -> u32 {
+        self.hash_rounds
     }
 
     /// ocpasswd cannot set groups without a password, so the file is
@@ -444,12 +573,8 @@ impl UserFile for Ocpasswd {
         }
     }
 
-    fn check_password(&mut self, name: &str, password: &str) -> Result<PasswordCheck, String> {
-        Ok(check_in(
-            &read_if_present(&self.passwd_file)?,
-            name,
-            password,
-        ))
+    fn look_up_password(&mut self, name: &str) -> Result<Lookup, String> {
+        Ok(lookup_in(&read_if_present(&self.passwd_file)?, name))
     }
 
     fn check_code(&mut self, name: &str, code: &str, now: u64) -> Result<CodeCheck, String> {
@@ -474,9 +599,13 @@ pub struct FakeUsers {
     pub users: Vec<VpnUser>,
     /// The names the one-time password file has a secret for.
     pub otp_names: Vec<String>,
-    /// The passwords set through the fake, by user; a user without one has
-    /// the sample password, their name followed by "-password".
-    passwords: std::collections::BTreeMap<String, String>,
+    /// The hashes set through the fake, by user; a user without one has the
+    /// sample password, their name followed by "-password".
+    hashes: std::collections::BTreeMap<String, String>,
+    /// Each sample password's hash, made the first time it is looked up, so
+    /// that two lookups of a user whose password is unchanged are equal, as
+    /// they are in a password file.
+    samples: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -497,7 +626,8 @@ impl FakeUsers {
                 user("riley", &["contractors"], true),
             ],
             otp_names: vec!["alex".to_owned()],
-            passwords: std::collections::BTreeMap::new(),
+            hashes: std::collections::BTreeMap::new(),
+            samples: std::collections::BTreeMap::new(),
         }
     }
 
@@ -522,13 +652,13 @@ impl UserFile for FakeUsers {
             .collect())
     }
 
-    fn set_password(
+    fn set_password_hash(
         &mut self,
         name: &str,
         groups: &[String],
-        password: &str,
+        hash: &str,
     ) -> Result<(), String> {
-        self.passwords.insert(name.to_owned(), password.to_owned());
+        self.hashes.insert(name.to_owned(), hash.to_owned());
         match self.users.iter_mut().find(|user| user.name == name) {
             Some(user) => user.groups = groups.to_vec(),
             None => self.users.push(VpnUser {
@@ -539,6 +669,11 @@ impl UserFile for FakeUsers {
             }),
         }
         Ok(())
+    }
+
+    /// The fewest rounds SHA-512-crypt allows, so that tests hash quickly.
+    fn hash_rounds(&self) -> u32 {
+        MIN_HASH_ROUNDS
     }
 
     fn set_groups(&mut self, name: &str, groups: &[String]) -> Result<(), String> {
@@ -559,7 +694,7 @@ impl UserFile for FakeUsers {
     fn remove(&mut self, name: &str) -> Result<(), String> {
         self.find(name)?;
         self.users.retain(|user| user.name != name);
-        self.passwords.remove(name);
+        self.hashes.remove(name);
         Ok(())
     }
 
@@ -576,19 +711,30 @@ impl UserFile for FakeUsers {
         Ok(had)
     }
 
-    /// A user's password is the one set through the fake, or else their
-    /// name followed by "-password".
-    fn check_password(&mut self, name: &str, password: &str) -> Result<PasswordCheck, String> {
-        let expected = match self.passwords.get(name) {
-            Some(set) => set.clone(),
-            None => format!("{name}-password"),
+    /// A user's stored hash is the one set through the fake, or else their
+    /// sample password's, made once with the fewest rounds SHA-512-crypt
+    /// allows.
+    fn look_up_password(&mut self, name: &str) -> Result<Lookup, String> {
+        let found = match self.users.iter().find(|user| user.name == name) {
+            None => Found::Unknown,
+            Some(user) if user.locked => Found::Locked,
+            Some(_user) => Found::Present,
         };
-        Ok(match self.users.iter().find(|user| user.name == name) {
-            None => PasswordCheck::Unknown,
-            Some(user) if user.locked => PasswordCheck::Locked,
-            Some(_) if password == expected => PasswordCheck::Accepted,
-            Some(_) => PasswordCheck::Wrong,
-        })
+        let against = match self.hashes.get(name) {
+            Some(hash) => hash.clone(),
+            None => {
+                let sample = format!("{name}-password");
+                match self.samples.get(&sample) {
+                    Some(hash) => hash.clone(),
+                    None => {
+                        let hash = hash_password(&sample, MIN_HASH_ROUNDS)?;
+                        self.samples.insert(sample, hash.clone());
+                        hash
+                    }
+                }
+            }
+        };
+        Ok(Lookup { against, found })
     }
 
     /// A user with a secret has the code 123456 at every moment.
@@ -606,6 +752,74 @@ impl UserFile for FakeUsers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks `name`'s password against the password file's text, as
+    /// ocserv does at sign-in.
+    fn check_in(text: &str, name: &str, password: &str) -> PasswordCheck {
+        lookup_in(text, name).check(password)
+    }
+
+    /// Sets `name`'s password as the helper does: hashed first, at the
+    /// file's rounds.
+    fn set(file: &mut dyn UserFile, name: &str, groups: &[String], password: &str) {
+        let hash = hash_password(password, file.hash_rounds()).unwrap();
+        file.set_password_hash(name, groups, &hash).unwrap();
+    }
+
+    /// What checking `name`'s password in `file` finds.
+    fn checked(file: &mut dyn UserFile, name: &str, password: &str) -> PasswordCheck {
+        file.look_up_password(name).unwrap().check(password)
+    }
+
+    #[test]
+    fn a_lookup_checked_later_answers_as_the_file_does() {
+        let hash = hash_password("correct horse battery staple", 1000).unwrap();
+        let text = format!("riley:staff:{hash}\nsam:staff:!{hash}\n");
+        let later = |name: &str, password: &str| lookup_in(&text, name).check(password);
+        assert_eq!(
+            later("riley", "correct horse battery staple"),
+            PasswordCheck::Accepted
+        );
+        assert_eq!(
+            later("riley", "Correct horse battery staple"),
+            PasswordCheck::Wrong
+        );
+        assert_eq!(
+            later("sam", "correct horse battery staple"),
+            PasswordCheck::Locked
+        );
+        assert_eq!(later("robin", "anything"), PasswordCheck::Unknown);
+    }
+
+    #[test]
+    fn the_fakes_lookup_answers_as_a_password_file_does() {
+        let mut users = FakeUsers::sample();
+        for (name, password, expected) in [
+            ("sam", "sam-password", PasswordCheck::Accepted),
+            ("sam", "not sam's", PasswordCheck::Wrong),
+            ("riley", "riley-password", PasswordCheck::Locked),
+            ("robin", "robin-password", PasswordCheck::Unknown),
+        ] {
+            assert_eq!(
+                checked(&mut users, name, password),
+                expected,
+                "{name} with {password}"
+            );
+        }
+        let before = users.look_up_password("sam").unwrap();
+        assert_eq!(users.look_up_password("sam").unwrap(), before);
+        let staff = ["staff".to_owned()];
+        set(&mut users, "sam", &staff, "a new password");
+        assert_ne!(users.look_up_password("sam").unwrap(), before);
+        assert_eq!(
+            checked(&mut users, "sam", "a new password"),
+            PasswordCheck::Accepted
+        );
+        assert_eq!(
+            checked(&mut users, "sam", "sam-password"),
+            PasswordCheck::Wrong
+        );
+    }
 
     #[test]
     fn a_change_of_groups_keeps_the_hash_the_lock_and_the_other_lines() {
@@ -762,10 +976,94 @@ mod tests {
         assert!(check_password("x", 1).is_ok());
         assert!(check_password("", 0).is_err());
         assert!(check_password("a\nb", 1).is_err());
-        assert!(check_password(&"a".repeat(MAX_PASSWORD_LEN + 1), 1).is_err());
         let short = check_password("eleven-char", 12).unwrap_err();
         assert!(short.contains("at least 12"), "{short}");
         assert!(check_password("twelve-chars", 12).is_ok());
         assert!(check_password("wörter-zwölf", 12).is_ok());
+    }
+
+    #[test]
+    fn hashes_are_sha512_crypt_with_their_rounds_and_check() {
+        let password = "correct horse battery staple";
+        let hash = hash_password(password, 1_000).unwrap();
+        assert!(hash.starts_with("$6$rounds=1000$"), "{hash}");
+        assert_eq!(hash.split('$').nth(3).map(str::len), Some(16), "{hash}");
+        assert_eq!(check_hash(&hash, password), PasswordCheck::Accepted);
+        assert_eq!(
+            check_hash(&hash, "Correct horse battery staple"),
+            PasswordCheck::Wrong
+        );
+        assert_ne!(hash, hash_password(password, 1_000).unwrap());
+        assert!(hash_password(password, 999).is_err());
+        assert!(hash_password(password, MAX_HASH_ROUNDS + 1).is_err());
+    }
+
+    #[test]
+    fn a_password_replaces_its_users_line_or_adds_one() {
+        let text = "alex:*:$5$old\nriley:staff:!$5$old\n";
+        let ops = ["ops".to_owned()];
+        assert_eq!(
+            with_password(text, "alex", &ops, "$6$new"),
+            "alex:ops:$6$new\nriley:staff:!$5$old\n"
+        );
+        assert_eq!(
+            with_password(text, "riley", &[], "$6$new"),
+            "alex:*:$5$old\nriley:*:!$6$new\n"
+        );
+        assert_eq!(
+            with_password(text, "sam", &[], "$6$new"),
+            format!("{text}sam:*:$6$new\n")
+        );
+        assert_eq!(
+            with_password("alex:*:$5$old", "sam", &[], "$6$new"),
+            "alex:*:$5$old\nsam:*:$6$new\n"
+        );
+        assert_eq!(with_password("", "sam", &[], "$6$new"), "sam:*:$6$new\n");
+    }
+
+    #[test]
+    fn passwords_are_written_as_sha512_crypt_under_the_lock() {
+        let dir = crate::testdir::TestDir::new();
+        let mut file = Ocpasswd {
+            passwd_file: dir.path().join("ocpasswd"),
+            otp_file: dir.path().join("users.oath"),
+            hash_rounds: 1_000,
+        };
+        set(&mut file, "alex", &[], "first password");
+        let text = fs::read_to_string(&file.passwd_file).unwrap();
+        assert!(text.starts_with("alex:*:$6$rounds=1000$"), "{text}");
+        let ops = ["ops".to_owned()];
+        set(&mut file, "sam", &ops, "second password");
+        set(&mut file, "alex", &[], "new password");
+        let checks = [
+            ("alex", "first password", PasswordCheck::Wrong),
+            ("alex", "new password", PasswordCheck::Accepted),
+            ("sam", "second password", PasswordCheck::Accepted),
+        ];
+        for (name, password, expected) in checks {
+            assert_eq!(checked(&mut file, name, password), expected, "{name}");
+        }
+        let text = fs::read_to_string(&file.passwd_file).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("\nsam:ops:$6$rounds=1000$"), "{text}");
+        assert!(!dir.path().join("ocpasswd.tmp").exists());
+
+        fs::write(&file.passwd_file, format!("riley:staff:!{DUMMY_HASH}\n")).unwrap();
+        set(&mut file, "riley", &[], "third password");
+        let text = fs::read_to_string(&file.passwd_file).unwrap();
+        assert!(text.starts_with("riley:*:!$6$rounds=1000$"), "{text}");
+        assert_eq!(
+            checked(&mut file, "riley", "third password"),
+            PasswordCheck::Locked
+        );
+    }
+
+    #[test]
+    fn passwords_fit_the_bytes_musls_crypt_checks() {
+        assert!(check_password(&"a".repeat(MAX_PASSWORD_BYTES), 1).is_ok());
+        let long = check_password(&"a".repeat(MAX_PASSWORD_BYTES + 1), 1).unwrap_err();
+        assert!(long.contains("at most 256 bytes"), "{long}");
+        assert!(check_password(&"é".repeat(MAX_PASSWORD_BYTES / 2), 1).is_ok());
+        assert!(check_password(&"é".repeat(MAX_PASSWORD_BYTES / 2 + 1), 1).is_err());
     }
 }

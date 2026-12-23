@@ -1,0 +1,4 @@
+# getrandom asks for its browser backend by this cfg, as IronRDP's web
+# client builds do.
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']

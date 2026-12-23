@@ -3,12 +3,12 @@
 //! reports each address probed and each host found.
 //!
 //! Each address gets an ICMP echo request and a TCP connect to each port of
-//! the plan; it answered when the echo came back, a port opened or a
+//! the plan; it replied when the echo came back, a port opened or a
 //! connection was refused, which only a host that is there does. A host
-//! that answered then gets a reverse DNS query and, over IPv4, a NetBIOS
-//! node status query. Every probe waits the plan's wait for its answer.
+//! that replied then gets a reverse DNS query and, over IPv4, a NetBIOS
+//! node status query. Every probe waits the plan's wait for its reply.
 //! Echo requests leave through a blocking socket, so a full send buffer
-//! holds them back instead of losing them, and replies arrive on a second,
+//! delays them instead of losing them, and replies arrive on a second,
 //! non-blocking one, since every raw ICMP socket receives them.
 
 use std::net::{IpAddr, SocketAddr};
@@ -52,7 +52,7 @@ struct Host {
 }
 
 impl Host {
-    fn answered(&self) -> bool {
+    fn replied(&self) -> bool {
         self.pinged || self.refused || !self.open.is_empty()
     }
 
@@ -89,7 +89,7 @@ fn family(address: IpAddr) -> AddressFamily {
 
 /// How many addresses a scan probes at once: as many as the descriptors
 /// allow, after raising the soft limit on them to the hard one, each
-/// address holding a socket for each port and two for its names.
+/// address using a socket for each port and two for its names.
 fn window(ports: usize) -> Result<usize, String> {
     let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)
         .map_err(|error| format!("the limit on open files could not be read: {error}"))?;
@@ -106,7 +106,7 @@ fn window(ports: usize) -> Result<usize, String> {
 }
 
 /// Whether sending `count` probes in all, at `rate` probes a second since
-/// `started`, keeps to the rate; always when no rate is set.
+/// `started`, stays within the rate; always when no rate is set.
 fn allowed(rate: Option<u32>, started: Instant, count: u64) -> bool {
     match rate {
         None => true,
@@ -196,7 +196,7 @@ fn start(
 }
 
 /// A query `packet` sent from a new non-blocking socket to `to` on `port`,
-/// with the socket to read its answer from; the reason when it could not be
+/// with the socket to read its reply from; the reason when it could not be
 /// sent.
 fn ask(to: IpAddr, port: u16, packet: &[u8]) -> Result<OwnedFd, String> {
     let fd = socket(
@@ -216,7 +216,7 @@ fn ask(to: IpAddr, port: u16, packet: &[u8]) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
-/// Moves `host`, whose probes are done and which answered, to naming: a
+/// Moves `host`, whose probes are done and which replied, to naming: a
 /// reverse DNS query to the plan's resolver and, over IPv4, a NetBIOS node
 /// status query to the host, each with the plan's wait. `query` numbers
 /// them.
@@ -240,13 +240,13 @@ fn start_naming(host: &mut Host, plan: &Plan, query: &mut u16, step: &mut impl F
     }
 }
 
-/// Reads one answer from `fd` into `buffer`, or none when nothing waits.
-fn answer<'b>(fd: &OwnedFd, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, String> {
+/// Reads one reply from `fd` into `buffer`, or none when nothing waits.
+fn read_reply<'b>(fd: &OwnedFd, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, String> {
     match recv(fd.as_raw_fd(), buffer, MsgFlags::empty()) {
         Ok(length) => Ok(buffer.get(..length)),
         Err(Errno::EAGAIN | Errno::EINTR) => Ok(None),
         Err(Errno::ECONNREFUSED) => Ok(Some(&buffer[..0])),
-        Err(error) => Err(format!("an answer could not be read: {error}")),
+        Err(error) => Err(format!("a reply could not be read: {error}")),
     }
 }
 
@@ -371,7 +371,7 @@ pub fn run(plan: &Plan, stop: &AtomicBool, mut step: impl FnMut(Step)) -> Result
                             host.address
                         )
                     })?;
-                    // Any other outcome, such as no route or no answer, is a
+                    // Any other outcome, such as no route or no reply, is a
                     // port that stays silent.
                     if code == 0 {
                         host.open.push(port);
@@ -382,11 +382,11 @@ pub fn run(plan: &Plan, stop: &AtomicBool, mut step: impl FnMut(Step)) -> Result
                 Target::Dns(index) => {
                     let host = &mut active[index];
                     if let Some((asked, fd)) = host.dns.take() {
-                        match answer(&fd, &mut buffer) {
-                            Ok(Some(packet)) => match scan::ptr_answer(asked, packet) {
+                        match read_reply(&fd, &mut buffer) {
+                            Ok(Some(packet)) => match scan::ptr_name(asked, packet) {
                                 Ok(name) => host.dns_name = name,
                                 Err(error) => step(Step::Problem(format!(
-                                    "the reverse DNS answer for {} could not be read: {error}",
+                                    "the reverse DNS reply for {} could not be read: {error}",
                                     host.address
                                 ))),
                             },
@@ -398,12 +398,12 @@ pub fn run(plan: &Plan, stop: &AtomicBool, mut step: impl FnMut(Step)) -> Result
                 Target::Netbios(index) => {
                     let host = &mut active[index];
                     if let Some((asked, fd)) = host.netbios.take() {
-                        match answer(&fd, &mut buffer) {
+                        match read_reply(&fd, &mut buffer) {
                             Ok(Some([])) => {}
                             Ok(Some(packet)) => match scan::nbstat_name(asked, packet) {
                                 Ok(name) => host.netbios_name = name,
                                 Err(error) => step(Step::Problem(format!(
-                                    "the NetBIOS answer from {} could not be read: {error}",
+                                    "the NetBIOS reply from {} could not be read: {error}",
                                     host.address
                                 ))),
                             },
@@ -422,11 +422,11 @@ pub fn run(plan: &Plan, stop: &AtomicBool, mut step: impl FnMut(Step)) -> Result
                 && (host.deadline <= now || (host.connecting.is_empty() && host.pinged));
             let naming_done = host.naming
                 && (host.deadline <= now || (host.dns.is_none() && host.netbios.is_none()));
-            if probing_done && host.answered() {
+            if probing_done && host.replied() {
                 start_naming(host, plan, &mut query, &mut step);
                 index += 1;
             } else if probing_done || naming_done {
-                if host.answered() {
+                if host.replied() {
                     step(Step::Found(host.found()));
                 }
                 step(Step::Probed);

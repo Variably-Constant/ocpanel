@@ -16,12 +16,15 @@ description=${2:?usage: apk-index.sh <repository dir> <description>}
 repo=$(cd "$repo" && pwd)
 apk add --no-cache abuild >/dev/null
 cp "$PACKAGER_PRIVKEY.pub" /etc/apk/keys/
+# Packages whose signatures name the key packages.variablyconstant.com.rsa.pub
+# verify against it too.
+cp "$PACKAGER_PRIVKEY.pub" /etc/apk/keys/packages.variablyconstant.com.rsa.pub
 for dir in "$repo"/*/; do
     arch=$(basename "$dir")
     cd "$dir"
     set -- *.apk
     if [ ! -e "$1" ]; then
-        echo "$dir holds no package" >&2
+        echo "$dir contains no package" >&2
         exit 1
     fi
     apk index --no-warnings --quiet --output APKINDEX.tar.gz.next \

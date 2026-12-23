@@ -6,7 +6,15 @@
 //! (`members.json`) and the record of outbox entries taken (`taken.json`)
 //! are shared files every server keeps alike; the witness keeps only the
 //! CA's certificate, and the member list as the primary last sent it.
+//!
+//! While the cluster's CA is replaced, the servers also share the primary's
+//! record of the replacement and the new CA's key (`rotation.json`,
+//! `ca-next-key.pem`); the witness keeps the replacement the primary last
+//! sent (`replacement.json`); and each member keeps its key and, once
+//! signed, its certificate from the new CA (`member-next-key.pem`,
+//! `member-next.pem`) until it presents them.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -16,13 +24,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::failover::{JoinToken, Kind, Member, Term};
+use crate::config::KeyType;
+use crate::failover::{JoinToken, Kind, Member, Replacement, Rotation, Stage, Term};
 use crate::peer::{self, Identity};
 use crate::{files, secret};
 
 const STATE_VERSION: u32 = 1;
 const MEMBERS_VERSION: u32 = 1;
 const TOKENS_VERSION: u32 = 1;
+const ROTATION_VERSION: u32 = 1;
+const REPLACEMENT_VERSION: u32 = 1;
 
 /// The longest member name, in characters.
 pub const MAX_NAME_LEN: usize = 63;
@@ -99,6 +110,35 @@ struct TokensFile {
     tokens: Vec<Token>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotationFile {
+    version: u32,
+    rotation: Rotation,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacementFile {
+    version: u32,
+    replacement: Replacement,
+}
+
+/// Where a member stands in a replacement of the cluster's CA, as it
+/// replies to the primary: a request for a certificate from the new CA while
+/// it has none for its new key, the digest of the replacement it keeps,
+/// whether it presents its certificate from the new CA, whether it took the
+/// new CA as the cluster's, and whether what it trusts or presents changed,
+/// so its TLS settings are built again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewed {
+    pub request: Option<String>,
+    pub replacement_digest: Option<String>,
+    pub switched: bool,
+    pub settled: bool,
+    pub changed: bool,
+}
+
 /// A founding member's certificates: the cluster's new CA and its key, and
 /// the member's own certificate and key, all PEM.
 pub struct Founded {
@@ -120,6 +160,16 @@ pub trait Certificates: Send {
     /// `name`.
     fn request(&mut self, name: &str) -> Result<(Zeroizing<String>, String), String>;
 
+    /// A new CA and its key, to replace the cluster's.
+    fn authority(&mut self) -> Result<(String, Zeroizing<String>), String>;
+
+    /// The kind of key new keys are made on.
+    fn kind(&self) -> KeyType;
+
+    /// A request for a certificate for the member `name`, for the key `key`
+    /// it has already.
+    fn request_for(&mut self, name: &str, key: &str) -> Result<String, String>;
+
     /// A certificate for `name`, signed with the CA `ca` and its key, for
     /// the key in `request`. A request that is refused gives the reason in
     /// the inner error.
@@ -137,6 +187,12 @@ pub struct Cluster {
     dir: PathBuf,
     pub state: State,
     pub members: Vec<Member>,
+    /// On a server, the shared record of a replacement of the cluster's CA
+    /// under way.
+    pub rotation: Option<Rotation>,
+    /// On the witness, the replacement of the cluster's CA the primary last
+    /// sent.
+    replacement: Option<Replacement>,
 }
 
 impl Cluster {
@@ -159,10 +215,15 @@ impl Cluster {
             ));
         }
         let members = read_members(&dir.join("members.json"))?;
+        finish_switch(&dir)?;
+        let rotation = read_rotation(&dir.join("rotation.json"))?;
+        let replacement = read_replacement(&dir.join("replacement.json"))?;
         Ok(Some(Cluster {
             dir,
             state,
             members,
+            rotation,
+            replacement,
         }))
     }
 
@@ -252,6 +313,8 @@ impl Cluster {
                 stepped_down: None,
             },
             members,
+            rotation: None,
+            replacement: None,
         };
         cluster.save_members()?;
         cluster.save_state()?;
@@ -262,13 +325,33 @@ impl Cluster {
         &self.dir
     }
 
-    /// This member's certificate and key, and the cluster's CA.
+    /// This member's certificate and key, and the CAs it trusts: the
+    /// cluster's, and the new one while the cluster's is replaced.
     pub fn identity(&self) -> Result<Identity, String> {
+        let mut ca = read_text(&self.dir.join("ca.pem"))?;
+        if let Some(replacement) = self.replacement()
+            && replacement.ca != ca
+        {
+            if !ca.ends_with('\n') {
+                ca.push('\n');
+            }
+            ca.push_str(&replacement.ca);
+        }
         Ok(Identity {
-            ca: read_text(&self.dir.join("ca.pem"))?,
+            ca,
             certificate: read_text(&self.dir.join("member.pem"))?,
             key: Zeroizing::new(read_text(&self.dir.join("member-key.pem"))?),
         })
+    }
+
+    /// The replacement of the cluster's CA this member has: on a server,
+    /// the one the shared record gives; on the witness, the one the primary
+    /// last sent.
+    pub fn replacement(&self) -> Option<Replacement> {
+        match self.state.kind {
+            Kind::Server => self.rotation.as_ref().map(Rotation::replacement),
+            Kind::Witness => self.replacement.clone(),
+        }
     }
 
     /// The cluster's CA and its key, which only servers keep.
@@ -279,11 +362,35 @@ impl Cluster {
         ))
     }
 
-    /// The member whose certificate has `fingerprint`.
+    /// The member whose certificate has `fingerprint`: the one its entry
+    /// names, or its certificate from the new CA while the cluster's CA is
+    /// replaced.
     pub fn member_with(&self, fingerprint: &str) -> Option<&Member> {
-        self.members
+        let same = |known: &str| secret::equal(known.as_bytes(), fingerprint.as_bytes());
+        if let Some(member) = self.members.iter().find(|member| same(&member.fingerprint)) {
+            return Some(member);
+        }
+        let replacement = self.replacement()?;
+        let (name, _renewed) = replacement
+            .renewed
             .iter()
-            .find(|member| secret::equal(member.fingerprint.as_bytes(), fingerprint.as_bytes()))
+            .find(|(_name, renewed)| same(renewed))?;
+        self.member(name)
+    }
+
+    /// The fingerprints a connection to `member` may find: its entry's, and
+    /// its certificate's from the new CA while the cluster's CA is replaced.
+    pub fn accepted(&self, member: &Member) -> Vec<String> {
+        let mut accepted = vec![member.fingerprint.clone()];
+        let renewed = self
+            .replacement()
+            .and_then(|replacement| replacement.renewed.get(&member.name).cloned());
+        if let Some(renewed) = renewed
+            && renewed != member.fingerprint
+        {
+            accepted.push(renewed);
+        }
+        accepted
     }
 
     pub fn member(&self, name: &str) -> Option<&Member> {
@@ -442,6 +549,288 @@ impl Cluster {
             .map_err(|error| format!("the join tokens: {error}"))?;
         files::write_private(&self.dir.join("tokens.json"), &json)
     }
+
+    /// Writes the record of the replacement under way, or removes it once
+    /// there is none.
+    pub fn save_rotation(&self) -> Result<(), String> {
+        let path = self.dir.join("rotation.json");
+        let Some(rotation) = &self.rotation else {
+            return remove_file(&path);
+        };
+        let file = RotationFile {
+            version: ROTATION_VERSION,
+            rotation: rotation.clone(),
+        };
+        let json = serde_json::to_vec_pretty(&file)
+            .map_err(|error| format!("the replacement of the cluster's CA: {error}"))?;
+        files::write_private(&path, &json)
+    }
+
+    /// Reads the record of a replacement again, after the primary's copy
+    /// replaced it.
+    pub fn reread_rotation(&mut self) -> Result<(), String> {
+        self.rotation = read_rotation(&self.dir.join("rotation.json"))?;
+        Ok(())
+    }
+
+    /// Starts replacing the cluster's CA with the new CA `ca`, whose key is
+    /// `ca_key`, at the owner `by`'s word at `now`. The join tokens not used
+    /// yet are canceled, since each pins this server's certificate.
+    pub fn start_rotation(
+        &mut self,
+        ca: String,
+        ca_key: &str,
+        by: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        files::write_private(&self.dir.join("ca-next-key.pem"), ca_key.as_bytes())?;
+        self.rotation = Some(Rotation {
+            by: by.to_owned(),
+            started: now,
+            ca,
+            retired: false,
+            issued: BTreeMap::new(),
+        });
+        self.save_rotation()?;
+        self.write_tokens(Vec::new())
+    }
+
+    /// The new CA and its key while the cluster's CA is replaced, which only
+    /// servers keep.
+    pub fn next_authority(&self) -> Result<(String, Zeroizing<String>), String> {
+        let Some(rotation) = &self.rotation else {
+            return Err("the cluster's CA is not being replaced".to_owned());
+        };
+        Ok((
+            rotation.ca.clone(),
+            Zeroizing::new(read_text(&self.dir.join("ca-next-key.pem"))?),
+        ))
+    }
+
+    /// Makes the new CA the cluster's once every member presents its
+    /// certificate from it: the CA, then each member's fingerprint, then the
+    /// CA's key take the new ones' place, and the rotation record is marked
+    /// retired. Run again after one cut short, each step finds its work done.
+    pub fn retire_old_ca(&mut self) -> Result<(), String> {
+        let Some(rotation) = &self.rotation else {
+            return Err("the cluster's CA is not being replaced".to_owned());
+        };
+        let replacement = rotation.replacement();
+        files::write_private(&self.dir.join("ca.pem"), replacement.ca.as_bytes())?;
+        self.take_renewed(&replacement)?;
+        let next_key = self.dir.join("ca-next-key.pem");
+        match fs::rename(&next_key, self.dir.join("ca-key.pem")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", next_key.display())),
+        }
+        if let Some(rotation) = &mut self.rotation {
+            rotation.retired = true;
+        }
+        self.save_rotation()
+    }
+
+    /// Records each member's certificate from the new CA in `replacement` as
+    /// its own.
+    fn take_renewed(&mut self, replacement: &Replacement) -> Result<(), String> {
+        let mut changed = false;
+        for member in &mut self.members {
+            if let Some(renewed) = replacement.renewed.get(&member.name)
+                && *renewed != member.fingerprint
+            {
+                member.fingerprint = renewed.clone();
+                changed = true;
+            }
+        }
+        match changed {
+            true => self.save_members(),
+            false => Ok(()),
+        }
+    }
+
+    /// What this member does with the primary's request while the cluster's
+    /// CA is replaced, `replacement` being what the primary has. The
+    /// witness keeps the replacement, which a server has from the shared
+    /// record. `certificate`, this member's from the new CA, is kept when it
+    /// fits the member's new key; without one that fits, the member requests
+    /// a certificate for that key, made first when it has none. From `stage`
+    /// switch on, it presents its certificate from the new CA once the
+    /// replacement it has names that one. At settle the witness takes the
+    /// new CA as the cluster's, which a server has from its primary's shared
+    /// files.
+    pub fn renew(
+        &mut self,
+        replacement: &Replacement,
+        certificate: Option<&str>,
+        stage: Stage,
+        certificates: &mut dyn Certificates,
+    ) -> Result<Renewed, String> {
+        let mut changed = false;
+        let mut settled = read_text(&self.dir.join("ca.pem"))? == replacement.ca;
+        if self.state.kind == Kind::Witness
+            && !settled
+            && self.replacement.as_ref() != Some(replacement)
+        {
+            self.write_replacement(replacement)?;
+            changed = true;
+        }
+        let own = self
+            .replacement()
+            .and_then(|current| current.renewed.get(&self.state.name).cloned());
+        let presented = peer::fingerprint_of(&read_text(&self.dir.join("member.pem"))?)?;
+        let mut switched = settled || own.as_deref() == Some(presented.as_str());
+        let mut request = None;
+        if !switched {
+            let kept = match certificate {
+                Some(certificate) => self.keep_next_certificate(certificate)?,
+                None => None,
+            };
+            match kept {
+                Some(next) if stage != Stage::Gather && own.as_deref() == Some(next.as_str()) => {
+                    self.switch()?;
+                    switched = true;
+                    changed = true;
+                }
+                Some(_) => {}
+                None => request = Some(self.next_request(certificates)?),
+            }
+        }
+        if stage == Stage::Settle && switched && !settled && self.state.kind == Kind::Witness {
+            files::write_private(&self.dir.join("ca.pem"), replacement.ca.as_bytes())?;
+            self.take_renewed(replacement)?;
+            remove_file(&self.dir.join("replacement.json"))?;
+            self.replacement = None;
+            settled = true;
+            changed = true;
+        }
+        let replacement_digest = match self.replacement() {
+            Some(current) => Some(current.digest()?),
+            None => None,
+        };
+        Ok(Renewed {
+            request,
+            replacement_digest,
+            switched,
+            settled,
+            changed,
+        })
+    }
+
+    fn write_replacement(&mut self, replacement: &Replacement) -> Result<(), String> {
+        let file = ReplacementFile {
+            version: REPLACEMENT_VERSION,
+            replacement: replacement.clone(),
+        };
+        let json = serde_json::to_vec_pretty(&file)
+            .map_err(|error| format!("the replacement of the cluster's CA: {error}"))?;
+        files::write_private(&self.dir.join("replacement.json"), &json)?;
+        self.replacement = Some(replacement.clone());
+        Ok(())
+    }
+
+    /// Keeps `certificate`, this member's from the new CA, when it fits the
+    /// member's new key: its fingerprint, or none when it does not fit or
+    /// the member has no new key.
+    fn keep_next_certificate(&mut self, certificate: &str) -> Result<Option<String>, String> {
+        let Some(key) = read_optional(&self.dir.join("member-next-key.pem"))? else {
+            return Ok(None);
+        };
+        let key = Zeroizing::new(key);
+        if !peer::fits(certificate, &key)? {
+            return Ok(None);
+        }
+        let path = self.dir.join("member-next.pem");
+        if read_optional(&path)?.as_deref() != Some(certificate) {
+            files::write_private(&path, certificate.as_bytes())?;
+        }
+        Ok(Some(peer::fingerprint_of(certificate)?))
+    }
+
+    /// A request for this member's certificate from the new CA, for the new
+    /// key it has, which is made first when it has none.
+    fn next_request(&mut self, certificates: &mut dyn Certificates) -> Result<String, String> {
+        let path = self.dir.join("member-next-key.pem");
+        if let Some(key) = read_optional(&path)? {
+            let key = Zeroizing::new(key);
+            return certificates.request_for(&self.state.name, &key);
+        }
+        let (key, request) = certificates.request(&self.state.name)?;
+        files::write_private(&path, key.as_bytes())?;
+        Ok(request)
+    }
+
+    /// Presents this member's certificate from the new CA from now on: its
+    /// new key takes the old one's place, then its new certificate the old
+    /// one's. A switch cut short between the two is finished as the cluster
+    /// is next opened.
+    fn switch(&mut self) -> Result<(), String> {
+        let key = self.dir.join("member-next-key.pem");
+        fs::rename(&key, self.dir.join("member-key.pem"))
+            .map_err(|error| format!("{}: {error}", key.display()))?;
+        finish_switch(&self.dir)
+    }
+}
+
+/// Finishes a switch to the certificate from the new CA that was cut short
+/// in `dir`: a new certificate kept without its new key means the key has
+/// taken the old one's place already.
+fn finish_switch(dir: &Path) -> Result<(), String> {
+    let certificate = dir.join("member-next.pem");
+    if !certificate.exists() || dir.join("member-next-key.pem").exists() {
+        return Ok(());
+    }
+    fs::rename(&certificate, dir.join("member.pem"))
+        .map_err(|error| format!("{}: {error}", certificate.display()))
+}
+
+/// The text of the file at `path`, or none when there is no such file.
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// Removes the file at `path`, which may be gone already.
+fn remove_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn read_rotation(path: &Path) -> Result<Option<Rotation>, String> {
+    let Some(text) = read_optional(path)? else {
+        return Ok(None);
+    };
+    let file: RotationFile =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    if file.version != ROTATION_VERSION {
+        return Err(format!(
+            "{}: format version {} is not the version {ROTATION_VERSION} this panel reads",
+            path.display(),
+            file.version
+        ));
+    }
+    Ok(Some(file.rotation))
+}
+
+fn read_replacement(path: &Path) -> Result<Option<Replacement>, String> {
+    let Some(text) = read_optional(path)? else {
+        return Ok(None);
+    };
+    let file: ReplacementFile =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    if file.version != REPLACEMENT_VERSION {
+        return Err(format!(
+            "{}: format version {} is not the version {REPLACEMENT_VERSION} this panel reads",
+            path.display(),
+            file.version
+        ));
+    }
+    Ok(Some(file.replacement))
 }
 
 /// What a member that joined was given, with the key it made.
@@ -474,123 +863,113 @@ fn read_members(path: &Path) -> Result<Vec<Member>, String> {
     Ok(file.members)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub use system::System;
 
-#[cfg(unix)]
 mod system {
-    use std::path::Path;
-
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
     use zeroize::Zeroizing;
 
     use super::{Certificates, Founded};
-    use crate::clientcerts::refusal_of;
-    use crate::files::{self, WorkDir};
-    use crate::{command, peer};
+    use crate::config::KeyType;
+    use crate::peer;
+    use crate::pki::{self, KeyKind, Signer, Standing};
 
-    const CERTTOOL: &str = "certtool";
+    /// The common name of every cluster's CA.
+    const CA_NAME: &str = "ocserv failover CA";
 
-    /// The cluster's certificates, made with certtool: ECDSA P-256 keys.
-    pub struct System;
-
-    const CA_TEMPLATE: &str = "cn = \"ocserv failover CA\"\nca\ncert_signing_key\ncrl_signing_key\nexpiration_days = -1\n";
-
-    /// The template of member `name`'s certificate, or of its request.
-    fn member_template(name: &str) -> String {
-        format!(
-            "cn = \"{name}\"\ndns_name = \"{}\"\ntls_www_server\ntls_www_client\nsigning_key\nexpiration_days = -1\n",
-            peer::MEMBER_NAME
-        )
+    /// The cluster's certificates, which ocpanel makes itself: keys of the
+    /// kind FAILOVER_KEY_TYPE names, in certificates with no end.
+    pub struct System {
+        pub key_type: KeyType,
     }
 
-    fn text(path: &Path) -> Result<&str, String> {
-        path.to_str()
-            .ok_or_else(|| format!("{} is not a UTF-8 path", path.display()))
+    /// The settings of a cluster CA's certificate, which signs member
+    /// certificates alone.
+    fn authority() -> Result<CertificateParams, String> {
+        let mut params = pki::issued(pki::params(Vec::new())?)?;
+        params.distinguished_name.push(DnType::CommonName, CA_NAME);
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        Ok(params)
     }
 
-    /// Runs certtool; its standard output when it succeeds.
-    fn certtool(args: &[&str]) -> Result<String, String> {
-        let ran = command::run(CERTTOOL, args, &[])?;
-        if ran.status.success() {
-            return Ok(ran.stdout);
-        }
-        Err(ran.failed("certtool failed"))
+    /// The settings of member `name`'s certificate, or of its request: it
+    /// names [`peer::MEMBER_NAME`] and serves both ends of TLS.
+    fn member(name: &str) -> Result<CertificateParams, String> {
+        let mut params = pki::params(vec![peer::MEMBER_NAME.to_owned()])?;
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        Ok(params)
     }
 
-    fn new_key(path: &Path) -> Result<(), String> {
-        certtool(&[
-            "--generate-privkey",
-            "--key-type=ecdsa",
-            "--curve=secp256r1",
-            "--outfile",
-            text(path)?,
-        ])
-        .map(|_| ())
+    /// Whether a member may have a key of kind `kind`: one under no
+    /// advisory, so ML-DSA, P-384, P-521, or RSA of 3072 bits or more.
+    fn member_may_have(kind: KeyKind) -> bool {
+        kind.standing() != Standing::Advisory
+    }
+
+    /// A new CA on a key of kind `key_type`: its settings, its key and its
+    /// certificate.
+    fn new_authority(
+        key_type: KeyType,
+    ) -> Result<(CertificateParams, KeyPair, rcgen::Certificate), String> {
+        let ca_key = pki::new_key(key_type)?;
+        let ca_params = authority()?;
+        let ca = ca_params
+            .self_signed(&ca_key)
+            .map_err(|error| format!("the cluster's CA certificate: {error}"))?;
+        Ok((ca_params, ca_key, ca))
     }
 
     impl Certificates for System {
         fn found(&mut self, name: &str) -> Result<Founded, String> {
-            let work = WorkDir::new("failover")?;
-            let ca_key = work.file("ca-key.pem");
-            new_key(&ca_key)?;
-            let ca_template = work.file("ca.tmpl");
-            files::write_private(&ca_template, CA_TEMPLATE.as_bytes())?;
-            let ca = work.file("ca.pem");
-            certtool(&[
-                "--generate-self-signed",
-                "--load-privkey",
-                text(&ca_key)?,
-                "--template",
-                text(&ca_template)?,
-                "--outfile",
-                text(&ca)?,
-            ])?;
-            let key = work.file("key.pem");
-            new_key(&key)?;
-            let template = work.file("member.tmpl");
-            files::write_private(&template, member_template(name).as_bytes())?;
-            let certificate = work.file("member.pem");
-            certtool(&[
-                "--generate-certificate",
-                "--load-privkey",
-                text(&key)?,
-                "--load-ca-certificate",
-                text(&ca)?,
-                "--load-ca-privkey",
-                text(&ca_key)?,
-                "--template",
-                text(&template)?,
-                "--outfile",
-                text(&certificate)?,
-            ])?;
+            let (ca_params, ca_key, ca) = new_authority(self.key_type)?;
+            let ca_key_pem = Zeroizing::new(ca_key.serialize_pem());
+            let issuer = Issuer::new(ca_params, ca_key);
+            let key = pki::new_key(self.key_type)?;
+            let certificate = pki::issued(member(name)?)?
+                .signed_by(&key, &issuer)
+                .map_err(|error| format!("the certificate for {name}: {error}"))?;
             Ok(Founded {
-                ca: work.text("ca.pem")?,
-                ca_key: Zeroizing::new(work.text("ca-key.pem")?),
-                certificate: work.text("member.pem")?,
-                key: Zeroizing::new(work.text("key.pem")?),
+                ca: ca.pem(),
+                ca_key: ca_key_pem,
+                certificate: certificate.pem(),
+                key: Zeroizing::new(key.serialize_pem()),
             })
         }
 
         fn request(&mut self, name: &str) -> Result<(Zeroizing<String>, String), String> {
-            let work = WorkDir::new("failover")?;
-            let key = work.file("key.pem");
-            new_key(&key)?;
-            let template = work.file("member.tmpl");
-            files::write_private(&template, member_template(name).as_bytes())?;
-            let request = work.file("request.pem");
-            certtool(&[
-                "--generate-request",
-                "--load-privkey",
-                text(&key)?,
-                "--template",
-                text(&template)?,
-                "--outfile",
-                text(&request)?,
-            ])?;
-            Ok((
-                Zeroizing::new(work.text("key.pem")?),
-                work.text("request.pem")?,
-            ))
+            let key = pki::new_key(self.key_type)?;
+            let request = member(name)?
+                .serialize_request(&key)
+                .and_then(|request| request.pem())
+                .map_err(|error| format!("the request for {name}'s certificate: {error}"))?;
+            Ok((Zeroizing::new(key.serialize_pem()), request))
+        }
+
+        fn authority(&mut self) -> Result<(String, Zeroizing<String>), String> {
+            let (_params, ca_key, ca) = new_authority(self.key_type)?;
+            Ok((ca.pem(), Zeroizing::new(ca_key.serialize_pem())))
+        }
+
+        fn kind(&self) -> KeyType {
+            self.key_type
+        }
+
+        fn request_for(&mut self, name: &str, key: &str) -> Result<String, String> {
+            let signer = Signer::from_pem(key, "the member's new key")?;
+            member(name)?
+                .serialize_request(&signer)
+                .and_then(|request| request.pem())
+                .map_err(|error| format!("the request for {name}'s certificate: {error}"))
         }
 
         fn sign(
@@ -600,44 +979,447 @@ mod system {
             name: &str,
             request: &str,
         ) -> Result<Result<String, String>, String> {
-            let work = WorkDir::new("failover")?;
-            let request_path = work.file("request.pem");
-            files::write_private(&request_path, request.as_bytes())?;
-            let described = command::run(
-                CERTTOOL,
-                &["--crq-info", "--infile", text(&request_path)?],
-                &[],
-            )?;
-            if !described.status.success() {
-                let reason = described.stderr.lines().next().map_or("", str::trim);
+            let requested = match pki::requested(request) {
+                Ok(requested) => requested,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if !member_may_have(requested.kind) {
                 return Ok(Err(format!(
-                    "the joining member sent no certificate signing request: {reason}"
+                    "the joining member's key is {}; a member's key must be ML-DSA, P-384, \
+                     P-521, or RSA of 3072 bits or more",
+                    requested.kind.label()
                 )));
             }
-            if let Some(refusal) = refusal_of(&described.stdout) {
-                return Ok(Err(refusal));
+            let signer = Signer::from_pem(ca_key, "the cluster's CA key")?;
+            let issuer = Issuer::from_ca_cert_pem(ca, &signer)
+                .map_err(|error| format!("the cluster's CA certificate: {error}"))?;
+            let certificate = pki::issued(member(name)?)?
+                .signed_by(&requested, &issuer)
+                .map_err(|error| format!("the certificate for {name}: {error}"))?;
+            Ok(Ok(certificate.pem()))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        use rcgen::string::PrintableString;
+        use rcgen::{DistinguishedName, DnValue, KeyPair, RsaKeySize};
+        use rustls_pki_types::ServerName;
+
+        use super::*;
+        use crate::cluster::{Cluster, Joined};
+        use crate::config::FAILOVER_KEY_TYPES;
+        use crate::failover::{Kind, Stage};
+        use crate::peer::{Identity, listener_config, member_config};
+        use crate::testdir::TestDir;
+
+        fn identity(ca: &str, certificate: &str, key: &str) -> Identity {
+            Identity {
+                ca: ca.to_owned(),
+                certificate: certificate.to_owned(),
+                key: Zeroizing::new(key.to_owned()),
             }
-            let ca_path = work.file("ca.pem");
-            files::write_private(&ca_path, ca.as_bytes())?;
-            let ca_key_path = work.file("ca-key.pem");
-            files::write_private(&ca_key_path, ca_key.as_bytes())?;
-            let template = work.file("member.tmpl");
-            files::write_private(&template, member_template(name).as_bytes())?;
-            let certificate = work.file("member.pem");
-            certtool(&[
-                "--generate-certificate",
-                "--load-request",
-                text(&request_path)?,
-                "--load-ca-certificate",
-                text(&ca_path)?,
-                "--load-ca-privkey",
-                text(&ca_key_path)?,
-                "--template",
-                text(&template)?,
-                "--outfile",
-                text(&certificate)?,
-            ])?;
-            Ok(Ok(work.text("member.pem")?))
+        }
+
+        /// Runs a TLS handshake between the members `server` and `client`
+        /// over the loopback, each checking the other's certificate against
+        /// its CA; whether the server took the client's certificate.
+        fn handshake(server: &Identity, client: &Identity) -> bool {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let config = listener_config(server).unwrap();
+            let accepted = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut connection = rustls::ServerConnection::new(config).unwrap();
+                while connection.is_handshaking() {
+                    connection.complete_io(&mut stream).unwrap();
+                }
+                connection.peer_certificates().is_some()
+            });
+            let mut stream = TcpStream::connect(address).unwrap();
+            let mut connection = rustls::ClientConnection::new(
+                member_config(client).unwrap(),
+                ServerName::try_from(peer::MEMBER_NAME).unwrap(),
+            )
+            .unwrap();
+            while connection.is_handshaking() {
+                connection.complete_io(&mut stream).unwrap();
+            }
+            accepted.join().unwrap()
+        }
+
+        #[test]
+        fn a_member_joins_a_cluster_of_every_failover_kind() {
+            for kind in FAILOVER_KEY_TYPES {
+                let mut system = System { key_type: kind };
+                let founded = system.found("alpha").unwrap();
+                let (key, request) = system.request("beta").unwrap();
+                let certificate = system
+                    .sign(&founded.ca, &founded.ca_key, "beta", &request)
+                    .unwrap()
+                    .unwrap();
+                let alpha = identity(&founded.ca, &founded.certificate, &founded.key);
+                let beta = identity(&founded.ca, &certificate, &key);
+                assert!(handshake(&alpha, &beta), "{}", kind.label());
+                assert!(handshake(&beta, &alpha), "{}", kind.label());
+            }
+        }
+
+        /// A cluster as certtool made one: its CA, the CA's key and the
+        /// member alpha, on P-256 keys written with a zero before the
+        /// private value, with the CA's name in a PrintableString.
+        fn certtool_cluster() -> (String, String, Identity) {
+            let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut ca_params = authority().unwrap();
+            ca_params.distinguished_name = DistinguishedName::new();
+            ca_params.distinguished_name.push(
+                DnType::CommonName,
+                DnValue::PrintableString(PrintableString::try_from(CA_NAME).unwrap()),
+            );
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca = ca_params.self_signed(&ca_key).unwrap().pem();
+            let ca_key_pem = crate::private_key::tests::padded_p256_pem(&ca_key);
+            let issuer = Issuer::new(ca_params, ca_key);
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let certificate = pki::issued(member("alpha").unwrap())
+                .unwrap()
+                .signed_by(&key, &issuer)
+                .unwrap()
+                .pem();
+            let key_pem = crate::private_key::tests::padded_p256_pem(&key);
+            let alpha = identity(&ca, &certificate, &key_pem);
+            (ca, ca_key_pem, alpha)
+        }
+
+        #[test]
+        fn a_p256_cluster_certtool_made_takes_an_ml_dsa_member() {
+            let (ca, ca_key, alpha) = certtool_cluster();
+            let mut system = System {
+                key_type: KeyType::MlDsa87,
+            };
+            let (key, request) = system.request("gamma").unwrap();
+            let certificate = system
+                .sign(&ca, &ca_key, "gamma", &request)
+                .unwrap()
+                .unwrap();
+            let gamma = identity(&ca, &certificate, &key);
+            assert!(handshake(&alpha, &gamma));
+            assert!(handshake(&gamma, &alpha));
+        }
+
+        #[test]
+        fn a_join_with_a_superseded_key_is_refused() {
+            let mut system = System {
+                key_type: KeyType::MlDsa87,
+            };
+            let founded = system.found("alpha").unwrap();
+            let keys = [
+                (
+                    KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+                    "P-256",
+                ),
+                (
+                    KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap(),
+                    "Ed25519",
+                ),
+                (
+                    KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, RsaKeySize::_2048).unwrap(),
+                    "RSA 2048",
+                ),
+            ];
+            for (key, label) in keys {
+                let request = member("gamma")
+                    .unwrap()
+                    .serialize_request(&key)
+                    .unwrap()
+                    .pem()
+                    .unwrap();
+                let refused = system
+                    .sign(&founded.ca, &founded.ca_key, "gamma", &request)
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(
+                    refused,
+                    format!(
+                        "the joining member's key is {label}; a member's key must be ML-DSA, \
+                         P-384, P-521, or RSA of 3072 bits or more"
+                    )
+                );
+            }
+        }
+
+        /// Whether `client` and `server` complete a TLS handshake over the
+        /// loopback, each checking the other's certificate against the CAs
+        /// it trusts.
+        fn meet(server: &Identity, client: &Identity) -> bool {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let config = listener_config(server).unwrap();
+            let served = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut connection = rustls::ServerConnection::new(config).unwrap();
+                while connection.is_handshaking() {
+                    if let Err(_refused) = connection.complete_io(&mut stream) {
+                        return false;
+                    }
+                }
+                connection.peer_certificates().is_some()
+            });
+            let mut stream = TcpStream::connect(address).unwrap();
+            let mut connection = rustls::ClientConnection::new(
+                member_config(client).unwrap(),
+                ServerName::try_from(peer::MEMBER_NAME).unwrap(),
+            )
+            .unwrap();
+            let mut met = true;
+            while connection.is_handshaking() {
+                if let Err(_refused) = connection.complete_io(&mut stream) {
+                    met = false;
+                    break;
+                }
+            }
+            drop(stream);
+            served.join().unwrap() && met
+        }
+
+        /// Whether every pair of members that talk meet: the servers both
+        /// ways, and each server with the witness, which only replies.
+        fn all_meet(alpha: &Cluster, beta: &Cluster, witness: &Cluster) -> bool {
+            let (a, b, w) = (
+                alpha.identity().unwrap(),
+                beta.identity().unwrap(),
+                witness.identity().unwrap(),
+            );
+            meet(&a, &b) && meet(&b, &a) && meet(&w, &a) && meet(&w, &b)
+        }
+
+        /// The servers' shared files as the primary `from` has them, written
+        /// into the replica `to`, as a pull takes them.
+        fn share(from: &Cluster, to: &mut Cluster) {
+            for name in [
+                "ca.pem",
+                "ca-key.pem",
+                "ca-next-key.pem",
+                "members.json",
+                "rotation.json",
+            ] {
+                let source = from.dir().join(name);
+                let target = to.dir().join(name);
+                match source.exists() {
+                    true => {
+                        fs::copy(&source, &target).unwrap();
+                    }
+                    false => crate::cluster::remove_file(&target).unwrap(),
+                }
+            }
+            to.reread_members().unwrap();
+            to.reread_rotation().unwrap();
+        }
+
+        /// The primary `alpha`'s signature, with the new CA, of the member
+        /// `name`'s request for a certificate from it, recorded as alpha's
+        /// beat records it.
+        fn issue(alpha: &mut Cluster, system: &mut System, name: &str, request: &str) {
+            let (ca, ca_key) = alpha.next_authority().unwrap();
+            let certificate = system.sign(&ca, &ca_key, name, request).unwrap().unwrap();
+            let issued = crate::failover::Issued {
+                fingerprint: peer::fingerprint_of(&certificate).unwrap(),
+                certificate,
+            };
+            let rotation = alpha.rotation.as_mut().unwrap();
+            rotation.issued.insert(name.to_owned(), issued);
+            alpha.save_rotation().unwrap();
+        }
+
+        /// A cluster of alpha, which founded it, beta and the witness, each
+        /// in its own directory of `dirs`, with keys from `system`.
+        fn cluster_of_three(
+            system: &mut System,
+            dirs: &[TestDir; 3],
+        ) -> (Cluster, Cluster, Cluster) {
+            let mut alpha =
+                Cluster::found(dirs[0].path(), "alpha", "alpha:8445", system, 0).unwrap();
+            let (ca, ca_key) = alpha.authority().unwrap();
+            let mut joined = Vec::new();
+            for (name, kind) in [("beta", Kind::Server), ("witness", Kind::Witness)] {
+                let (key, request) = system.request(name).unwrap();
+                let certificate = system.sign(&ca, &ca_key, name, &request).unwrap().unwrap();
+                alpha.members.push(crate::failover::Member {
+                    name: name.to_owned(),
+                    kind,
+                    address: format!("{name}:8445"),
+                    fingerprint: peer::fingerprint_of(&certificate).unwrap(),
+                    joined: 0,
+                });
+                joined.push((name, kind, certificate, key));
+            }
+            alpha.save_members().unwrap();
+            let mut made: Vec<Cluster> = joined
+                .into_iter()
+                .zip(&dirs[1..])
+                .map(|((name, kind, certificate, key), dir)| {
+                    let given = Joined {
+                        certificate,
+                        key,
+                        ca: ca.clone(),
+                        members: alpha.members.clone(),
+                        term: alpha.state.term.clone(),
+                    };
+                    Cluster::joined(dir.path(), name, kind, given).unwrap()
+                })
+                .collect();
+            let witness = made.pop().unwrap();
+            let beta = made.pop().unwrap();
+            (alpha, beta, witness)
+        }
+
+        #[test]
+        fn a_cluster_moves_to_a_new_ca_with_every_member_reaching_every_other_throughout() {
+            let mut system = System {
+                key_type: KeyType::P384,
+            };
+            let dirs = [TestDir::new(), TestDir::new(), TestDir::new()];
+            let (mut alpha, mut beta, mut witness) = cluster_of_three(&mut system, &dirs);
+            let old_ca = alpha.authority().unwrap().0;
+            let old_beta = beta.identity().unwrap();
+            assert!(all_meet(&alpha, &beta, &witness));
+            let (new_ca, new_ca_key) = system.authority().unwrap();
+            alpha
+                .start_rotation(new_ca.clone(), &new_ca_key, "ana", 10)
+                .unwrap();
+            share(&alpha, &mut beta);
+            assert!(all_meet(&alpha, &beta, &witness));
+            for name in ["alpha", "beta", "witness"] {
+                let replacement = alpha.rotation.as_ref().unwrap().replacement();
+                let member = match name {
+                    "alpha" => &mut alpha,
+                    "beta" => &mut beta,
+                    _witness => &mut witness,
+                };
+                let asked = member
+                    .renew(&replacement, None, Stage::Gather, &mut system)
+                    .unwrap();
+                let request = asked.request.unwrap();
+                issue(&mut alpha, &mut system, name, &request);
+                share(&alpha, &mut beta);
+            }
+            let rotation = alpha.rotation.clone().unwrap();
+            let replacement = rotation.replacement();
+            let digest = replacement.digest().unwrap();
+            let issued = |name: &str| Some(rotation.issued[name].certificate.as_str());
+            for (member, name) in [
+                (&mut alpha, "alpha"),
+                (&mut beta, "beta"),
+                (&mut witness, "witness"),
+            ] {
+                let kept = member
+                    .renew(&replacement, issued(name), Stage::Gather, &mut system)
+                    .unwrap();
+                assert_eq!(kept.request, None, "{name}");
+                assert_eq!(
+                    kept.replacement_digest.as_deref(),
+                    Some(digest.as_str()),
+                    "{name}"
+                );
+                assert!(!kept.switched, "{name}");
+            }
+            assert!(all_meet(&alpha, &beta, &witness));
+            for name in ["alpha", "beta", "witness"] {
+                let member = match name {
+                    "alpha" => &mut alpha,
+                    "beta" => &mut beta,
+                    _witness => &mut witness,
+                };
+                let switched = member
+                    .renew(&replacement, issued(name), Stage::Switch, &mut system)
+                    .unwrap();
+                assert!(switched.switched && switched.changed, "{name}");
+                assert!(all_meet(&alpha, &beta, &witness), "after {name} switched");
+            }
+            let renewed_alpha = &rotation.issued["alpha"].fingerprint;
+            assert_eq!(beta.member_with(renewed_alpha).unwrap().name, "alpha");
+            assert_eq!(witness.member_with(renewed_alpha).unwrap().name, "alpha");
+            alpha.retire_old_ca().unwrap();
+            share(&alpha, &mut beta);
+            assert!(all_meet(&alpha, &beta, &witness));
+            for (member, name) in [
+                (&mut alpha, "alpha"),
+                (&mut beta, "beta"),
+                (&mut witness, "witness"),
+            ] {
+                let settled = member
+                    .renew(&replacement, issued(name), Stage::Settle, &mut system)
+                    .unwrap();
+                assert!(settled.settled && settled.switched, "{name}");
+            }
+            assert_eq!(witness.identity().unwrap().ca, new_ca);
+            assert_eq!(witness.replacement(), None);
+            assert!(all_meet(&alpha, &beta, &witness));
+            assert!(!meet(&alpha.identity().unwrap(), &old_beta));
+            let old_beta_fingerprint = peer::fingerprint_of(&old_beta.certificate).unwrap();
+            assert!(alpha.member_with(&old_beta_fingerprint).is_none());
+            assert!(witness.member_with(&old_beta_fingerprint).is_none());
+            alpha.rotation = None;
+            alpha.save_rotation().unwrap();
+            share(&alpha, &mut beta);
+            assert_eq!(beta.rotation, None);
+            assert_eq!(beta.identity().unwrap().ca, new_ca);
+            assert_ne!(new_ca, old_ca);
+            assert!(all_meet(&alpha, &beta, &witness));
+        }
+
+        #[test]
+        fn a_switch_cut_short_after_the_key_moved_is_finished_as_the_cluster_opens() {
+            let mut system = System {
+                key_type: KeyType::P384,
+            };
+            let dir = TestDir::new();
+            let mut alpha =
+                Cluster::found(dir.path(), "alpha", "alpha:8445", &mut system, 0).unwrap();
+            let (ca, ca_key) = system.authority().unwrap();
+            alpha.start_rotation(ca, &ca_key, "ana", 10).unwrap();
+            let replacement = alpha.rotation.as_ref().unwrap().replacement();
+            let asked = alpha
+                .renew(&replacement, None, Stage::Gather, &mut system)
+                .unwrap();
+            issue(&mut alpha, &mut system, "alpha", &asked.request.unwrap());
+            let certificate = alpha.rotation.as_ref().unwrap().issued["alpha"]
+                .certificate
+                .clone();
+            let replacement = alpha.rotation.as_ref().unwrap().replacement();
+            alpha
+                .renew(&replacement, Some(&certificate), Stage::Gather, &mut system)
+                .unwrap();
+            let failover = dir.path().join("failover");
+            fs::rename(
+                failover.join("member-next-key.pem"),
+                failover.join("member-key.pem"),
+            )
+            .unwrap();
+            let opened = Cluster::open(dir.path()).unwrap().unwrap();
+            assert_eq!(opened.identity().unwrap().certificate, certificate);
+            assert!(!failover.join("member-next.pem").exists());
+            peer::member_config(&opened.identity().unwrap()).unwrap();
+        }
+
+        #[test]
+        fn a_join_without_a_request_is_refused() {
+            let mut system = System {
+                key_type: KeyType::MlDsa87,
+            };
+            let founded = system.found("alpha").unwrap();
+            let refused = system
+                .sign(&founded.ca, &founded.ca_key, "gamma", "a request for gamma")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                refused.starts_with("this is not a certificate signing request"),
+                "{refused}"
+            );
         }
     }
 }
@@ -678,6 +1460,21 @@ impl Certificates for Fake {
             Zeroizing::new(key.to_owned()),
             format!("a request for {name}"),
         ))
+    }
+
+    fn authority(&mut self) -> Result<(String, Zeroizing<String>), String> {
+        Ok((
+            crate::failover_fixtures::ca().to_owned(),
+            Zeroizing::new("the fixtures' CA key".to_owned()),
+        ))
+    }
+
+    fn request_for(&mut self, name: &str, _key: &str) -> Result<String, String> {
+        Ok(format!("a request for {name}"))
+    }
+
+    fn kind(&self) -> KeyType {
+        KeyType::P384
     }
 
     fn sign(

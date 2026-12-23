@@ -13,8 +13,9 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use data_encoding::BASE64URL_NOPAD;
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// How long failover's steps take. Every member of a cluster, the witness
 /// included, needs the same promotion delay.
@@ -219,7 +220,7 @@ pub fn asks_for_role_back(
 pub enum Ask {
     /// To promote itself, its primary lost; `digest` sums its shared files.
     Automatic { digest: String },
-    /// To be promoted because an owner said so on its panel.
+    /// To be promoted because an owner asked for it on its panel.
     Owner,
     /// From the primary: to hand its role to `to`, giving the role back
     /// after an automatic promotion when `failback` is set.
@@ -352,6 +353,131 @@ impl Witness {
             }
         }
     }
+}
+
+/// A new CA for the cluster, as the primary tells each member of it while
+/// it replaces the cluster's: the new CA's certificate, and the fingerprint
+/// of each member's certificate from it so far, by name. A member trusts
+/// both CAs, and takes either of a member's certificates as that member's,
+/// until the new CA is the cluster's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    pub ca: String,
+    pub renewed: BTreeMap<String, String>,
+}
+
+impl Replacement {
+    /// The SHA-256 digest of its JSON in lower-case hex, which a member
+    /// reports to say it has this replacement.
+    pub fn digest(&self) -> Result<String, String> {
+        let json = serde_json::to_vec(self)
+            .map_err(|error| format!("the replacement of the cluster's CA: {error}"))?;
+        Ok(HEXLOWER.encode(&Sha256::digest(&json)))
+    }
+}
+
+/// What the primary asks of every member while it replaces the cluster's
+/// CA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Keep the replacement, and take a certificate from the new CA.
+    Gather,
+    /// Present the certificate from the new CA.
+    Switch,
+    /// Take the new CA as the cluster's, trusting the old one no more.
+    Settle,
+}
+
+/// A replacement of the cluster's CA under way, as the primary records it
+/// in a file every server shares: the owner who started it and when, the
+/// new CA's certificate, whether the new CA is the cluster's already, and
+/// each member's certificate from it once signed, by name. Where each member
+/// stands is not recorded, so the shared files change only as the
+/// replacement moves on; a primary asks every member each beat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rotation {
+    pub by: String,
+    pub started: u64,
+    pub ca: String,
+    pub retired: bool,
+    pub issued: BTreeMap<String, Issued>,
+}
+
+/// A member's certificate from the new CA, and its fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Issued {
+    pub certificate: String,
+    pub fingerprint: String,
+}
+
+/// Where a member last said it stands in a replacement of the cluster's
+/// CA: the digest of the replacement it keeps, whether it presents its
+/// certificate from the new CA, and whether it took the new CA as the
+/// cluster's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub replacement_digest: Option<String>,
+    pub switched: bool,
+    pub settled: bool,
+}
+
+impl Rotation {
+    /// The replacement the members are told of now.
+    pub fn replacement(&self) -> Replacement {
+        Replacement {
+            ca: self.ca.clone(),
+            renewed: self
+                .issued
+                .iter()
+                .map(|(name, issued)| (name.clone(), issued.fingerprint.clone()))
+                .collect(),
+        }
+    }
+
+    /// What the primary asks of the members `names`, given where each said
+    /// it stands in `progress`: to settle once the new CA is the cluster's;
+    /// to switch once every one of them has a certificate from it and has
+    /// the replacement whose digest is `digest`; to gather until then.
+    pub fn stage(
+        &self,
+        names: &[&str],
+        digest: &str,
+        progress: &BTreeMap<String, Progress>,
+    ) -> Stage {
+        if self.retired {
+            return Stage::Settle;
+        }
+        let ready = names.iter().all(|name| {
+            self.issued.contains_key(*name)
+                && progress
+                    .get(*name)
+                    .is_some_and(|said| said.replacement_digest.as_deref() == Some(digest))
+        });
+        match ready {
+            true => Stage::Switch,
+            false => Stage::Gather,
+        }
+    }
+}
+
+/// Whether every one of the members `names` said it presents its
+/// certificate from the new CA, so the old CA can be retired.
+pub fn all_switched(names: &[&str], progress: &BTreeMap<String, Progress>) -> bool {
+    names
+        .iter()
+        .all(|name| progress.get(*name).is_some_and(|said| said.switched))
+}
+
+/// Whether every one of the members `names` said it took the new CA as the
+/// cluster's, so the replacement is over.
+pub fn all_settled(names: &[&str], progress: &BTreeMap<String, Progress>) -> bool {
+    names
+        .iter()
+        .all(|name| progress.get(*name).is_some_and(|said| said.settled))
 }
 
 /// The bytes of a join token's secret and of its pin.
@@ -638,5 +764,53 @@ mod tests {
         }
         let short = JoinToken::parse("ocj1.AAAA.AAAA").unwrap_err();
         assert!(short.contains("secret has 3 bytes"), "{short}");
+    }
+
+    #[test]
+    fn a_replacement_switches_once_every_member_has_it_and_settles_once_retired() {
+        let mut rotation = Rotation {
+            by: "ana".to_owned(),
+            started: 0,
+            ca: "the new CA".to_owned(),
+            retired: false,
+            issued: BTreeMap::new(),
+        };
+        let names = ["alpha", "witness"];
+        let mut progress = BTreeMap::new();
+        let none = rotation.replacement().digest().unwrap();
+        assert_eq!(rotation.stage(&names, &none, &progress), Stage::Gather);
+        for name in names {
+            let issued = Issued {
+                certificate: format!("{name}'s certificate"),
+                fingerprint: name.to_owned(),
+            };
+            rotation.issued.insert(name.to_owned(), issued);
+            let said = Progress {
+                replacement_digest: Some(none.clone()),
+                ..Progress::default()
+            };
+            progress.insert(name.to_owned(), said);
+        }
+        let both = rotation.replacement().digest().unwrap();
+        assert_ne!(both, none);
+        assert_eq!(rotation.replacement().renewed["witness"], "witness");
+        assert_eq!(rotation.stage(&names, &both, &progress), Stage::Gather);
+        for said in progress.values_mut() {
+            said.replacement_digest = Some(both.clone());
+        }
+        assert_eq!(rotation.stage(&names, &both, &progress), Stage::Switch);
+        let three = ["alpha", "beta", "witness"];
+        assert_eq!(rotation.stage(&three, &both, &progress), Stage::Gather);
+        progress.get_mut("alpha").unwrap().switched = true;
+        assert!(!all_switched(&names, &progress));
+        progress.get_mut("witness").unwrap().switched = true;
+        assert!(all_switched(&names, &progress));
+        rotation.retired = true;
+        assert_eq!(rotation.stage(&names, &both, &progress), Stage::Settle);
+        assert!(!all_settled(&names, &progress));
+        for said in progress.values_mut() {
+            said.settled = true;
+        }
+        assert!(all_settled(&names, &progress));
     }
 }

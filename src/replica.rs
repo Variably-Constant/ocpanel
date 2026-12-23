@@ -15,7 +15,7 @@ use crate::config::{FailoverSettings, JoinSettings};
 use crate::failover::{JoinToken, Kind};
 use crate::files;
 use crate::outbox::{Event, Outbox};
-use crate::peer::{self, Answer, Changes, Pull, Request, Versions};
+use crate::peer::{self, Changes, Pull, Reply, Request, Versions};
 use crate::replication::{self, LogChange, Places};
 
 /// What writing a primary's changes did.
@@ -52,15 +52,15 @@ pub fn join(
         image: Some(peer::image_version().to_owned()),
     };
     let beat = failover.timings.beat();
-    let answer = match peer::exchange(&config, &join.primary, None, &asked, beat) {
-        Ok(answer) => answer,
+    let reply = match peer::exchange(&config, &join.primary, None, &asked, beat) {
+        Ok(reply) => reply,
         Err(problem) if problem.ends_with(peer::SENT_NOTHING) => {
             return Err(peer::older_primary_join_words(&join.primary));
         }
         Err(problem) => return Err(problem),
     };
-    match answer {
-        Answer::Joined {
+    match reply {
+        Reply::Joined {
             certificate,
             ca,
             members,
@@ -77,19 +77,20 @@ pub fn join(
                 term,
             },
         ),
-        Answer::Refused { reason } => Err(format!("{} refused the join: {reason}", join.primary)),
-        Answer::OtherVersion { version, image } => Err(peer::join_version_words(
+        Reply::Refused { reason } => Err(format!("{} refused the join: {reason}", join.primary)),
+        Reply::OtherVersion { version, image } => Err(peer::join_version_words(
             &join.primary,
             &Versions {
                 panel: version,
                 image,
             },
         )),
-        Answer::Status { .. }
-        | Answer::Changes(_)
-        | Answer::NotPrimary { .. }
-        | Answer::Granted { .. }
-        | Answer::HandingOver => Err(format!(
+        Reply::Status { .. }
+        | Reply::Changes(_)
+        | Reply::NotPrimary { .. }
+        | Reply::Granted { .. }
+        | Reply::HandingOver
+        | Reply::Renewing { .. } => Err(format!(
             "{} replied to the join as if it were another request",
             join.primary
         )),
@@ -186,9 +187,9 @@ pub fn pull_once(data_dir: &Path, places: &Places, now: u64, beat: u64) -> Resul
         };
         let manifest = places.manifest()?;
         let codes = match manifest.get(replication::CODES) {
-            Some(held) => Some(
-                fs::read_to_string(&held.path)
-                    .map_err(|error| format!("{}: {error}", held.path.display()))?,
+            Some(shared) => Some(
+                fs::read_to_string(&shared.path)
+                    .map_err(|error| format!("{}: {error}", shared.path.display()))?,
             ),
             None => None,
         };
@@ -202,21 +203,16 @@ pub fn pull_once(data_dir: &Path, places: &Places, now: u64, beat: u64) -> Resul
             version: Some(peer::VERSION.to_owned()),
             image: Some(peer::image_version().to_owned()),
         }));
-        let answer = match peer::exchange(
-            &client,
-            &primary.address,
-            Some(&primary.fingerprint),
-            &pull,
-            beat,
-        ) {
-            Ok(answer) => answer,
+        let accepted = cluster.accepted(&primary);
+        let reply = match peer::exchange(&client, &primary.address, Some(&accepted), &pull, beat) {
+            Ok(reply) => reply,
             Err(problem) if problem.ends_with(peer::SENT_NOTHING) => {
                 return Err(peer::older_primary_words(&primary.name));
             }
             Err(problem) => return Err(problem),
         };
-        match answer {
-            Answer::Changes(changes) => {
+        match reply {
+            Reply::Changes(changes) => {
                 let keep = cluster
                     .state
                     .stepped_down
@@ -236,7 +232,7 @@ pub fn pull_once(data_dir: &Path, places: &Places, now: u64, beat: u64) -> Resul
                     primary.name
                 ));
             }
-            Answer::NotPrimary { term } => {
+            Reply::NotPrimary { term } => {
                 if !term.is_after(&cluster.state.term) {
                     return Err(format!(
                         "{} is not the primary, and names no later term",
@@ -246,10 +242,10 @@ pub fn pull_once(data_dir: &Path, places: &Places, now: u64, beat: u64) -> Resul
                 cluster.state.term = term;
                 cluster.save_state()?;
             }
-            Answer::Refused { reason } => {
+            Reply::Refused { reason } => {
                 return Err(format!("{} refused the pull: {reason}", primary.name));
             }
-            Answer::OtherVersion { version, image } => {
+            Reply::OtherVersion { version, image } => {
                 return Err(peer::primary_version_words(
                     &primary.name,
                     &Versions {
@@ -258,10 +254,11 @@ pub fn pull_once(data_dir: &Path, places: &Places, now: u64, beat: u64) -> Resul
                     },
                 ));
             }
-            Answer::Status { .. }
-            | Answer::Joined { .. }
-            | Answer::Granted { .. }
-            | Answer::HandingOver => {
+            Reply::Status { .. }
+            | Reply::Joined { .. }
+            | Reply::Granted { .. }
+            | Reply::HandingOver
+            | Reply::Renewing { .. } => {
                 return Err(format!(
                     "{} replied to the pull as if it were another request",
                     primary.name
@@ -286,9 +283,9 @@ mod tests {
 
     /// A primary's failover port on the loopback, with alpha's certificate,
     /// that takes one request, sends it on the channel, and replies with
-    /// `answer`, or closes without a reply as a primary that cannot read the
+    /// `reply`, or closes without a reply as a primary that cannot read the
     /// request does.
-    fn primary(answer: Option<Answer>) -> (String, mpsc::Receiver<Request>) {
+    fn primary(reply: Option<Reply>) -> (String, mpsc::Receiver<Request>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let config = peer::listener_config(&Identity {
@@ -302,8 +299,8 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             let mut incoming = Incoming::accept(&config, stream, Timings::DEFAULT.beat()).unwrap();
             asked.send(incoming.request().unwrap()).unwrap();
-            if let Some(answer) = answer {
-                incoming.answer(&answer).unwrap();
+            if let Some(reply) = reply {
+                incoming.reply(&reply).unwrap();
             }
         });
         (address, seen)
@@ -321,6 +318,7 @@ mod tests {
             join: None,
             timings: Timings::DEFAULT,
             max_connections: 16,
+            key_type: crate::config::KeyType::MlDsa87,
         };
         let token = JoinToken {
             secret: [7; 32],
@@ -365,23 +363,24 @@ mod tests {
                 term: Term::founded("alpha"),
             },
         )?;
-        let places = Places {
-            config_dir: dir.path().to_owned(),
-            data_dir: dir.path().to_owned(),
-            passwd_file: dir.path().join("ocpasswd"),
-            otp_file: dir.path().join("users.oath"),
-        };
+        let places = Places::in_config_dir(
+            dir.path().to_owned(),
+            dir.path().to_owned(),
+            dir.path().join("ocpasswd"),
+            dir.path().join("users.oath"),
+        );
         pull_once(dir.path(), &places, 1_700_000_000, Timings::DEFAULT.beat())
     }
 
-    /// Whether `request` carries this server's panel and image versions.
-    fn carries_versions(request: &Request) -> bool {
+    /// Whether `request` includes this server's panel and image versions.
+    fn has_versions(request: &Request) -> bool {
         let (version, image) = match request {
             Request::Join { version, image, .. } => (version.as_deref(), image.as_deref()),
             Request::Pull(pull) => (pull.version.as_deref(), pull.image.as_deref()),
-            Request::Status { .. } | Request::Grant { .. } | Request::HandOver { .. } => {
-                (None, None)
-            }
+            Request::Status { .. }
+            | Request::Grant { .. }
+            | Request::HandOver { .. }
+            | Request::Renew { .. } => (None, None),
         };
         version == Some(peer::VERSION) && image == Some(peer::image_version())
     }
@@ -389,7 +388,7 @@ mod tests {
     #[test]
     fn a_join_to_a_primary_on_another_version_says_which_server_to_upgrade() {
         let own = Versions::own();
-        let (address, seen) = primary(Some(Answer::OtherVersion {
+        let (address, seen) = primary(Some(Reply::OtherVersion {
             version: "0.1.0".to_owned(),
             image: Some("2.9.0".to_owned()),
         }));
@@ -401,13 +400,13 @@ mod tests {
                  or upgrade {address}"
             )
         );
-        assert!(carries_versions(&seen.recv().unwrap()));
+        assert!(has_versions(&seen.recv().unwrap()));
         let (address, _seen) = primary(None);
         assert_eq!(
             join_at(&address).unwrap_err(),
             format!(
-                "{address} runs an image older than this server's {own}, so this server cannot \
-                 join: start this server on the image {address} runs to join, or upgrade \
+                "{address} runs an older version than this server's {own}, so this server cannot \
+                 join: install the version {address} runs on this server to join, or upgrade \
                  {address}"
             )
         );
@@ -416,7 +415,7 @@ mod tests {
     #[test]
     fn the_pull_before_start_from_a_primary_on_another_version_says_which_server_to_upgrade() {
         let own = Versions::own();
-        let (address, seen) = primary(Some(Answer::OtherVersion {
+        let (address, seen) = primary(Some(Reply::OtherVersion {
             version: "999.0.0".to_owned(),
             image: Some("4.0.0".to_owned()),
         }));
@@ -427,12 +426,12 @@ mod tests {
                  runs {own}: upgrade this server"
             )
         );
-        assert!(carries_versions(&seen.recv().unwrap()));
+        assert!(has_versions(&seen.recv().unwrap()));
         let (address, _seen) = primary(None);
         assert_eq!(
             pull_from(&address).unwrap_err(),
             format!(
-                "syncing waits because alpha runs an image older than this server's {own}: \
+                "syncing waits because alpha runs an older version than this server's {own}: \
                  upgrade alpha, or promote this server first"
             )
         );

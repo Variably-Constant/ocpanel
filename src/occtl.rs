@@ -28,7 +28,7 @@ pub enum Status {
 }
 
 /// What `occtl show status` reports of its current statistics period, which
-/// ocserv begins again at every stats-reset-time.
+/// ocserv begins again at every server-stats-reset-time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Period {
@@ -79,8 +79,12 @@ pub struct Session {
     pub received: Option<u64>,
     /// Bytes the server sent to the client through the tunnel.
     pub sent: Option<u64>,
-    /// Whether the session carries its traffic over UDP (DTLS) as well as TCP.
+    /// Whether the session sends its traffic over udp (dtls) as well as tcp.
     pub udp: bool,
+    /// The key exchange of the session's TLS as occtl names it in the
+    /// cipher suite, such as `ECDHE-SECP256R1`; none when occtl gives no
+    /// cipher suite.
+    pub tls_group: Option<String>,
     /// How the session signed in, which occtl does not report: the helper
     /// takes it from the session's connect event, as AUTH_METHOD named it.
     #[serde(default)]
@@ -183,10 +187,41 @@ pub fn parse_sessions(json: &str) -> Result<Vec<Session>, String> {
                 received: number(fields, "RX")?,
                 sent: number(fields, "TX")?,
                 udp: text(fields, "DTLS cipher")?.is_some(),
+                tls_group: text(fields, "TLS ciphersuite")?
+                    .as_deref()
+                    .and_then(key_exchange_of),
                 method: None,
             })
         })
         .collect()
+}
+
+/// The key exchange in a GnuTLS session description, such as
+/// `ECDHE-SECP256R1` in
+/// `(TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)`: its
+/// second part, which comes whole however short occtl cuts the description.
+#[cfg(any(unix, test))]
+fn key_exchange_of(suite: &str) -> Option<String> {
+    let part = suite.split(")-(").nth(1)?;
+    let bare = part.trim_matches(|character| character == '(' || character == ')');
+    (!bare.is_empty()).then(|| bare.to_owned())
+}
+
+/// The key exchange groups in `gnutls-cli --list --priority`'s output, in
+/// its order, which is the order of preference: the names on its `Groups:`
+/// line, such as `GROUP-SECP256R1`.
+#[cfg(any(unix, test))]
+pub fn parse_groups(listing: &str) -> Result<Vec<String>, String> {
+    let line = listing
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Groups:"))
+        .ok_or_else(|| "gnutls-cli listed no key exchange groups".to_owned())?;
+    Ok(line
+        .split(',')
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Reads `occtl --json show ip bans`, which lists only the bans in force.
@@ -332,6 +367,9 @@ pub trait Control: Send {
     fn unban(&mut self, address: &str) -> Result<bool, String>;
     /// Makes ocserv read its configuration file again; sessions stay.
     fn reload(&mut self) -> Result<(), String>;
+    /// The key exchange groups the TLS priority string `priorities` enables,
+    /// preferred first, as this host's GnuTLS, which ocserv uses, names them.
+    fn tls_groups(&mut self, priorities: &str) -> Result<Vec<String>, String>;
 }
 
 /// A VPN server that replies from memory, for the tests and the
@@ -364,6 +402,7 @@ impl Fake {
             received: Some(0),
             sent: Some(0),
             udp: false,
+            tls_group: Some("ECDHE-SECP256R1".to_owned()),
             method: None,
         };
         let mut alex = session(245, "alex", None, "203.0.113.20", "192.168.255.2");
@@ -484,6 +523,24 @@ impl Control for Fake {
     fn reload(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// The groups GnuTLS 3.8.14 lists for the image's default priorities.
+    fn tls_groups(&mut self, _priorities: &str) -> Result<Vec<String>, String> {
+        Ok([
+            "GROUP-SECP256R1",
+            "GROUP-SECP384R1",
+            "GROUP-SECP521R1",
+            "GROUP-X25519",
+            "GROUP-X448",
+            "GROUP-FFDHE2048",
+            "GROUP-FFDHE3072",
+            "GROUP-FFDHE4096",
+            "GROUP-FFDHE6144",
+            "GROUP-FFDHE8192",
+        ]
+        .map(str::to_owned)
+        .to_vec())
+    }
 }
 
 #[cfg(unix)]
@@ -493,7 +550,7 @@ pub use runner::Occtl;
 mod runner {
     use super::{
         Ban, BanPoints, Control, Period, Session, Status, parse_ban_points, parse_bans,
-        parse_period, parse_sessions, parse_status,
+        parse_groups, parse_period, parse_sessions, parse_status,
     };
     use crate::command::{self, Ran};
 
@@ -591,6 +648,14 @@ mod runner {
             }
             Err(ran.failed("occtl could not reload the server"))
         }
+
+        fn tls_groups(&mut self, priorities: &str) -> Result<Vec<String>, String> {
+            let ran = command::run("gnutls-cli", &["--list", "--priority", priorities], &[])?;
+            if !ran.status.success() {
+                return Err(ran.failed("gnutls-cli could not read ocserv's TLS priorities"));
+            }
+            parse_groups(&ran.stdout).map_err(|error| ran.failed(&error))
+        }
     }
 }
 
@@ -679,6 +744,7 @@ mod tests {
                 received: Some(421_337),
                 sent: Some(9_002_313),
                 udp: true,
+                tls_group: Some("ECDHE-SECP256R1".to_owned()),
                 method: None,
             }
         );
@@ -690,6 +756,41 @@ mod tests {
             (None, None, None)
         );
         assert!(!sam.udp);
+        assert_eq!(sam.tls_group, None);
+    }
+
+    #[test]
+    fn a_cipher_suite_cut_short_still_names_its_key_exchange() {
+        assert_eq!(
+            key_exchange_of("(TLS1.3)-(ECDHE-SECP256R1)-(ECDSA-SECP256R1-SHA256)-(AES-256-GC")
+                .as_deref(),
+            Some("ECDHE-SECP256R1")
+        );
+        assert_eq!(
+            key_exchange_of(
+                "(TLS1.3-X.509)-(HYBRID-X25519-MLKEM768)-(ECDSA-SECP384R1-SHA384)-(AES-256-GCM)"
+            )
+            .as_deref(),
+            Some("HYBRID-X25519-MLKEM768")
+        );
+        assert_eq!(key_exchange_of("(TLS1.3)"), None);
+    }
+
+    #[test]
+    fn gnutls_cli_s_groups_are_read_in_its_order() {
+        let listing = "Cipher suites for NORMAL\n\
+            TLS_AES_256_GCM_SHA384\t0x13, 0x02\tTLS1.3\n\n\
+            Protocols: VERS-TLS1.3, VERS-TLS1.2\n\
+            Groups: GROUP-SECP256R1, GROUP-SECP384R1, GROUP-X25519\n\
+            PK-signatures: SIGN-ML-DSA-44, SIGN-RSA-SHA256\n";
+        assert_eq!(
+            parse_groups(listing).unwrap(),
+            ["GROUP-SECP256R1", "GROUP-SECP384R1", "GROUP-X25519"]
+        );
+        assert_eq!(
+            parse_groups("Protocols: VERS-TLS1.3\n").unwrap_err(),
+            "gnutls-cli listed no key exchange groups"
+        );
     }
 
     #[test]

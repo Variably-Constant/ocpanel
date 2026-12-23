@@ -4,7 +4,7 @@
 //! in a __Host- cookie that only the helper can turn into an admin.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use askama::Template;
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, Request, State};
@@ -12,13 +12,14 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::alerts::{self, Last, Security, Topic};
 use crate::assets::Assets;
+use crate::attention::{Concern, EXPIRY_WARNING_DAYS, KeyPart, NameDifference};
 use crate::audit::{Outcome, Record};
 use crate::blocklist::AutoBlock;
 use crate::client::Helper;
@@ -29,12 +30,13 @@ use crate::kit::{Authenticator, Kit};
 use crate::location::{self, Kind as AccountKind};
 use crate::occtl::{Ban, BanPoints, Session as VpnSession, Status};
 use crate::overrides::{self, Form as OverridesForm, Overrides, Owner, Section};
+use crate::pki::{Graded, Standing};
 use crate::portal::PortalScope;
 use crate::protocol::{
-    AdminChange, AdminSummary, AlertsView, CertificateEntry, ChannelEntry, ChannelView,
-    ClientCertificate, CountryView, DeviceView, IssueHow, LimitForm, LimitView, Located,
-    LocationView, MailEntry, PasskeyView, Place, PortalRequest, PortalResponse, Request as Ask,
-    Response as Answer, SettingsEffect, SitesView, UsageView, UserChange,
+    AdminChange, AdminSummary, AlertsView, BulkChange, CaMove, CertificateEntry, ChannelView,
+    ClientCertificate, CountryView, DeviceView, IssueHow, KeyExchange, KeyFileOffer, LimitForm,
+    LimitView, Located, LocationView, MailEntry, PasskeyView, Place, PortalRequest, PortalResponse,
+    Request as Call, Response as Reply, SettingsEffect, SitesView, Slot, UsageView, UserChange,
 };
 use crate::server::Peer;
 use crate::server_settings::{Kind, SPECS, Setting, Source as ServerSource, Spec, section_slug};
@@ -44,11 +46,31 @@ use crate::sessions::Scope;
 use crate::store::{self, Role};
 use crate::{clock, crowdsec, icons, passkey, qr, units};
 
+mod access_gate;
+mod alert_channels;
+mod api;
+mod api_tokens_page;
+mod app_forms;
+mod app_images;
+mod apps_proxy;
+pub mod backchannel;
 mod backups_page;
+mod dynamic_dns_page;
 mod failover_page;
 mod firewall_page;
+mod identity_pages;
 mod intrusions_page;
+mod log_streaming;
 mod metrics_page;
+mod notifications_page;
+mod oidc_endpoints;
+mod portal_identity_pages;
+mod rdp_gateway;
+mod scim_directories;
+mod scim_endpoint;
+mod ssh_terminal;
+mod vnc_viewer;
+mod web_apps_page;
 
 /// The cookie that contains a session token.
 pub const SESSION_COOKIE: &str = "__Host-ocpanel";
@@ -68,6 +90,11 @@ pub const PORTAL_PASSKEY_COOKIE: &str = "__Host-ocportal-passkey";
 
 /// The largest form body accepted, in bytes.
 const MAX_FORM: usize = 16 * 1024;
+
+/// The largest body an app's dialog posts: an icon and a preview image at
+/// their largest, and as much again as any other form.
+const MAX_APP_FORM: usize =
+    crate::applook::Role::Icon.max_bytes() + crate::applook::Role::Preview.max_bytes() + MAX_FORM;
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
      img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; \
@@ -97,18 +124,49 @@ pub struct App {
     /// The image's own version, which the sidebar names beside ocserv's and
     /// ocpanel's.
     pub image_version: String,
+    /// CONFIG_DIR, as the pages name it.
+    pub config_dir: String,
     /// The container's host name, which the dashboard names the server by.
     pub instance: String,
     pub min_password_length: usize,
     /// Whether the user portal's pages offer passkeys, which needs the portal
     /// at a host name; false for the panel's pages.
     pub portal_passkeys: bool,
+    /// The user portal's origin, `https://<host>[:<port>]`, which the web
+    /// apps' port sends a browser back to; none while the portal is off.
+    pub portal_origin: Option<String>,
+    /// The web apps' origin, under which the portal links each app; none
+    /// while the portal is off.
+    pub apps_origin: Option<String>,
+    /// The Cloudflare Access application in front of this site, if there is
+    /// one. The helper then checks each request's token.
+    pub access: Option<crate::protocol::AccessPlace>,
+    /// The sessions and polled views the helper publishes, mapped read-only,
+    /// which the panel's polls read without asking the helper; none where the
+    /// helper publishes none, or on a site with no polls.
+    pub views: Option<Arc<crate::views::Reader>>,
 }
 
 pub fn router(app: App) -> Router {
     Router::new()
         .route("/", get(dashboard))
         .route("/login", get(login_page).post(login))
+        .route("/login/access", post(login_access))
+        .route("/signin/provider/{id}", get(identity_pages::begin))
+        .route(crate::service::CALLBACK_PATH, get(identity_pages::callback))
+        .route("/signin/linked", get(identity_pages::linked))
+        .route(
+            crate::service::INVITATION_PATH,
+            get(identity_pages::invitation_page).post(identity_pages::invitation_begin),
+        )
+        .route(
+            "/signin/invitation/access",
+            post(identity_pages::invitation_access),
+        )
+        .route(
+            "/signin/invitation/directory",
+            post(identity_pages::invitation_directory),
+        )
         .route(
             "/second-factor",
             get(second_factor_page).post(second_factor),
@@ -122,19 +180,34 @@ pub fn router(app: App) -> Router {
         .route("/sessions/end", post(end_vpn_session))
         .route("/users", get(users_page))
         .route("/users/change", post(change_vpn_user))
+        .route("/users/bulk", post(change_vpn_users))
         .route("/bans", get(bans_page))
         .route("/bans/unban", post(unban))
         .route("/bans/block", post(block))
         .route("/bans/unblock", post(unblock))
         .route("/bans/keep", post(keep_block))
-        .route("/bans/countries", post(set_countries))
-        .route("/bans/locations", post(set_locations))
+        .route(
+            "/bans/countries",
+            get(bans_countries_page).post(set_countries),
+        )
+        .route(
+            "/bans/locations",
+            get(bans_locations_page).post(set_locations),
+        )
         .route("/users/allow-place", post(allow_place))
         .route("/users/refusals/clear", post(clear_refusals))
+        .route(
+            "/users/identities/unlink",
+            post(identity_pages::unlink_vpn_user),
+        )
+        .route(
+            "/users/invitation",
+            post(identity_pages::make_vpn_invitation),
+        )
         .route("/vacation", post(set_vacation))
         .route("/bans/maxmind", post(set_maxmind_key))
         .route("/bans/maxmind/remove", post(remove_maxmind_key))
-        .route("/bans/crowdsec", post(set_crowdsec))
+        .route("/bans/crowdsec", get(bans_crowdsec_page).post(set_crowdsec))
         .route("/bans/crowdsec/remove", post(remove_crowdsec))
         .route("/sites", get(sites_page))
         .route("/sites/egress", post(set_site_egress))
@@ -160,14 +233,22 @@ pub fn router(app: App) -> Router {
         .route("/events/mute", post(intrusions_page::mute))
         .route("/api/events", get(events_json))
         .route("/api/search", get(search_json))
+        .route("/api/notifications", get(notifications_page::json))
+        .route("/notifications", get(notifications_page::unread))
+        .route("/notifications/all", get(notifications_page::all))
+        .route("/notifications/archived", get(notifications_page::archived))
+        .route("/notifications/seen", post(notifications_page::see))
+        .route("/notifications/archive", post(notifications_page::archive))
         .route("/alerts", get(alerts_page))
         .route("/alerts/topics", post(set_alert_topics))
-        .route("/alerts/channels", post(add_alert_channel))
+        .route("/alerts/channels", post(alert_channels::add_channel))
+        .route("/alerts/channels/events", post(alert_channels::set_events))
         .route("/alerts/channels/test", post(test_alert_channel))
         .route("/alerts/channels/remove", post(remove_alert_channel))
         .route("/alerts/mail", post(set_mail_server))
         .route("/alerts/mail/remove", post(remove_mail_server))
         .route("/audit", get(audit_page))
+        .route("/audit.csv", get(audit_csv))
         .route(
             "/settings",
             get(server_settings_page).post(save_server_settings),
@@ -177,6 +258,10 @@ pub fn router(app: App) -> Router {
         .route(
             "/settings/metrics/tokens/revoke",
             post(metrics_page::revoke_token),
+        )
+        .route(
+            "/settings/metrics/grafana/{name}",
+            get(metrics_page::dashboard),
         )
         .route("/settings/backups/download", post(backups_page::download))
         .route(
@@ -194,14 +279,131 @@ pub fn router(app: App) -> Router {
         .route("/certificates/issue", post(issue_certificate))
         .route("/certificates/renew", post(renew_certificate))
         .route("/certificates/revoke", post(revoke_certificate))
+        .route("/certificates/ca/replace", post(replace_client_ca))
+        .route("/certificates/ca/retire", post(retire_client_ca))
+        .route("/certificates/ca/links", post(email_key_file_links))
+        .route("/certificates/failover/replace", post(replace_failover_ca))
+        .route("/certificates/server/prepare", post(prepare_server_key))
+        .route("/certificates/image-ca/replace", post(replace_image_ca))
+        .route("/certificates/image-ca/retire", post(retire_image_ca))
+        .route("/certificates/panel/new-key", post(new_panel_key))
+        .route("/certificates/server/switch", post(switch_server_key))
         .route("/account", get(account_page))
         .route("/account/sessions/end", post(end_other_sessions))
         .route("/account/passkeys/start", post(add_passkey_begin))
         .route("/account/passkeys", post(add_passkey_finish))
         .route("/account/passkeys/remove", post(remove_passkey))
+        .route("/account/identities/link", post(identity_pages::link_begin))
+        .route(
+            "/account/identities/access",
+            post(identity_pages::link_access),
+        )
+        .route(
+            "/account/identities/unlink",
+            post(identity_pages::unlink_own),
+        )
+        .route(
+            "/account/identities/directory",
+            post(identity_pages::link_directory),
+        )
         .route("/admins", get(admins_page))
         .route("/admins/change", post(change_admin))
+        .route(
+            "/admins/identities/unlink",
+            post(identity_pages::unlink_other),
+        )
+        .route("/admins/invitation", post(identity_pages::make_invitation))
+        .route(identity_pages::PAGE, get(identity_pages::page))
+        .route("/identity-providers/save", post(identity_pages::save))
+        .route("/identity-providers/remove", post(identity_pages::remove))
+        .route("/identity-providers/test", post(identity_pages::test))
+        .route(
+            "/identity-providers/ldap/save",
+            post(identity_pages::save_directory),
+        )
+        .route(
+            "/identity-providers/ldap/remove",
+            post(identity_pages::remove_directory),
+        )
+        .route(
+            "/identity-providers/ldap/test",
+            post(identity_pages::test_directory),
+        )
+        .route(
+            "/identity-providers/password-form",
+            post(identity_pages::set_password_form),
+        )
+        .route(
+            "/identity-providers/portal-password-form",
+            post(identity_pages::set_portal_password_form),
+        )
+        .route(
+            "/identity-providers/directories/add",
+            post(scim_directories::add),
+        )
+        .route(log_streaming::PAGE, get(log_streaming::page))
+        .route("/log-streaming/add", post(log_streaming::add))
+        .route("/log-streaming/change", post(log_streaming::change))
+        .route("/log-streaming/remove", post(log_streaming::remove))
+        .route("/log-streaming/test", post(log_streaming::test))
+        .route(
+            "/identity-providers/directories/token",
+            post(scim_directories::renew),
+        )
+        .route(
+            "/identity-providers/directories/pull",
+            post(scim_directories::add_pull),
+        )
+        .route(
+            "/identity-providers/directories/pull-now",
+            post(scim_directories::pull_now),
+        )
+        .route(
+            "/identity-providers/directories/remove",
+            post(scim_directories::remove),
+        )
+        .route(
+            "/identity-providers/directories/save",
+            post(scim_directories::save),
+        )
+        .route(
+            "/identity-providers/directories/decide",
+            post(scim_directories::decide),
+        )
+        .route(
+            "/identity-providers/directories/allow",
+            post(scim_directories::allow),
+        )
         .route("/groups", get(groups_page).post(create_group))
+        .route(
+            "/web-apps",
+            get(web_apps_page::page)
+                .post(web_apps_page::save)
+                .layer(DefaultBodyLimit::max(MAX_APP_FORM)),
+        )
+        .route("/web-apps/remove", post(web_apps_page::remove))
+        .route("/web-apps/fix", post(web_apps_page::fix))
+        .route("/web-apps/view", post(web_apps_page::set_view))
+        .route("/web-apps/images/{file}", get(web_apps_page::image))
+        .route(
+            "/web-apps/ssh",
+            post(web_apps_page::save_ssh).layer(DefaultBodyLimit::max(MAX_APP_FORM)),
+        )
+        .route("/web-apps/ssh/remove", post(web_apps_page::remove_ssh))
+        .route(
+            "/web-apps/vnc",
+            post(web_apps_page::save_vnc).layer(DefaultBodyLimit::max(MAX_APP_FORM)),
+        )
+        .route("/web-apps/vnc/remove", post(web_apps_page::remove_vnc))
+        .route(
+            "/web-apps/rdp",
+            post(web_apps_page::save_rdp).layer(DefaultBodyLimit::max(MAX_APP_FORM)),
+        )
+        .route("/web-apps/rdp/remove", post(web_apps_page::remove_rdp))
+        .route("/web-apps/sso", post(web_apps_page::save_sso))
+        .route("/web-apps/sso/secret", post(web_apps_page::new_sso_secret))
+        .route("/web-apps/sso/remove", post(web_apps_page::remove_sso))
+        .route("/web-apps/sso/key", post(web_apps_page::replace_sso_key))
         .route(
             "/groups/{name}",
             get(group_settings_page).post(save_group_settings),
@@ -229,10 +431,24 @@ pub fn router(app: App) -> Router {
         .route("/users/{name}/email/remove", post(remove_user_email))
         .route("/users/kit/email", post(email_kit))
         .route("/api/history", get(history_json))
+        .route(api_tokens_page::PAGE, get(api_tokens_page::page))
+        .route("/api/tokens", post(api_tokens_page::make_service))
+        .route("/api/tokens/remove", post(api_tokens_page::remove_service))
+        .route("/account/api-tokens", post(api_tokens_page::make_personal))
+        .route(
+            "/account/api-tokens/remove",
+            post(api_tokens_page::remove_personal),
+        )
+        .route(crate::restapi::BASE, any(api::handle))
+        .route("/api/v1/{*rest}", any(api::handle))
         .route("/logout", post(logout))
         .route("/assets/{name}", get(asset))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_FORM))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            access_gate::gate,
+        ))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -242,26 +458,134 @@ pub fn router(app: App) -> Router {
 pub fn portal_router(app: App) -> Router {
     Router::new()
         .route("/", get(portal_home))
+        .route("/connect", get(portal_connect))
+        .route("/connect/profile", get(portal_anyconnect_profile))
+        .route("/app-images/{file}", get(portal_app_image))
+        .route("/apps-view", post(portal_apps_view))
+        .route("/apps-pin", post(portal_pin_app))
         .route("/login", get(portal_login_page).post(portal_login))
+        .route("/login/access", post(portal_login_access))
         .route("/login/passkey/start", post(portal_passkey_begin))
         .route("/login/passkey", post(portal_passkey_sign_in))
+        .route("/signin/provider/{id}", get(portal_identity_pages::begin))
+        .route(
+            crate::service::CALLBACK_PATH,
+            get(portal_identity_pages::callback),
+        )
+        .route("/signin/done", get(portal_identity_pages::done))
+        .route("/signin/linked", get(portal_identity_pages::linked))
+        .route(
+            crate::service::INVITATION_PATH,
+            get(portal_identity_pages::invitation_page)
+                .post(portal_identity_pages::invitation_begin),
+        )
+        .route(
+            "/signin/invitation/access",
+            post(portal_identity_pages::invitation_access),
+        )
+        .route(
+            "/signin/invitation/directory",
+            post(portal_identity_pages::invitation_directory),
+        )
+        .route(
+            "/vpn-password",
+            get(portal_identity_pages::vpn_password_page).post(portal_identity_pages::vpn_password),
+        )
         .route("/code", get(portal_code_page).post(portal_code))
         .route("/key", post(portal_key_begin))
         .route("/key/confirm", post(portal_key_confirm))
+        .route("/certificate", post(portal_new_key_file))
         .route("/account", get(portal_account))
         .route("/account/password", post(portal_change_password))
         .route("/account/sessions/end", post(portal_end_session))
         .route("/account/passkeys/start", post(portal_passkey_add_begin))
         .route("/account/passkeys", post(portal_passkey_add))
         .route("/account/passkeys/remove", post(portal_passkey_remove))
+        .route(
+            "/account/identities/link",
+            post(portal_identity_pages::link_begin),
+        )
+        .route(
+            "/account/identities/access",
+            post(portal_identity_pages::link_access),
+        )
+        .route(
+            "/account/identities/unlink",
+            post(portal_identity_pages::unlink),
+        )
+        .route(
+            "/account/identities/directory",
+            post(portal_identity_pages::link_directory),
+        )
         .route("/logout", post(portal_logout))
         .route("/setup/{token}", get(portal_setup_page))
         .route("/setup", post(portal_setup_begin))
         .route("/setup/password", post(portal_setup_password))
-        .route("/assets/{name}", get(asset))
+        .route("/ssh/{name}/", get(ssh_terminal::page))
+        .route("/ssh/{name}/socket", get(ssh_terminal::socket))
+        .route("/vnc/{name}/", get(vnc_viewer::page))
+        .route("/vnc/{name}/socket", get(vnc_viewer::socket))
+        .route("/rdp/{name}/", get(rdp_gateway::page))
+        .route("/rdp/{name}/socket", get(rdp_gateway::socket))
+        .route("/rdp/{name}/trust", post(rdp_gateway::trust))
+        .route("/rdp/{name}/active", post(rdp_gateway::active))
+        .route(
+            crate::oidcprovider::DISCOVERY_PATH,
+            get(oidc_endpoints::discovery),
+        )
+        .route(crate::oidcprovider::JWKS_PATH, get(oidc_endpoints::jwks))
+        .route(
+            crate::oidcprovider::AUTHORIZE_PATH,
+            get(oidc_endpoints::authorize_get).post(oidc_endpoints::authorize_post),
+        )
+        .route(oidc_endpoints::RESUME_PATH, get(oidc_endpoints::resume))
+        .route(crate::oidcprovider::TOKEN_PATH, post(oidc_endpoints::token))
+        .route(
+            crate::oidcprovider::USERINFO_PATH,
+            get(oidc_endpoints::userinfo_get).post(oidc_endpoints::userinfo_post),
+        )
+        .route(
+            crate::oidcprovider::LOGOUT_PATH,
+            get(oidc_endpoints::logout_get).post(oidc_endpoints::logout_post),
+        )
+        .route(
+            oidc_endpoints::LOGOUT_CONTINUE_PATH,
+            get(oidc_endpoints::logout_continue_get).post(oidc_endpoints::logout_continue_post),
+        )
+        .route("/assets/{*name}", get(asset))
+        .route(
+            scim_endpoint::BASE,
+            axum::routing::any(scim_endpoint::handle),
+        )
+        .route(
+            "/scim/v2/{*rest}",
+            axum::routing::any(scim_endpoint::handle),
+        )
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_FORM))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            access_gate::gate,
+        ))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+
+/// The web apps, each at /apps/<name>/ on a port of their own, so that no
+/// app's pages share an origin with the portal's. Bodies pass through to
+/// the apps under the proxy's own limit.
+pub fn apps_router(app: App) -> Router {
+    Router::new()
+        .route("/", get(apps_proxy::home))
+        .route("/apps/{name}", get(apps_proxy::slash))
+        .route("/apps/{name}/", any(apps_proxy::serve))
+        .route("/apps/{name}/{*rest}", any(apps_proxy::serve))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            access_gate::gate,
+        ))
+        .layer(middleware::from_fn_with_state(app.clone(), apps_guard))
         .with_state(app)
 }
 
@@ -316,6 +640,12 @@ struct PageLinks {
 }
 
 impl App {
+    /// Whether the panel runs on a plain host, outside the image, where the
+    /// image's version is empty.
+    fn on_host(&self) -> bool {
+        self.image_version.is_empty()
+    }
+
     fn links(&self) -> PageLinks {
         PageLinks {
             css: self.assets.url("app.css"),
@@ -325,6 +655,24 @@ impl App {
     }
 }
 
+/// The HTTPS origin of a site at `host`, in URL authority form, and `port`,
+/// which leaves out HTTPS's own port as browsers do.
+pub fn https_origin(host: &str, port: u16) -> String {
+    match port {
+        443 => format!("https://{host}"),
+        port => format!("https://{host}:{port}"),
+    }
+}
+
+/// The names and passwords a public demo's sign-in pages show, the admin's
+/// and a VPN user's. Only `ocpanel demo-server` sets them, before it serves.
+pub static DEMO_SIGN_IN: OnceLock<DemoSignIn> = OnceLock::new();
+
+pub struct DemoSignIn {
+    pub admin: (&'static str, &'static str),
+    pub vpn_user: (&'static str, &'static str),
+}
+
 #[derive(Template)]
 #[template(path = "login.html")]
 struct LoginPage {
@@ -332,8 +680,26 @@ struct LoginPage {
     page: PageLinks,
     host: String,
     error: Option<String>,
+    /// What a step that led here did, as a sentence.
+    done: Option<&'static str>,
     name: String,
     warning: &'static str,
+    /// A public demo's admin name and password.
+    demo: Option<(&'static str, &'static str)>,
+    /// The identity providers whose buttons the page shows.
+    providers: Vec<crate::protocol::ProviderButton>,
+    /// The LDAP directories the password form can check a password at.
+    directories: Vec<crate::protocol::DirectoryButton>,
+    /// The directory the form had picked; empty for the panel's password.
+    directory: String,
+    /// Whether only owners may use the panel's own password.
+    owners_only: bool,
+    /// The admin a linked Cloudflare Access identity signs in as, for the
+    /// Continue button.
+    access_continue: Option<String>,
+    /// For a Cloudflare Access identity linked to no admin: the email it
+    /// names, or an empty text.
+    access_unlinked: Option<String>,
 }
 
 #[derive(Template)]
@@ -394,6 +760,232 @@ struct EnrollKey {
     uri: String,
 }
 
+/// One line of the dashboard's Needs attention card: the problem, and the
+/// page that fixes it with that page's name.
+struct Attention {
+    text: String,
+    href: &'static str,
+    link: &'static str,
+}
+
+/// `text` without its closing period, to go inside a sentence.
+fn clause(text: &str) -> &str {
+    text.trim_end_matches('.')
+}
+
+/// The dashboard's Needs attention line for `concern` at `now`.
+fn attention_line(concern: &Concern, now: u64) -> Attention {
+    let count = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    let keys = ("/certificates", "Keys and certificates");
+    let crowdsec = ("/bans/crowdsec", "CrowdSec");
+    let failover = ("/failover", "Failover");
+    let users = ("/users", "VPN users");
+    let dynamic_dns = ("/settings/dynamic-dns", "Dynamic DNS");
+    let (text, (href, link)) = match concern {
+        Concern::Expiring { slot, not_after } => {
+            let what = capitalized(slot_phrase(*slot));
+            let text = if *not_after > now {
+                format!("{what} expires in {}.", duration_words(not_after - now))
+            } else {
+                format!("{what} expired {} ago.", duration_words(now - not_after))
+            };
+            (text, keys)
+        }
+        Concern::CrowdsecNoFirewall => (
+            "CrowdSec needs the container's firewall, which this server does not run.".to_owned(),
+            crowdsec,
+        ),
+        Concern::CrowdsecCannotRun { problem } => (
+            format!("CrowdSec cannot run: {}.", clause(problem)),
+            crowdsec,
+        ),
+        Concern::CrowdsecPullFailed { at, why } => (
+            format!(
+                "CrowdSec's pull {} ago failed: {}.",
+                span(now.saturating_sub(*at)),
+                clause(why)
+            ),
+            crowdsec,
+        ),
+        Concern::PrimaryRefusing { why } => (
+            format!("This server accepts no changes: {}.", clause(why)),
+            failover,
+        ),
+        Concern::Member { name, problem } => (
+            format!("Failover member {name}: {}.", clause(problem)),
+            failover,
+        ),
+        Concern::ChannelFailed { kind, label, count } => (
+            format!(
+                "Your {kind} channel {label} could not send {}.",
+                count.words()
+            ),
+            ("/alerts", "Alerts"),
+        ),
+        Concern::RestartWaiting {
+            settings,
+            plain_host,
+        } => (
+            format!("{}.", waiting_words(*settings, *plain_host)),
+            ("/settings", "Settings"),
+        ),
+        Concern::Keyless { users: keyless } => (
+            format!(
+                "{} without an authenticator key cannot sign in.",
+                count(*keyless, "VPN user", "VPN users")
+            ),
+            users,
+        ),
+        Concern::Refused { sign_ins } => (
+            format!(
+                "{} for review.",
+                count(
+                    *sign_ins,
+                    "sign-in refused by the location checks waits",
+                    "sign-ins refused by the location checks wait"
+                )
+            ),
+            users,
+        ),
+        Concern::NoSecondFactor { admins } => (
+            match admins {
+                1 => "1 admin has no second factor.".to_owned(),
+                admins => format!("{admins} admins have no second factor."),
+            },
+            ("/admins", "Admins"),
+        ),
+        Concern::UserCertificatesExpiring { certificates } => (
+            format!(
+                "{} within {EXPIRY_WARNING_DAYS} days.",
+                count(
+                    *certificates,
+                    "VPN user's certificate expires",
+                    "VPN users' certificates expire"
+                )
+            ),
+            keys,
+        ),
+        Concern::Keys {
+            advised,
+            unreadable,
+        } => (keys_line(advised, unreadable), keys),
+        Concern::DnsUpdateFailed {
+            name: Some(name),
+            why,
+        } => (
+            format!("Dynamic DNS could not update {name}: {}.", clause(why)),
+            dynamic_dns,
+        ),
+        Concern::DnsUpdateFailed { name: None, why } => (
+            format!("Dynamic DNS cannot run: {}.", clause(why)),
+            dynamic_dns,
+        ),
+        Concern::VpnNameElsewhere {
+            name,
+            differences,
+            updated,
+        } => (vpn_name_line(name, differences, *updated), dynamic_dns),
+        Concern::VpnNameUnresolved { name, why } => (
+            format!("The VPN's name {name} does not resolve: {}.", clause(why)),
+            dynamic_dns,
+        ),
+        Concern::ScimTakeoversWaiting { users: waiting } => (
+            match waiting {
+                1 => "A SCIM directory waits for your approval to take over the VPN user of \
+                      the same name."
+                    .to_owned(),
+                waiting => format!(
+                    "SCIM directories wait for your approval to take over {waiting} VPN users \
+                     of the same names."
+                ),
+            },
+            ("/identity-providers#directories", "Identity providers"),
+        ),
+        Concern::GooglePullFailed { directory, why } => (
+            format!(
+                "The Google Workspace pull {directory} failed: {}.",
+                clause(why)
+            ),
+            ("/identity-providers#directories", "Identity providers"),
+        ),
+        Concern::LogDestinationStopped { destination, why } => (
+            format!("Log streaming to {destination} stopped: {}.", clause(why)),
+            (log_streaming::PAGE, "Log streaming"),
+        ),
+        Concern::LogDestinationFailing { destination, why } => (
+            format!(
+                "Log streaming to {destination} is failing: {}.",
+                clause(why)
+            ),
+            (log_streaming::PAGE, "Log streaming"),
+        ),
+        Concern::LogEventsUnqueued { why } => (
+            format!(
+                "Events could not be queued for log streaming: {}.",
+                clause(why)
+            ),
+            (log_streaming::PAGE, "Log streaming"),
+        ),
+    };
+    Attention { text, href, link }
+}
+
+/// The dashboard's line about the VPN's name `name`, whose public records
+/// in `differences` do not give this server's addresses; `updated` when
+/// dynamic DNS changed them in the same check, so public DNS may still give
+/// its old copy.
+fn vpn_name_line(name: &str, differences: &[NameDifference], updated: bool) -> String {
+    let sentences: Vec<String> = differences
+        .iter()
+        .map(|difference| {
+            let server = &difference.server;
+            let kind = match server.contains(':') {
+                true => "IPv6",
+                false => "IPv4",
+            };
+            let expires = match difference.ttl {
+                Some(seconds) => format!("until its copy expires in {}", span(seconds)),
+                None => "until its copy expires".to_owned(),
+            };
+            match (updated, difference.published.is_empty()) {
+                (true, true) => format!(
+                    "Dynamic DNS just pointed {name} at {server}; public DNS gives it no {kind} \
+                     address {expires}."
+                ),
+                (true, false) => format!(
+                    "Dynamic DNS just pointed {name} at {server}; public DNS gives {} {expires}.",
+                    in_a_list(&difference.published)
+                ),
+                (false, true) => format!(
+                    "The VPN's name {name} has no {kind} address in public DNS; this server's is \
+                     {server}."
+                ),
+                (false, false) => format!(
+                    "The VPN's name {name} points at {} in public DNS, not at this server's \
+                     {kind} address {server}.",
+                    in_a_list(&difference.published)
+                ),
+            }
+        })
+        .collect();
+    sentences.join(" ")
+}
+
+/// Saved settings that wait for a restart, `count` of them, in words: for
+/// ocserv's restart when it restarts from the panel, `restart`, else for
+/// the next container start.
+fn waiting_words(count: usize, restart: bool) -> String {
+    match (count, restart) {
+        (1, true) => "1 saved setting waits for ocserv's restart".to_owned(),
+        (count, true) => format!("{count} saved settings wait for ocserv's restart"),
+        (1, false) => "1 saved setting waits for the next container start".to_owned(),
+        (count, false) => format!("{count} saved settings wait for the next container start"),
+    }
+}
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardPage {
@@ -403,11 +995,62 @@ struct DashboardPage {
     instance: String,
     shell: Shell,
     stats: Vec<Stat>,
+    /// What needs an admin, a line each with the page that handles it;
+    /// empty when nothing does.
+    attention: Vec<Attention>,
     /// The newest live events, newest first.
     events: Vec<EventRow>,
     /// Why the events show no countries, and whose data names them.
     countries_note: Option<String>,
     country_credit: &'static str,
+}
+
+/// What a certificate in `slot` is, in the dashboard's line about keys.
+fn slot_phrase(slot: Slot) -> &'static str {
+    match slot {
+        Slot::VpnServer => "the VPN server's certificate",
+        Slot::VpnServerNext => "the VPN server's new certificate",
+        Slot::ImageCa => "the certificate authority",
+        Slot::ImageCaNext => "the new certificate authority",
+        Slot::Panel => "the admin panel's certificate",
+        Slot::Portal => "the user portal's certificate",
+        Slot::ClientCa => "the VPN users' CA",
+        Slot::ClientCaNext => "the VPN users' new CA",
+        Slot::FailoverCa => "the failover CA",
+        Slot::FailoverMember => "this server's failover certificate",
+    }
+}
+
+/// The dashboard's line about keys: what is under advisory, `advised`, as
+/// the Keys and certificates page grades it, and what could not be read,
+/// `unreadable`.
+fn keys_line(advised: &[KeyPart], unreadable: &[KeyPart]) -> String {
+    let words = |parts: &[KeyPart]| -> Vec<String> {
+        parts
+            .iter()
+            .map(|part| match part {
+                KeyPart::Certificate { slot } => slot_phrase(*slot).to_owned(),
+                KeyPart::PanelExchange => "the panel's key exchange".to_owned(),
+                KeyPart::ServerExchange => "the VPN server's key exchange".to_owned(),
+                KeyPart::UserCertificates { count: 1 } => "1 VPN user's certificate".to_owned(),
+                KeyPart::UserCertificates { count } => format!("{count} VPN users' certificates"),
+            })
+            .collect()
+    };
+    let mut sentences = Vec::new();
+    if !advised.is_empty() {
+        sentences.push(format!(
+            "Post-quantum advisory: {}.",
+            in_a_list(&words(advised))
+        ));
+    }
+    if !unreadable.is_empty() {
+        sentences.push(format!(
+            "Could not be read: {}.",
+            in_a_list(&words(unreadable))
+        ));
+    }
+    sentences.join(" ")
 }
 
 /// The newest live events the dashboard shows, as the approved prototype
@@ -420,8 +1063,12 @@ struct Stat {
     value: String,
     note: String,
     icon: &'static str,
-    /// "stat-ic", or "stat-ic stat-ic-bad" for a figure that needs attention.
+    /// "stat-ic", with "stat-ic-ok", "stat-ic-warn" or "stat-ic-bad" when
+    /// the figure's state has a color.
     tone: &'static str,
+    /// The value's own color class, for the VPN server's state; empty for
+    /// the counts.
+    value_tone: &'static str,
 }
 
 #[derive(Template)]
@@ -480,6 +1127,9 @@ struct SessionRow {
     /// connect event named it.
     method: String,
     client: String,
+    /// The client's version under its name; empty when its user agent
+    /// ends in no version.
+    client_version: String,
     vpn: Vec<String>,
     remote: String,
     /// The country of the address the session comes from.
@@ -509,6 +1159,15 @@ struct Shell {
     /// above its content with the warning icon; none when it takes them.
     read_only: Option<String>,
     warning: &'static str,
+    /// Whether the panel runs on a plain host, outside the image.
+    on_host: bool,
+    /// CONFIG_DIR, as the pages name it.
+    config_dir: String,
+    /// The admin's notifications they have neither seen nor archived, which
+    /// the bell counts, and the number of their newest, after which the
+    /// bell's script asks for new ones.
+    unread: usize,
+    newest: u64,
 }
 
 impl Shell {
@@ -543,6 +1202,10 @@ struct Who {
     passkeys: bool,
     /// Why this server takes no changes now, as on a replica.
     read_only: Option<String>,
+    /// The admin's notifications they have neither seen nor archived, and
+    /// the number of their newest; 0 when they have none.
+    unread: usize,
+    newest: u64,
 }
 
 impl Who {
@@ -604,10 +1267,15 @@ fn shell(app: &App, who: &Who, current: &str) -> Shell {
                 item("Bans", "/bans", icons::PROHIBIT),
                 item("Sites", "/sites", icons::TREE_STRUCTURE),
                 item("Firewall", "/firewall", icons::SHIELD_STAR),
+                item("Apps", "/web-apps", icons::APP_WINDOW),
             ],
         },
     ];
-    let mut server = vec![item("Certificates", "/certificates", icons::CERTIFICATE)];
+    let mut server = vec![item(
+        "Keys and certificates",
+        "/certificates",
+        icons::CERTIFICATE,
+    )];
     if owner {
         server.insert(0, item("Settings", "/settings", icons::SLIDERS));
         server.insert(1, item("Failover", "/failover", icons::HARD_DRIVES));
@@ -619,7 +1287,10 @@ fn shell(app: &App, who: &Who, current: &str) -> Shell {
             label: "Panel",
             items: vec![
                 item("Admins", "/admins", icons::SHIELD_STAR),
+                item("Identity providers", identity_pages::PAGE, icons::ID_CARD),
                 item("Audit log", "/audit", icons::SCROLL),
+                item("Log streaming", log_streaming::PAGE, icons::UPLOAD_SIMPLE),
+                item("API", api_tokens_page::PAGE, icons::CODE),
             ],
         });
     } else {
@@ -641,6 +1312,10 @@ fn shell(app: &App, who: &Who, current: &str) -> Shell {
         sun: icons::SUN,
         read_only: who.read_only.as_deref().map(sentence),
         warning: icons::WARNING,
+        on_host: app.on_host(),
+        config_dir: app.config_dir.clone(),
+        unread: who.unread,
+        newest: who.newest,
     }
 }
 
@@ -653,15 +1328,15 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
     if who.landing() != "/" {
         return see_other(who.landing(), &[]);
     }
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ServerStatus {
+        .call(Call::ServerStatus {
             session: who.session.clone(),
         })
         .await;
-    let server = match answer {
-        Ok(Answer::Server { server }) => server,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+    let server = match reply {
+        Ok(Reply::Server { server }) => server,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a status request with {other:?}"
@@ -669,24 +1344,44 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
         }
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ListEvents {
+        .call(Call::ListEvents {
             session: who.session.clone(),
             after: None,
         })
         .await;
-    let (events, places, muted) = match answer {
-        Ok(Answer::Events {
+    let (events, places, muted) = match reply {
+        Ok(Reply::Events {
             events,
             places,
             muted,
             ..
         }) => (events, Places::of(places), muted),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to an event list request with {other:?}"
+            ));
+        }
+        Err(error) => return failure(&error),
+    };
+    let reply = app
+        .helper
+        .call(Call::Attention {
+            session: who.session.clone(),
+        })
+        .await;
+    let (concerns, waiting, restart) = match reply {
+        Ok(Reply::Attention {
+            concerns,
+            waiting,
+            restart,
+        }) => (concerns, waiting, restart),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(other) => {
+            return failure(&format!(
+                "the helper replied to an attention request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -695,17 +1390,25 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
         Ok(now) => now,
         Err(error) => return failure(&error),
     };
+    let local = match vpn_user_names(&app, &who).await {
+        Ok(names) => names,
+        Err(error) => return failure(&error),
+    };
     html(&DashboardPage {
         title: "Dashboard - OpenConnect admin",
         page: app.links(),
         host: app.host.clone(),
         instance: app.instance.clone(),
         shell: shell(&app, &who, "/"),
-        stats: stats(&server, now),
+        stats: stats(&server, waiting, restart, now),
+        attention: concerns
+            .iter()
+            .map(|concern| attention_line(concern, now))
+            .collect(),
         events: events
             .iter()
             .rev()
-            .map(|logged| event_row(logged, &places, &app.assets, &muted))
+            .map(|logged| event_row(logged, &places, &app.assets, &muted, &local))
             .filter(|row| !row.muted)
             .take(DASHBOARD_EVENTS)
             .map(|row| EventRow { mute: None, ..row })
@@ -715,14 +1418,17 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
     })
 }
 
-/// The dashboard's figures for the server as occtl reports it.
-fn stats(server: &Status, now: u64) -> Vec<Stat> {
-    let stat = |label, value: String, note: String, icon| Stat {
+/// The dashboard's figures for the server as occtl reports it, the server's
+/// amber while `waiting` saved settings wait for a restart, ocserv's when it
+/// restarts from the panel, `restart`.
+fn stats(server: &Status, waiting: usize, restart: bool, now: u64) -> Vec<Stat> {
+    let stat = |label, value: String, note: String, icon, tone| Stat {
         label,
         value,
         note,
         icon,
-        tone: "stat-ic",
+        tone,
+        value_tone: "",
     };
     match server {
         Status::Online {
@@ -732,29 +1438,56 @@ fn stats(server: &Status, now: u64) -> Vec<Stat> {
             auth_failures,
             banned_addresses,
         } => vec![
-            stat(
-                "VPN server",
-                "Running".to_owned(),
-                format!("For {}", span(now.saturating_sub(*up_since))),
-                icons::POWER,
-            ),
+            match waiting {
+                0 => Stat {
+                    value_tone: "stat-v-ok",
+                    ..stat(
+                        "VPN server",
+                        "Running".to_owned(),
+                        format!("For {}", span(now.saturating_sub(*up_since))),
+                        icons::POWER,
+                        "stat-ic stat-ic-ok",
+                    )
+                },
+                waiting => Stat {
+                    value_tone: "stat-v-warn",
+                    ..stat(
+                        "VPN server",
+                        "Running".to_owned(),
+                        waiting_words(waiting, restart),
+                        icons::POWER,
+                        "stat-ic stat-ic-warn",
+                    )
+                },
+            },
             stat(
                 "Connected sessions",
                 active_sessions.to_string(),
                 format!("{total_sessions} ended since the statistics were last reset"),
                 icons::PLUGS,
+                "stat-ic",
             ),
             stat(
                 "Failed sign-ins",
                 auth_failures.to_string(),
                 "Since the VPN server started".to_owned(),
                 icons::WARNING,
+                if *auth_failures > 0 {
+                    "stat-ic stat-ic-warn"
+                } else {
+                    "stat-ic"
+                },
             ),
             stat(
                 "Banned addresses",
                 banned_addresses.to_string(),
                 "Blocked for a while after too many failed sign-ins".to_owned(),
                 icons::PROHIBIT,
+                if *banned_addresses > 0 {
+                    "stat-ic stat-ic-warn"
+                } else {
+                    "stat-ic"
+                },
             ),
         ],
         Status::Offline => vec![Stat {
@@ -763,6 +1496,7 @@ fn stats(server: &Status, now: u64) -> Vec<Stat> {
             note: "occtl cannot reach the VPN server; see the container log".to_owned(),
             icon: icons::POWER,
             tone: "stat-ic stat-ic-bad",
+            value_tone: "stat-v-bad",
         }],
     }
 }
@@ -795,15 +1529,15 @@ async fn sessions_page(
 /// The Sessions page: every connected VPN session, with a button to end
 /// each one for owners and operators.
 async fn sessions_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ListSessions {
+        .call(Call::ListSessions {
             session: who.session.clone(),
         })
         .await;
-    let (sessions, places) = match answer {
-        Ok(Answer::Sessions { sessions, places }) => (sessions, Places::of(places)),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+    let (sessions, places) = match reply {
+        Ok(Reply::Sessions { sessions, places }) => (sessions, Places::of(places)),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a session list request with {other:?}"
@@ -840,6 +1574,23 @@ async fn sessions_view(app: &App, who: &Who, notice: Option<Notice>) -> Response
     })
 }
 
+/// A client's user agent as its name and, when its last word reads as a
+/// version ("v9.12", "4.10.07073"), that version apart; otherwise the
+/// whole agent and no version.
+fn client_and_version(agent: &str) -> (String, String) {
+    let agent = agent.trim();
+    match agent.rsplit_once(' ') {
+        Some((name, last))
+            if last
+                .trim_start_matches('v')
+                .starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            (name.trim_end().to_owned(), last.to_owned())
+        }
+        _ => (agent.to_owned(), String::new()),
+    }
+}
+
 fn session_row(vpn: &VpnSession, now: u64, places: &Places, assets: &Assets) -> SessionRow {
     let reported = |value: &Option<String>| match value {
         Some(value) => value.clone(),
@@ -862,6 +1613,10 @@ fn session_row(vpn: &VpnSession, now: u64, places: &Places, assets: &Assets) -> 
             "DTLS is not in use, so all traffic goes over TCP",
         )
     };
+    let (client, client_version) = match &vpn.user_agent {
+        Some(agent) => client_and_version(agent),
+        None => ("Not reported".to_owned(), String::new()),
+    };
     SessionRow {
         id: vpn.id,
         user: vpn.user.clone(),
@@ -874,7 +1629,8 @@ fn session_row(vpn: &VpnSession, now: u64, places: &Places, assets: &Assets) -> 
             Some(label) => label.to_owned(),
             None => String::new(),
         },
-        client: reported(&vpn.user_agent),
+        client,
+        client_version,
         vpn: [&vpn.vpn_ipv4, &vpn.vpn_ipv6]
             .into_iter()
             .flatten()
@@ -910,18 +1666,18 @@ async fn end_vpn_session(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::EndSession {
+        .call(Call::EndSession {
             session: who.session.clone(),
             csrf: form.csrf,
             id: form.id,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/sessions?ended=1", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other("/sessions?ended=1", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             sessions_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -962,6 +1718,175 @@ struct UsersPage {
     /// Whether a setup link can be emailed, which adding a user and a new
     /// password offer.
     setup_links: bool,
+    /// Whether a provider, or Cloudflare Access in front of the portal,
+    /// signs VPN users in to the portal, so the page offers link
+    /// invitations.
+    invitations: bool,
+    /// A link invitation made just now, shown only this once.
+    invitation: Option<identity_pages::InvitationShown>,
+    warning_icon: &'static str,
+    copy_icon: &'static str,
+    /// What the search box holds.
+    q: String,
+    /// The directory filter's value: empty for any, "none", or one of
+    /// `directories`.
+    directory: String,
+    /// The SCIM directories users come from, as the filter offers them:
+    /// each value with its label.
+    directories: Vec<(String, String)>,
+    /// How many users there are, whatever the filter shows.
+    total: usize,
+    /// Whether a shown user comes from a SCIM directory that still
+    /// provides it, which the remove dialogs warn about.
+    live_sources: bool,
+}
+
+/// What the VPN users page's filter shows: users whose name, groups,
+/// addresses and directory contain every word of `q`, from `directory`.
+#[derive(Default)]
+struct UsersFilter {
+    q: String,
+    /// Empty for any directory, "none" for users no directory provided, or
+    /// a directory's value as [`source_value`] makes it.
+    directory: String,
+}
+
+impl UsersFilter {
+    fn shows(&self, row: &UserRow) -> bool {
+        let from = match (self.directory.as_str(), &row.source) {
+            ("", _) => true,
+            ("none", source) => source.is_none(),
+            (_value, None) => false,
+            (value, Some(source)) => source_value(source) == value,
+        };
+        let text = [
+            row.name.as_str(),
+            row.group_list.as_str(),
+            &row.emails.join(" "),
+            match &row.source {
+                Some(source) => source.directory.as_str(),
+                None => "",
+            },
+        ]
+        .join(" ")
+        .to_lowercase();
+        from && self
+            .q
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| text.contains(word))
+    }
+
+    /// Whether the filter leaves any user out.
+    fn narrows(&self) -> bool {
+        !self.directory.is_empty() || !self.q.trim().is_empty()
+    }
+}
+
+/// The directory filter's value for users from `source`.
+fn source_value(source: &crate::scimdirs::Source) -> String {
+    match source.removed {
+        Some(_at) => format!("removed:{}", source.directory),
+        None => format!("scim:{}", source.directory),
+    }
+}
+
+/// How the VPN users page names `source`: the directory, with the UTC day
+/// it was removed once it was.
+fn source_label(source: &crate::scimdirs::Source) -> String {
+    match source.removed {
+        Some(at) => {
+            let day: String = clock::rfc3339(at).chars().take(10).collect();
+            format!("{}, removed {day}", source.directory)
+        }
+        None => source.directory.clone(),
+    }
+}
+
+/// What the VPN users page says a change to several users came to.
+fn bulk_notice(change: &BulkChange, changed: &[String], refused: &[(String, String)]) -> Notice {
+    let users = |count: usize| match count {
+        1 => "1 user".to_owned(),
+        count => format!("{count} users"),
+    };
+    let done = match change {
+        BulkChange::Lock => format!("Locked {} and ended their sessions.", users(changed.len())),
+        BulkChange::Unlock => format!("Unlocked {}.", users(changed.len())),
+        BulkChange::Remove => format!("Removed {} and ended their sessions.", users(changed.len())),
+        BulkChange::ResetUsage => format!("Reset the data counted for {}.", users(changed.len())),
+        BulkChange::SetGroups { .. } => format!(
+            "Set the groups of {}. Applies from each one's next connection.",
+            users(changed.len())
+        ),
+    };
+    let reasons = refused
+        .iter()
+        .map(|(name, why)| format!("{name}: {}", clause(why)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    match (changed.is_empty(), refused.is_empty()) {
+        (_, true) => Notice::done(&done),
+        (true, false) => Notice::refused(format!("Refused {}: {reasons}.", users(refused.len()))),
+        (false, false) => Notice::refused(format!(
+            "{done} Refused {}: {reasons}.",
+            users(refused.len())
+        )),
+    }
+}
+
+/// Makes one change to every user picked on the VPN users page, then shows
+/// the page with the same filter and what came of it.
+async fn change_vpn_users(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let field = |name: &str| identity_pages::field(&pairs, name);
+    let filter = UsersFilter {
+        q: field("q"),
+        directory: field("directory"),
+    };
+    let change = match field("change").as_str() {
+        "lock" => BulkChange::Lock,
+        "unlock" => BulkChange::Unlock,
+        "remove" => BulkChange::Remove,
+        "reset_usage" => BulkChange::ResetUsage,
+        "groups" => BulkChange::SetGroups {
+            groups: field("groups"),
+        },
+        other => return bad_request(&format!("'{other}' is not a change to several users")),
+    };
+    let names: Vec<String> = identity_pages::fields(&pairs, "user")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let reply = app
+        .helper
+        .call(Call::ChangeVpnUsers {
+            session: who.session.clone(),
+            csrf: field("csrf"),
+            names,
+            change: change.clone(),
+        })
+        .await;
+    let notice = match reply {
+        Ok(Reply::UsersChanged { changed, refused }) => bulk_notice(&change, &changed, &refused),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => Notice::refused(sentence(&message)),
+        Ok(Reply::Error { message }) => return failure(&message),
+        Ok(other) => {
+            return failure(&format!(
+                "the helper replied to a change of several users with {other:?}"
+            ));
+        }
+        Err(error) => return failure(&error),
+    };
+    users_view_full(&app, &who, Some(notice), None, &filter).await
 }
 
 #[derive(Deserialize)]
@@ -987,18 +1912,18 @@ async fn clear_refusals(
         Some(_) => "/users?done=cleared",
         None => "/users?done=cleared-all",
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ClearRefusals {
+        .call(Call::ClearRefusals {
             session: who.session.clone(),
             csrf: form.csrf,
             number: form.number,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -1051,7 +1976,7 @@ struct KitPage {
     groups_label: &'static str,
     groups: String,
     address: String,
-    pin: String,
+    pins: Vec<String>,
     password: Option<String>,
     key: Option<EnrollKey>,
     setup: Setup,
@@ -1075,12 +2000,39 @@ struct Setup {
     command: String,
     /// The sign-in step, with the code when the VPN asks for one.
     sign_in: String,
+    /// The image CA's certificates, for clients that trust a CA rather than
+    /// the pin: the CA's, then the replacing CA's while it waits.
+    authorities: Vec<crate::kit::CaFile>,
+    /// Where Cisco Secure Client on a computer gets the AnyConnect profile
+    /// before its first connection, while ocserv hides behind camouflage and
+    /// sends one.
+    profile: Option<ProfileSource>,
+}
+
+/// Where a Cisco user gets the AnyConnect profile.
+enum ProfileSource {
+    /// A download link: the portal's.
+    Download(String),
+    /// The user portal's Connect page, at this address.
+    Portal(String),
+    /// Their administrator, while the user portal is off.
+    Administrator,
+}
+
+/// Where the admin's kit sends a Cisco user for the AnyConnect profile: the
+/// user portal's Connect page while the portal is on, else their admin.
+fn kit_profile_source(app: &App) -> ProfileSource {
+    match &app.portal_origin {
+        Some(origin) => ProfileSource::Portal(format!("{origin}/connect")),
+        None => ProfileSource::Administrator,
+    }
 }
 
 /// How `kit`'s user sets up a client. `whose` goes before the password and
 /// the app in the sign-in step: "the" in an admin's kit, "your" in the
-/// portal.
-fn setup_of(kit: &Kit, whose: &str) -> Setup {
+/// portal. `profile` is where the user gets the AnyConnect profile, which
+/// the setup names while ocserv hides behind camouflage and sends one.
+fn setup_of(kit: &Kit, whose: &str, profile: ProfileSource) -> Setup {
     let secret_url = kit.camouflage.as_ref().map(|_| kit.url());
     let server = match &secret_url {
         Some(url) => url.clone(),
@@ -1095,17 +2047,24 @@ fn setup_of(kit: &Kit, whose: &str) -> Setup {
     } else {
         format!("Sign in as {} with {whose} password.", kit.user)
     };
+    let pins: String = kit
+        .pins()
+        .iter()
+        .map(|pin| format!("  --servercert={} \\\n", shell_word(pin)))
+        .collect();
     Setup {
         command: format!(
-            "openconnect --user={} \\\n  --servercert={} \\\n  {}",
+            "openconnect --user={} \\\n{pins}  {}",
             shell_word(&kit.user),
-            shell_word(&kit.pin),
             shell_word(&server)
         ),
+        profile: (kit.cisco && kit.camouflage.is_some() && kit.profile.is_some())
+            .then_some(profile),
         secret_url,
         cisco: kit.cisco,
         server,
         sign_in,
+        authorities: kit.authorities.clone(),
     }
 }
 
@@ -1181,10 +2140,10 @@ fn kit_view(
         groups_label,
         groups,
         address: kit.address.clone(),
-        pin: kit.pin.clone(),
+        pins: kit.pins(),
         password: kit.password.clone(),
         key,
-        setup: setup_of(kit, "the"),
+        setup: setup_of(kit, "the", kit_profile_source(app)),
         notice,
         csrf: who.csrf.clone(),
         mail_to,
@@ -1224,9 +2183,9 @@ async fn email_kit(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::EmailKit {
+        .call(Call::EmailKit {
             session: who.session.clone(),
             csrf: form.csrf,
             name: form.name,
@@ -1237,8 +2196,8 @@ async fn email_kit(
             with_key: form.with_key.is_some(),
         })
         .await;
-    match answer {
-        Ok(Answer::Kit {
+    match reply {
+        Ok(Reply::Kit {
             kit,
             mail_to,
             mailed,
@@ -1250,8 +2209,8 @@ async fn email_kit(
             };
             kit_view(&app, &who, &kit, mail_to, notice)
         }
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -1293,11 +2252,21 @@ struct UserRow {
     emails: Vec<String>,
     /// When the user's setup link stops working, while one does.
     setup_until: Option<String>,
+    /// Whether no enabled allow rule takes traffic from the user.
+    uncovered: bool,
+    /// The user's linked provider accounts.
+    linked: Vec<identity_pages::LinkedRow>,
+    /// The provider whose groups set the user's groups, by name.
+    groups_from: Option<String>,
+    /// The SCIM directory that provides or provided the user.
+    source: Option<crate::scimdirs::Source>,
 }
 
 /// What the helper lists for the VPN users page.
 struct Listed {
     users: Vec<crate::vpnusers::VpnUser>,
+    /// The users no enabled allow rule takes traffic from.
+    uncovered: Vec<String>,
     codes: bool,
     radius: bool,
     refused: Vec<crate::protocol::RefusedSignIn>,
@@ -1308,6 +2277,12 @@ struct Listed {
     setup_links: bool,
     emails: BTreeMap<String, Vec<String>>,
     links: BTreeMap<String, u64>,
+    identities: BTreeMap<String, Vec<crate::identities::LinkedIdentity>>,
+    groups_from: BTreeMap<String, String>,
+    /// Every provider and LDAP directory, to name linked accounts.
+    providers: identity_pages::Options,
+    invitations: bool,
+    scim_sources: BTreeMap<String, crate::scimdirs::Source>,
 }
 
 impl UserRow {
@@ -1315,11 +2290,29 @@ impl UserRow {
     fn expired(&self) -> bool {
         self.usage.as_ref().is_some_and(|usage| usage.expired)
     }
+
+    /// The SCIM directory that provides the user, marked when it was
+    /// removed.
+    fn scim(&self) -> Option<String> {
+        self.source.as_ref().map(source_label)
+    }
+
+    /// Whether a SCIM directory still provides the user.
+    fn scim_live(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.removed.is_none())
+    }
 }
 
 #[derive(Deserialize)]
 struct UsersQuery {
     done: Option<String>,
+    /// The filter's search words and directory, empty when not given.
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    directory: String,
 }
 
 async fn users_page(
@@ -1349,9 +2342,14 @@ async fn users_page(
         Some("allowed") => Some(Notice::done("Allowed the place and cleared the refusal.")),
         Some("vacation") => Some(Notice::done("Saved the vacation.")),
         Some("link") => Some(Notice::done("Emailed the setup link.")),
+        Some("unlinked") => Some(Notice::done("Unlinked the account.")),
         Some(_) | None => None,
     };
-    users_view(&app, &who, notice).await
+    let filter = UsersFilter {
+        q: query.q,
+        directory: query.directory,
+    };
+    users_view_full(&app, &who, notice, None, &filter).await
 }
 
 #[derive(Deserialize)]
@@ -1370,6 +2368,7 @@ struct VacationForm {
 /// the page the form is on.
 async fn set_vacation(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     headers: HeaderMap,
     Form(form): Form<VacationForm>,
 ) -> Response {
@@ -1394,9 +2393,9 @@ async fn set_vacation(
     } else {
         Some(form.until)
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetVacation {
+        .call(Call::SetVacation {
             session: who.session.clone(),
             csrf: form.csrf,
             kind,
@@ -1404,15 +2403,15 @@ async fn set_vacation(
             until,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let notice = Some(Notice::refused(sentence(&message)));
             match back {
                 "/users" => users_view(&app, &who, notice).await,
                 "/admins" => admins_view(&app, &who, notice, None).await,
-                _account => account_view(&app, &who, notice).await,
+                _account => account_view(&app, &who, notice, &access).await,
             }
         }
         Ok(other) => failure(&format!(
@@ -1441,19 +2440,19 @@ async fn allow_place(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::AllowPlace {
+        .call(Call::AllowPlace {
             session: who.session.clone(),
             csrf: form.csrf,
             user: form.user,
             from: form.from,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/users?done=allowed", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other("/users?done=allowed", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -1466,14 +2465,37 @@ async fn allow_place(
 /// The VPN users page: every user in the password file, with the sessions
 /// each has now.
 async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
+    users_view_with(app, who, notice, None).await
+}
+
+/// The VPN users page with `invitation`, a link invitation made just now.
+async fn users_view_with(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    invitation: Option<identity_pages::InvitationShown>,
+) -> Response {
+    users_view_full(app, who, notice, invitation, &UsersFilter::default()).await
+}
+
+/// The VPN users page as [`users_view_with`] shows it, with only the users
+/// `filter` shows.
+async fn users_view_full(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    invitation: Option<identity_pages::InvitationShown>,
+    filter: &UsersFilter,
+) -> Response {
     let listed = app
         .helper
-        .call(Ask::ListVpnUsers {
+        .call(Call::ListVpnUsers {
             session: who.session.clone(),
         })
         .await;
     let Listed {
         users,
+        uncovered,
         codes,
         radius,
         refused,
@@ -1484,9 +2506,15 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         setup_links,
         mut emails,
         links,
+        identities,
+        groups_from,
+        providers,
+        invitations,
+        scim_sources,
     } = match listed {
-        Ok(Answer::VpnUsers {
+        Ok(Reply::VpnUsers {
             users,
+            uncovered,
             codes,
             radius,
             refused,
@@ -1497,8 +2525,15 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
             setup_links,
             emails,
             links,
+            identities,
+            groups_from,
+            providers,
+            directories,
+            invitations,
+            scim_sources,
         }) => Listed {
             users,
+            uncovered,
             codes,
             radius,
             refused,
@@ -1509,8 +2544,16 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
             setup_links,
             emails,
             links,
+            identities,
+            groups_from,
+            providers: identity_pages::Options {
+                providers,
+                directories,
+            },
+            invitations,
+            scim_sources,
         },
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a user list request with {other:?}"
@@ -1520,13 +2563,13 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
     };
     let connected = app
         .helper
-        .call(Ask::ListSessions {
+        .call(Call::ListSessions {
             session: who.session.clone(),
         })
         .await;
     let sessions = match connected {
-        Ok(Answer::Sessions { sessions, .. }) => sessions,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Sessions { sessions, .. }) => sessions,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a session list request with {other:?}"
@@ -1567,28 +2610,49 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
                 setup_until: links
                     .get(&user.name)
                     .map(|until| crate::onboarding::until(*until)),
+                uncovered: uncovered.contains(&user.name),
+                linked: match identities.get(&user.name) {
+                    Some(linked) => identity_pages::linked_rows(linked, &providers),
+                    None => Vec::new(),
+                },
+                groups_from: groups_from
+                    .get(&user.name)
+                    .map(|id| identity_pages::provider_name(id, &providers)),
+                source: scim_sources.get(&user.name).cloned(),
             }
         })
         .collect();
+    let total = rows.len();
+    let directories: Vec<(String, String)> = scim_sources
+        .values()
+        .map(|source| (source_value(source), source_label(source)))
+        .collect::<BTreeMap<String, String>>()
+        .into_iter()
+        .collect();
+    let locked = rows.iter().filter(|row| row.locked).count();
+    let keyless = rows.iter().filter(|row| !row.otp).count();
+    let rows: Vec<UserRow> = rows.into_iter().filter(|row| filter.shows(row)).collect();
     let quotas = rows.iter().any(|row| row.usage.is_some());
     let (vacation_from, vacation_to) = match clock::now() {
         Ok(now) => vacation_range(now),
         Err(error) => return failure(&error),
     };
-    let locked = rows.iter().filter(|row| row.locked).count();
-    let mut summary = match (rows.len(), locked) {
+    let mut summary = match (total, locked) {
         (0, _) => "No users yet".to_owned(),
         (1, 0) => "1 user".to_owned(),
         (count, 0) => format!("{count} users"),
         (count, locked) => format!("{count} users, {locked} of them locked"),
     };
-    let keyless = rows.iter().filter(|row| !row.otp).count();
     if codes && keyless > 0 {
         summary.push_str(&match keyless {
             1 => "; 1 has no authenticator key and cannot sign in".to_owned(),
             count => format!("; {count} have no authenticator key and cannot sign in"),
         });
     }
+    if filter.narrows() {
+        summary.push_str(&format!("; {} shown", rows.len()));
+    }
+    let live_sources = rows.iter().any(UserRow::scim_live);
     html(&UsersPage {
         title: "VPN users - OpenConnect admin",
         page: app.links(),
@@ -1624,6 +2688,15 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         vacation_to,
         quotas,
         setup_links,
+        invitations,
+        invitation,
+        warning_icon: icons::WARNING,
+        copy_icon: icons::COPY,
+        q: filter.q.clone(),
+        directory: filter.directory.clone(),
+        directories,
+        total,
+        live_sources,
     })
 }
 
@@ -1686,6 +2759,9 @@ async fn change_vpn_user(
         };
         return email_setup_link(&app, &who, csrf, name, groups, email).await;
     }
+    if change != "add" && !email.trim().is_empty() {
+        return bad_request(&format!("'{change}' takes no email"));
+    }
     let password = match change.as_str() {
         "add" | "password" => match form_password(&password_choice, password) {
             Ok(password) => password,
@@ -1701,6 +2777,7 @@ async fn change_vpn_user(
                 name,
                 groups,
                 password,
+                email,
             },
             "/users",
         ),
@@ -1713,19 +2790,19 @@ async fn change_vpn_user(
         "reset_usage" => (UserChange::ResetUsage { name }, "/users?done=usage"),
         other => return bad_request(&format!("'{other}' is not a change to a user")),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ChangeVpnUser {
+        .call(Call::ChangeVpnUser {
             session: who.session.clone(),
             csrf,
             change,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Kit { kit, mail_to, .. }) => kit_view(&app, &who, &kit, mail_to, None),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Kit { kit, mail_to, .. }) => kit_view(&app, &who, &kit, mail_to, None),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -1745,9 +2822,9 @@ async fn email_setup_link(
     groups: Option<String>,
     email: String,
 ) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::EmailSetupLink {
+        .call(Call::EmailSetupLink {
             session: who.session.clone(),
             csrf,
             name,
@@ -1755,10 +2832,10 @@ async fn email_setup_link(
             email,
         })
         .await;
-    match answer {
-        Ok(Answer::SetupLinkSent { .. }) => see_other("/users?done=link", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::SetupLinkSent { .. }) => see_other("/users?done=link", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             users_view(app, who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -1774,6 +2851,9 @@ struct BansPage {
     title: &'static str,
     page: PageLinks,
     shell: Shell,
+    tabs: Vec<BansTabLink>,
+    /// The tab shown: "bans", "countries", "locations" or "crowdsec".
+    showing: &'static str,
     /// How ocserv scores and bans addresses, in a sentence or two.
     policy: String,
     bans_off: bool,
@@ -2200,11 +3280,98 @@ struct BansQuery {
     crowdsec: Option<String>,
 }
 
+/// A tab of the Bans page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BansTab {
+    Bans,
+    Countries,
+    Locations,
+    Crowdsec,
+}
+
+impl BansTab {
+    const ALL: [BansTab; 4] = [
+        BansTab::Bans,
+        BansTab::Countries,
+        BansTab::Locations,
+        BansTab::Crowdsec,
+    ];
+
+    fn href(self) -> &'static str {
+        match self {
+            BansTab::Bans => "/bans",
+            BansTab::Countries => "/bans/countries",
+            BansTab::Locations => "/bans/locations",
+            BansTab::Crowdsec => "/bans/crowdsec",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            BansTab::Bans => "Bans",
+            BansTab::Countries => "Countries",
+            BansTab::Locations => "Location checks",
+            BansTab::Crowdsec => "CrowdSec",
+        }
+    }
+
+    /// The tab the page address `address`, with or without a query, opens;
+    /// the Bans tab for any other.
+    fn of(address: &str) -> BansTab {
+        let path = match address.split_once('?') {
+            Some((path, _query)) => path,
+            None => address,
+        };
+        for tab in BansTab::ALL {
+            if tab.href() == path {
+                return tab;
+            }
+        }
+        BansTab::Bans
+    }
+}
+
+/// A tab in the Bans page's tab list.
+struct BansTabLink {
+    label: &'static str,
+    href: &'static str,
+    current: bool,
+}
+
 async fn bans_page(
     State(app): State<App>,
     Query(query): Query<BansQuery>,
     headers: HeaderMap,
 ) -> Response {
+    bans_tab(app, query, headers, BansTab::Bans).await
+}
+
+async fn bans_countries_page(
+    State(app): State<App>,
+    Query(query): Query<BansQuery>,
+    headers: HeaderMap,
+) -> Response {
+    bans_tab(app, query, headers, BansTab::Countries).await
+}
+
+async fn bans_locations_page(
+    State(app): State<App>,
+    Query(query): Query<BansQuery>,
+    headers: HeaderMap,
+) -> Response {
+    bans_tab(app, query, headers, BansTab::Locations).await
+}
+
+async fn bans_crowdsec_page(
+    State(app): State<App>,
+    Query(query): Query<BansQuery>,
+    headers: HeaderMap,
+) -> Response {
+    bans_tab(app, query, headers, BansTab::Crowdsec).await
+}
+
+/// The Bans page's tab `tab`, with the notice `query` asks for.
+async fn bans_tab(app: App, query: BansQuery, headers: HeaderMap, tab: BansTab) -> Response {
     let who = match signed_in(&app, &headers).await {
         Ok(Some(who)) => who,
         Ok(None) => return see_other("/login", &[]),
@@ -2229,13 +3396,12 @@ async fn bans_page(
         })
     });
     let lookup = query.crowdsec.filter(|address| !address.trim().is_empty());
-    bans_view_looking(&app, &who, notice, lookup).await
+    bans_view_looking(&app, &who, notice, lookup, tab).await
 }
 
-/// The Bans page: the addresses ocserv has banned, with a button to lift
-/// each ban for owners and operators, and the addresses gathering points.
-async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
-    bans_view_looking(app, who, notice, None).await
+/// The Bans page's tab `tab` with `notice`.
+async fn bans_view(app: &App, who: &Who, notice: Option<Notice>, tab: BansTab) -> Response {
+    bans_view_looking(app, who, notice, None, tab).await
 }
 
 /// The CrowdSec bans that block `address`, for the CrowdSec card at `now`;
@@ -2246,15 +3412,15 @@ async fn crowdsec_lookup(
     address: String,
     now: u64,
 ) -> Result<CrowdsecLookup, Box<Response>> {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::CrowdsecLookup {
+        .call(Call::CrowdsecLookup {
             session: who.session.clone(),
             address: address.clone(),
         })
         .await;
-    match answer {
-        Ok(Answer::CrowdsecBans { address, bans }) => Ok(CrowdsecLookup {
+    match reply {
+        Ok(Reply::CrowdsecBans { address, bans }) => Ok(CrowdsecLookup {
             address,
             rows: bans
                 .into_iter()
@@ -2267,12 +3433,12 @@ async fn crowdsec_lookup(
                 .collect(),
             refused: None,
         }),
-        Ok(Answer::Invalid { message }) => Ok(CrowdsecLookup {
+        Ok(Reply::Invalid { message }) => Ok(CrowdsecLookup {
             address,
             rows: Vec::new(),
             refused: Some(sentence(&message)),
         }),
-        Ok(Answer::Denied) => Err(Box::new(see_other("/login", &[]))),
+        Ok(Reply::Denied) => Err(Box::new(see_other("/login", &[]))),
         Ok(other) => Err(Box::new(failure(&format!(
             "the helper replied to a CrowdSec lookup with {other:?}"
         )))),
@@ -2280,16 +3446,18 @@ async fn crowdsec_lookup(
     }
 }
 
-/// The Bans page with `lookup`, an address looked up on the CrowdSec card.
+/// The Bans page's tab `tab` with `lookup`, an address looked up on the
+/// CrowdSec card.
 async fn bans_view_looking(
     app: &App,
     who: &Who,
     notice: Option<Notice>,
     lookup: Option<String>,
+    tab: BansTab,
 ) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ListBans {
+        .call(Call::ListBans {
             session: who.session.clone(),
         })
         .await;
@@ -2297,8 +3465,8 @@ async fn bans_view_looking(
         Ok(now) => now,
         Err(error) => return failure(&error),
     };
-    let (banned, points, policy, blocks, auto, countries, locations, crowdsec) = match answer {
-        Ok(Answer::Bans {
+    let (banned, points, policy, blocks, auto, countries, locations, crowdsec) = match reply {
+        Ok(Reply::Bans {
             banned,
             points,
             policy,
@@ -2310,7 +3478,7 @@ async fn bans_view_looking(
         }) => (
             banned, points, policy, blocks, auto, countries, locations, crowdsec,
         ),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a ban list request with {other:?}"
@@ -2333,6 +3501,20 @@ async fn bans_view_looking(
         title: "Bans - OpenConnect admin",
         page: app.links(),
         shell: shell(app, who, "/bans"),
+        tabs: BansTab::ALL
+            .iter()
+            .map(|each| BansTabLink {
+                label: each.label(),
+                href: each.href(),
+                current: *each == tab,
+            })
+            .collect(),
+        showing: match tab {
+            BansTab::Bans => "bans",
+            BansTab::Countries => "countries",
+            BansTab::Locations => "locations",
+            BansTab::Crowdsec => "crowdsec",
+        },
         policy: ban_policy(&policy),
         bans_off: policy.max_score == 0,
         notice,
@@ -2564,9 +3746,9 @@ async fn block(
             Err(error) => return bad_request(&format!("'{text}' is not a duration: {error}")),
         },
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Block {
+        .call(Call::Block {
             session: who.session.clone(),
             csrf: form.csrf,
             network: form.network,
@@ -2578,7 +3760,7 @@ async fn block(
         "users" => "/users?done=block",
         _bans => "/bans?done=2",
     };
-    block_answer(&app, &who, answer, done).await
+    block_reply(&app, &who, reply, done).await
 }
 
 #[derive(Deserialize)]
@@ -2597,15 +3779,15 @@ async fn unblock(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Unblock {
+        .call(Call::Unblock {
             session: who.session.clone(),
             csrf: form.csrf,
             network: form.network,
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=3").await
+    block_reply(&app, &who, reply, "/bans?done=3").await
 }
 
 async fn keep_block(
@@ -2618,15 +3800,15 @@ async fn keep_block(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::KeepBlock {
+        .call(Call::KeepBlock {
             session: who.session.clone(),
             csrf: form.csrf,
             network: form.network,
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=4").await
+    block_reply(&app, &who, reply, "/bans?done=4").await
 }
 
 #[derive(Deserialize)]
@@ -2648,16 +3830,16 @@ async fn set_maxmind_key(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetMaxmindKey {
+        .call(Call::SetMaxmindKey {
             session: who.session.clone(),
             csrf: form.csrf,
             account: form.account,
             license: form.license,
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=6").await
+    block_reply(&app, &who, reply, "/bans/countries?done=6").await
 }
 
 #[derive(Deserialize)]
@@ -2676,14 +3858,14 @@ async fn remove_maxmind_key(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RemoveMaxmindKey {
+        .call(Call::RemoveMaxmindKey {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=7").await
+    block_reply(&app, &who, reply, "/bans/countries?done=7").await
 }
 
 /// The CrowdSec dialog's fields; a field the environment sets is disabled
@@ -2716,9 +3898,9 @@ async fn set_crowdsec(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetCrowdsec {
+        .call(Call::SetCrowdsec {
             session: who.session.clone(),
             csrf: form.csrf,
             form: crowdsec::Form {
@@ -2731,7 +3913,7 @@ async fn set_crowdsec(
             },
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=10").await
+    block_reply(&app, &who, reply, "/bans/crowdsec?done=10").await
 }
 
 #[derive(Deserialize)]
@@ -2750,14 +3932,14 @@ async fn remove_crowdsec(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RemoveCrowdsec {
+        .call(Call::RemoveCrowdsec {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=11").await
+    block_reply(&app, &who, reply, "/bans/crowdsec?done=11").await
 }
 
 /// Saves the Countries card: the rule, which the form leaves out while the
@@ -2792,16 +3974,16 @@ async fn set_countries(
             }
         }
     }
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetCountries {
+        .call(Call::SetCountries {
             session: who.session.clone(),
             csrf,
             rule,
             countries: list.then_some(countries),
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=5").await
+    block_reply(&app, &who, reply, "/bans/countries?done=5").await
 }
 
 #[derive(Deserialize)]
@@ -2829,32 +4011,42 @@ async fn set_locations(
         "off" => false,
         other => return bad_request(&format!("'{other}' is not on or off")),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetLocationChecks {
+        .call(Call::SetLocationChecks {
             session: who.session.clone(),
             csrf: form.csrf,
             on,
             refresh_hours: form.refresh_hours,
         })
         .await;
-    let done = if on { "/bans?done=8" } else { "/bans?done=9" };
-    block_answer(&app, &who, answer, done).await
+    let done = if on {
+        "/bans/locations?done=8"
+    } else {
+        "/bans/locations?done=9"
+    };
+    block_reply(&app, &who, reply, done).await
 }
 
 /// The page after a change to the blocklist: `done` when it was made, else
 /// the Bans page with the reason.
-async fn block_answer(
+async fn block_reply(
     app: &App,
     who: &Who,
-    answer: Result<Answer, String>,
+    reply: Result<Reply, String>,
     done: &'static str,
 ) -> Response {
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
-            bans_view(app, who, Some(Notice::refused(sentence(&message)))).await
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
+            bans_view(
+                app,
+                who,
+                Some(Notice::refused(sentence(&message))),
+                BansTab::of(done),
+            )
+            .await
         }
         Ok(other) => failure(&format!(
             "the helper replied to a blocklist change with {other:?}"
@@ -2948,19 +4140,25 @@ async fn unban(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Unban {
+        .call(Call::Unban {
             session: who.session.clone(),
             csrf: form.csrf,
             address: form.address,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/bans?done=1", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
-            bans_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+    match reply {
+        Ok(Reply::Done) => see_other("/bans?done=1", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
+            bans_view(
+                &app,
+                &who,
+                Some(Notice::refused(sentence(&message))),
+                BansTab::Bans,
+            )
+            .await
         }
         Ok(other) => failure(&format!(
             "the helper replied to a request to lift a ban with {other:?}"
@@ -3041,15 +4239,15 @@ async fn sites_page(
 
 /// The Sites page.
 async fn sites_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SiteRules {
+        .call(Call::SiteRules {
             session: who.session.clone(),
         })
         .await;
-    let view = match answer {
-        Ok(Answer::SiteRules { view }) => view,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+    let view = match reply {
+        Ok(Reply::SiteRules { view }) => view,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a site rules request with {other:?}"
@@ -3130,30 +4328,30 @@ async fn set_site_egress(
         "off" => (false, "/sites?done=4"),
         other => return bad_request(&format!("'{other}' is neither on nor off")),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetSiteEgress {
+        .call(Call::SetSiteEgress {
             session: who.session.clone(),
             csrf: form.csrf,
             user: form.user,
             on,
         })
         .await;
-    site_answer(&app, &who, answer, done).await
+    site_reply(&app, &who, reply, done).await
 }
 
 /// The page after a change on the Sites page: `done` once it is made, or
 /// the Sites page again with why it was refused or failed.
-async fn site_answer(
+async fn site_reply(
     app: &App,
     who: &Who,
-    answer: Result<Answer, String>,
+    reply: Result<Reply, String>,
     done: &'static str,
 ) -> Response {
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message } | Answer::Error { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message } | Reply::Error { message }) => {
             sites_view(app, who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -3178,6 +4376,9 @@ struct EventRow {
     /// address, shown in monospace when `name_mono`.
     name: String,
     name_mono: bool,
+    /// The settings page of the VPN user a connection or location-check
+    /// event is about.
+    user_link: Option<String>,
     /// What happened, as a pill.
     state: VerdictPill,
     /// The details line, each part its own element.
@@ -3272,8 +4473,8 @@ struct Places {
 }
 
 impl Places {
-    fn of(answer: Result<Located, String>) -> Places {
-        match answer {
+    fn of(reply: Result<Located, String>) -> Places {
+        match reply {
             Ok(located) => Places {
                 credit: credit_of(&located.database),
                 known: located.places,
@@ -3404,24 +4605,6 @@ fn method_label(method: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
-/// A length of time in short units, to its two largest: "2 h 3 min", "3 d
-/// 4 h", "12 min", "under 1 min".
-fn short_span(seconds: u64) -> String {
-    let (days, hours, minutes) = (
-        seconds / 86_400,
-        seconds % 86_400 / 3600,
-        seconds % 3600 / 60,
-    );
-    match (days, hours, minutes) {
-        (0, 0, 0) => "under 1 min".to_owned(),
-        (0, 0, minutes) => format!("{minutes} min"),
-        (0, hours, 0) => format!("{hours} h"),
-        (0, hours, minutes) => format!("{hours} h {minutes} min"),
-        (days, 0, _) => format!("{days} d"),
-        (days, hours, _) => format!("{days} d {hours} h"),
-    }
-}
-
 /// An intrusion alert's priority as its icon's tone and its pill, 1 the most
 /// severe, as Suricata's classification file numbers them.
 fn priority_pill(priority: u8) -> (&'static str, VerdictPill) {
@@ -3435,9 +4618,35 @@ fn priority_pill(priority: u8) -> (&'static str, VerdictPill) {
     }
 }
 
+/// The names in the VPN password file, whose events link to their settings
+/// pages; none when the session may not list VPN users.
+async fn vpn_user_names(app: &App, who: &Who) -> Result<BTreeSet<String>, String> {
+    let listed = app
+        .helper
+        .call(Call::ListVpnUsers {
+            session: who.session.clone(),
+        })
+        .await;
+    match listed {
+        Ok(Reply::VpnUsers { users, .. }) => Ok(users.into_iter().map(|user| user.name).collect()),
+        Ok(Reply::Denied) => Ok(BTreeSet::new()),
+        Ok(other) => Err(format!(
+            "the helper replied to a user list request with {other:?}"
+        )),
+        Err(error) => Err(error),
+    }
+}
+
 /// `logged` as its row shows it, an alert of a signature in `muted` marked
-/// as muted.
-fn event_row(logged: &Logged, places: &Places, assets: &Assets, muted: &BTreeSet<u64>) -> EventRow {
+/// as muted; a connection or location-check event about a name in `local`
+/// links to that user's settings page.
+fn event_row(
+    logged: &Logged,
+    places: &Places,
+    assets: &Assets,
+    muted: &BTreeSet<u64>,
+    local: &BTreeSet<String>,
+) -> EventRow {
     let of_day = logged.event.time % 86_400;
     let pill = |label, class| VerdictPill { label, class };
     let from_parts = |from: Option<&str>| -> Vec<RowPart> {
@@ -3498,7 +4707,7 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets, muted: &BTreeSet
             sent,
         } => {
             let mut parts = from_parts(from.as_deref());
-            parts.extend(seconds.map(|seconds| RowPart::text(short_span(seconds))));
+            parts.extend(seconds.map(|seconds| RowPart::text(units::span(seconds))));
             parts
                 .extend(received.map(|received| {
                     RowPart::text(format!("Received {}", units::amount(received)))
@@ -3701,6 +4910,9 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets, muted: &BTreeSet
     let muted = mute
         .as_ref()
         .is_some_and(|target| muted.contains(&target.sid));
+    let user_link =
+        (matches!(kind, "connection" | "location") && !name_mono && local.contains(&name))
+            .then(|| format!("/users/{name}/settings"));
     EventRow {
         number: logged.number,
         kind,
@@ -3708,6 +4920,7 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets, muted: &BTreeSet
         icon,
         name,
         name_mono,
+        user_link,
         state,
         parts,
         reasons,
@@ -3833,21 +5046,21 @@ async fn events_view(
         Some((known, _)) => *known,
         None => "all",
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ListEvents {
+        .call(Call::ListEvents {
             session: who.session.clone(),
             after: None,
         })
         .await;
-    let (events, keep_hours, places, muted) = match answer {
-        Ok(Answer::Events {
+    let (events, keep_hours, places, muted) = match reply {
+        Ok(Reply::Events {
             events,
             hours,
             places,
             muted,
         }) => (events, hours, Places::of(places), muted),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to an event list request with {other:?}"
@@ -3857,10 +5070,14 @@ async fn events_view(
     };
     let last = events.last().map_or(0, |logged| logged.number);
     let can_mute = matches!(who.role, Role::Owner) && who.accepts_changes();
+    let local = match vpn_user_names(app, who).await {
+        Ok(names) => names,
+        Err(error) => return failure(&error),
+    };
     let rows = events
         .iter()
         .rev()
-        .map(|logged| event_row(logged, &places, &app.assets, &muted))
+        .map(|logged| event_row(logged, &places, &app.assets, &muted, &local))
         .filter(|row| filter == "all" || row.kind == filter)
         .filter(|row| show_muted || !row.muted)
         .map(|row| match can_mute && !row.muted {
@@ -3918,6 +5135,11 @@ async fn events_json(
     Query(query): Query<EventsAfter>,
     headers: HeaderMap,
 ) -> Response {
+    match published_events(&app, &headers, query.after) {
+        Ok(Some(answer)) => return answer,
+        Ok(None) => {}
+        Err(error) => return failure(&error),
+    }
     let who = match signed_in(&app, &headers).await {
         Ok(Some(who)) if who.landing() == "/" => who,
         Ok(Some(_) | None) => {
@@ -3925,21 +5147,21 @@ async fn events_json(
         }
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ListEvents {
+        .call(Call::ListEvents {
             session: who.session.clone(),
             after: query.after,
         })
         .await;
-    let (events, places, muted) = match answer {
-        Ok(Answer::Events {
+    let (events, places, muted) = match reply {
+        Ok(Reply::Events {
             events,
             places,
             muted,
             ..
         }) => (events, Places::of(places), muted),
-        Ok(Answer::Denied) => {
+        Ok(Reply::Denied) => {
             return plain(StatusCode::UNAUTHORIZED, "Sign in to see the events.");
         }
         Ok(other) => {
@@ -3949,11 +5171,58 @@ async fn events_json(
         }
         Err(error) => return failure(&error),
     };
+    let local = match vpn_user_names(&app, &who).await {
+        Ok(names) => names,
+        Err(error) => return failure(&error),
+    };
     let rows: Vec<EventRow> = events
         .iter()
-        .map(|logged| event_row(logged, &places, &app.assets, &muted))
+        .map(|logged| event_row(logged, &places, &app.assets, &muted, &local))
         .collect();
-    match serde_json::to_string(&rows) {
+    events_body(&rows)
+}
+
+/// The live events after `after` as the views the helper publishes give
+/// them, for a session they hold; none when the helper has to answer.
+fn published_events(
+    app: &App,
+    headers: &HeaderMap,
+    after: Option<u64>,
+) -> Result<Option<Response>, String> {
+    let Some(views) = &app.views else {
+        return Ok(None);
+    };
+    match poll_session(app, headers)? {
+        Polled::Ask => return Ok(None),
+        Polled::Refused => {
+            return Ok(Some(plain(
+                StatusCode::UNAUTHORIZED,
+                "Sign in to see the events.",
+            )));
+        }
+        Polled::Admin { .. } => {}
+    }
+    let Some(published) = views.events_after(after)? else {
+        return Ok(None);
+    };
+    let mut rows = Vec::with_capacity(published.len());
+    for json in published {
+        let event: crate::views::PublishedEvent = serde_json::from_slice(&json)
+            .map_err(|error| format!("a published event is not valid: {error}"))?;
+        let places = Places::of(event.places);
+        rows.push(event_row(
+            &event.logged,
+            &places,
+            &app.assets,
+            &event.muted,
+            &event.local,
+        ));
+    }
+    Ok(Some(events_body(&rows)))
+}
+
+fn events_body(rows: &[EventRow]) -> Response {
+    match serde_json::to_string(rows) {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(error) => failure(&format!("the events could not be written as JSON: {error}")),
     }
@@ -3992,23 +5261,23 @@ async fn search_json(
         Ok(Some(_) | None) => return plain(StatusCode::UNAUTHORIZED, "Sign in to search."),
         Err(error) => return failure(&error),
     };
-    let answer = match query.q.as_deref().map(str::trim) {
+    let reply = match query.q.as_deref().map(str::trim) {
         Some(typed) if !typed.is_empty() => {
             app.helper
-                .call(Ask::Search {
+                .call(Call::Search {
                     session: who.session.clone(),
                     query: typed.to_owned(),
                 })
                 .await
         }
-        Some(_) | None => Ok(Answer::Search {
+        Some(_) | None => Ok(Reply::Search {
             hits: Vec::new(),
             problems: Vec::new(),
         }),
     };
-    let (hits, problems) = match answer {
-        Ok(Answer::Search { hits, problems }) => (hits, problems),
-        Ok(Answer::Denied) => return plain(StatusCode::UNAUTHORIZED, "Sign in to search."),
+    let (hits, problems) = match reply {
+        Ok(Reply::Search { hits, problems }) => (hits, problems),
+        Ok(Reply::Denied) => return plain(StatusCode::UNAUTHORIZED, "Sign in to search."),
         Ok(other) => {
             return failure(&format!("the helper replied to a search with {other:?}"));
         }
@@ -4049,17 +5318,17 @@ async fn restart_ocserv(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RestartOcserv {
+        .call(Call::RestartOcserv {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/settings?done=restarted", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other("/settings?done=restarted", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let notice = Notice::refused(sentence(&message));
             server_settings_view(&app, &who, Some(notice), None).await
         }
@@ -4132,6 +5401,8 @@ struct GroupCard {
     offered: bool,
     /// The name the sign-in form shows for the group; empty for its own.
     label: String,
+    /// Whether no enabled allow rule takes traffic from the group.
+    uncovered: bool,
 }
 
 #[derive(Template)]
@@ -4143,9 +5414,30 @@ struct AuditPage {
     /// Newest first.
     rows: Vec<AuditRow>,
     /// The link to the newest entries, when this page shows older ones.
-    newer: Option<&'static str>,
+    newer: Option<String>,
     /// The link to the next older entries, if there are any.
     older: Option<String>,
+    /// The filter as the form shows it.
+    q: String,
+    pattern: String,
+    who: String,
+    action: String,
+    result: String,
+    from: String,
+    to: String,
+    /// Why the pattern could not be read, shown under its field.
+    pattern_error: Option<String>,
+    /// The guide to the pattern syntax.
+    pattern_guide: String,
+    /// Every actor and action the log names, for the Who and Action menus.
+    actors: Vec<String>,
+    actions: Vec<String>,
+    /// How many lines the filter matches, in words.
+    matching: String,
+    /// Whether any filter is set, which offers Clear.
+    filtered: bool,
+    /// The CSV export of every line the filter matches.
+    csv: String,
 }
 
 /// An audit log line as the Audit log page shows it.
@@ -4166,13 +5458,134 @@ struct AuditRow {
     detail: Vec<String>,
 }
 
-#[derive(Deserialize)]
+/// The Audit log page's address: the page to start from, and the filter,
+/// each field empty or absent when unset.
+#[derive(Deserialize, Default)]
 struct AuditQuery {
     before: Option<u64>,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    pattern: String,
+    #[serde(default)]
+    who: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    result: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
 }
 
-/// The Audit log page: a page of the helper's audit log, newest first, for
-/// owners.
+impl AuditQuery {
+    /// The filter the address asks for, or why it cannot be one.
+    fn filter(&self) -> Result<crate::audit::Filter, String> {
+        let set = |value: &str| (!value.trim().is_empty()).then(|| value.trim().to_owned());
+        let day = |value: &str, name: &str| match set(value) {
+            Some(day) if is_day(&day) => Ok(Some(day)),
+            Some(other) => Err(format!("'{other}' is not a date for {name}")),
+            None => Ok(None),
+        };
+        Ok(crate::audit::Filter {
+            text: self.q.trim().to_owned(),
+            pattern: self.pattern.trim().to_owned(),
+            actor: set(&self.who),
+            action: set(&self.action),
+            result: match self.result.as_str() {
+                "" => None,
+                "allowed" => Some(Outcome::Allowed),
+                "denied" => Some(Outcome::Denied),
+                other => return Err(format!("'{other}' is not a result")),
+            },
+            from: day(&self.from, "from")?,
+            to: day(&self.to, "to")?,
+        })
+    }
+
+    /// The filter's fields as a query, with `before` when given, starting
+    /// with "?" unless empty.
+    fn query(&self, before: Option<u64>) -> String {
+        let mut pairs: Vec<String> = [
+            ("q", &self.q),
+            ("pattern", &self.pattern),
+            ("who", &self.who),
+            ("action", &self.action),
+            ("result", &self.result),
+            ("from", &self.from),
+            ("to", &self.to),
+        ]
+        .into_iter()
+        .filter(|(_name, value)| !value.trim().is_empty())
+        .map(|(name, value)| format!("{name}={}", crate::totp::percent_encode(value.trim())))
+        .collect();
+        if let Some(before) = before {
+            pairs.push(format!("before={before}"));
+        }
+        match pairs.is_empty() {
+            true => String::new(),
+            false => format!("?{}", pairs.join("&")),
+        }
+    }
+}
+
+/// Whether `text` is a date as YYYY-MM-DD.
+fn is_day(text: &str) -> bool {
+    text.len() == 10
+        && text.char_indices().all(|(index, character)| match index {
+            4 | 7 => character == '-',
+            _digit => character.is_ascii_digit(),
+        })
+}
+
+/// A page of the audit log's lines `filter` matches from `before`, with the
+/// survey when `survey`: the lines, the `before` of the next older page, the
+/// survey, and why the filter's pattern could not be read when it could not.
+type AuditLines = (
+    Vec<Record>,
+    Option<u64>,
+    Option<crate::audit::Survey>,
+    Option<String>,
+);
+
+/// [`AuditLines`] from the helper; else the page to reply with.
+async fn audit_lines(
+    app: &App,
+    who: &Who,
+    before: Option<u64>,
+    filter: crate::audit::Filter,
+    survey: bool,
+) -> Result<AuditLines, Box<Response>> {
+    let reply = app
+        .helper
+        .call(Call::ListAudit {
+            session: who.session.clone(),
+            before,
+            filter,
+            survey,
+        })
+        .await;
+    match reply {
+        Ok(Reply::Audit {
+            records,
+            older,
+            survey,
+            refused,
+        }) => Ok((records, older, survey, refused)),
+        Ok(Reply::Denied) => Err(Box::new(see_other("/login", &[]))),
+        Ok(Reply::Invalid { message }) => {
+            Err(Box::new(plain(StatusCode::FORBIDDEN, &sentence(&message))))
+        }
+        Ok(other) => Err(Box::new(failure(&format!(
+            "the helper replied to an audit log request with {other:?}"
+        )))),
+        Err(error) => Err(Box::new(failure(&error))),
+    }
+}
+
+/// The Audit log page: a page of the helper's audit log lines the filter
+/// in the address matches, newest first, for owners.
 async fn audit_page(
     State(app): State<App>,
     Query(query): Query<AuditQuery>,
@@ -4186,34 +5599,118 @@ async fn audit_page(
     if who.landing() != "/" {
         return see_other(who.landing(), &[]);
     }
-    let answer = app
-        .helper
-        .call(Ask::ListAudit {
-            session: who.session.clone(),
-            before: query.before,
-        })
-        .await;
-    let (records, older) = match answer {
-        Ok(Answer::Audit { records, older }) => (records, older),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
-            return plain(StatusCode::FORBIDDEN, &sentence(&message));
-        }
-        Ok(other) => {
-            return failure(&format!(
-                "the helper replied to an audit log request with {other:?}"
-            ));
-        }
-        Err(error) => return failure(&error),
+    let filter = match query.filter() {
+        Ok(filter) => filter,
+        Err(problem) => return bad_request(&problem),
     };
+    let (records, older, survey, refused) =
+        match audit_lines(&app, &who, query.before, filter.clone(), true).await {
+            Ok(found) => found,
+            Err(page) => return *page,
+        };
+    let survey = match survey {
+        Some(survey) => survey,
+        None => return failure("the helper sent the audit log without its count"),
+    };
+    let base = query.query(None);
     html(&AuditPage {
         title: "Audit log - OpenConnect admin",
         page: app.links(),
         shell: shell(&app, &who, "/audit"),
         rows: records.into_iter().map(audit_row).collect(),
-        newer: query.before.map(|_| "/audit"),
-        older: older.map(|before| format!("/audit?before={before}")),
+        newer: query.before.map(|_| format!("/audit{base}")),
+        older: older.map(|before| format!("/audit{}", query.query(Some(before)))),
+        filtered: filter != crate::audit::Filter::default(),
+        matching: match (&refused, survey.matching) {
+            (Some(_refused), _count) => String::new(),
+            (None, 1) => "1 matching line".to_owned(),
+            (None, count) => format!("{count} matching lines"),
+        },
+        csv: format!("/audit.csv{base}"),
+        actors: survey.actors,
+        actions: survey.actions,
+        q: query.q.clone(),
+        pattern: query.pattern.clone(),
+        pattern_error: refused.map(|reason| sentence(&reason)),
+        pattern_guide: format!("{DOCS}docs/how-to/search-the-audit-log-with-a-pattern/"),
+        who: query.who.clone(),
+        action: query.action.clone(),
+        result: query.result.clone(),
+        from: query.from.clone(),
+        to: query.to.clone(),
     })
+}
+
+/// `field` as one CSV field: quoted, with its quotes doubled, and with a
+/// leading ' when it starts as a spreadsheet formula would.
+fn csv_field(field: &str) -> String {
+    let field = match field.starts_with(['=', '+', '-', '@']) {
+        true => format!("'{field}"),
+        false => field.to_owned(),
+    };
+    format!("\"{}\"", field.replace('"', "\"\""))
+}
+
+/// Every audit log line the filter in the address matches, newest first, as
+/// a CSV file to download, for owners.
+async fn audit_csv(
+    State(app): State<App>,
+    Query(query): Query<AuditQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) if who.landing() == "/" => who,
+        Ok(Some(_) | None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let filter = match query.filter() {
+        Ok(filter) => filter,
+        Err(problem) => return bad_request(&problem),
+    };
+    let mut csv = String::from("Time,Who,From,Action,Result,Detail\r\n");
+    let mut before = None;
+    loop {
+        let (records, older, _survey, refused) =
+            match audit_lines(&app, &who, before, filter.clone(), false).await {
+                Ok(found) => found,
+                Err(page) => return *page,
+            };
+        if let Some(reason) = refused {
+            return bad_request(&sentence(&reason));
+        }
+        for record in records {
+            let result = match record.result {
+                Outcome::Allowed => "Allowed",
+                Outcome::Denied => "Denied",
+            };
+            let fields = [
+                record.time.as_str(),
+                &record.actor,
+                &record.from,
+                &record.action,
+                result,
+                &record.detail,
+            ];
+            let line: Vec<String> = fields.iter().map(|field| csv_field(field)).collect();
+            csv.push_str(&line.join(","));
+            csv.push_str("\r\n");
+        }
+        match older {
+            Some(older) => before = Some(older),
+            None => break,
+        }
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"audit.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response()
 }
 
 fn audit_row(record: Record) -> AuditRow {
@@ -4254,6 +5751,7 @@ fn utc_text(rfc3339: &str) -> String {
 
 /// A time on a page: RFC 3339 for the page's script, which shows it in the
 /// browser's time zone, and the date and time in UTC until it runs.
+#[derive(Clone)]
 struct Stamp {
     iso: String,
     text: String,
@@ -4287,6 +5785,11 @@ struct AdminsPage {
     locations_on: bool,
     vacation_from: String,
     vacation_to: String,
+    /// A link invitation made just now, shown once.
+    invitation: Option<identity_pages::InvitationShown>,
+    /// Whether any identity provider, or Cloudflare Access in front of the
+    /// panel, signs admins in, so link invitations have a use.
+    providers_on: bool,
 }
 
 struct Handover {
@@ -4353,6 +5856,12 @@ struct AdminRow {
     last_login: Option<Stamp>,
     /// The last day of the admin's vacation, while it lasts.
     vacation: Option<String>,
+    /// The provider accounts linked to the admin's, and their providers'
+    /// names in a list.
+    linked: Vec<identity_pages::LinkedRow>,
+    linked_names: String,
+    /// The provider whose groups set the admin's role, while they do.
+    role_from: Option<String>,
 }
 
 /// An admin's second factors in words, for the Admins page.
@@ -4369,7 +5878,24 @@ fn factors_text(app: bool, passkeys: usize) -> String {
     }
 }
 
-fn admin_row(admin: AdminSummary, me: &str, now: u64) -> AdminRow {
+fn admin_row(
+    admin: AdminSummary,
+    me: &str,
+    now: u64,
+    providers: &identity_pages::Options,
+) -> AdminRow {
+    let linked = identity_pages::linked_rows(&admin.identities, providers);
+    let mut names: Vec<&str> = Vec::new();
+    for row in &linked {
+        if !names.contains(&row.provider.as_str()) {
+            names.push(&row.provider);
+        }
+    }
+    let linked_names = names.join(", ");
+    let role_from = admin
+        .role_from
+        .as_deref()
+        .map(|id| identity_pages::provider_name(id, providers));
     let (status, status_class, status_note) = match admin.locked_until {
         Some(until) => (
             "Locked",
@@ -4402,6 +5928,9 @@ fn admin_row(admin: AdminSummary, me: &str, now: u64) -> AdminRow {
         added: stamp(admin.created),
         last_login: admin.last_login.map(stamp),
         vacation: admin.vacation_until.map(vacation_last_day),
+        linked,
+        linked_names,
+        role_from,
         name: admin.name,
     }
 }
@@ -4452,6 +5981,7 @@ async fn admins_page(
         Some("unlock") => Some(Notice::done("Unlocked the admin.")),
         Some("remove") => Some(Notice::done("Removed the admin and ended their sessions.")),
         Some("vacation") => Some(Notice::done("Saved the vacation.")),
+        Some("unlinked") => Some(Notice::done("Unlinked the account.")),
         Some(_) | None => None,
     };
     admins_view(&app, &who, notice, None).await
@@ -4465,19 +5995,31 @@ async fn admins_view(
     notice: Option<Notice>,
     handover: Option<Handover>,
 ) -> Response {
-    let answer = app
+    admins_view_with(app, who, notice, handover, None).await
+}
+
+/// The Admins page, with the link invitation made just now when there is
+/// one to show.
+async fn admins_view_with(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    handover: Option<Handover>,
+    invitation: Option<identity_pages::InvitationShown>,
+) -> Response {
+    let reply = app
         .helper
-        .call(Ask::ListAdmins {
+        .call(Call::ListAdmins {
             session: who.session.clone(),
         })
         .await;
-    let (admins, locations_on) = match answer {
-        Ok(Answer::Admins {
+    let (admins, locations_on) = match reply {
+        Ok(Reply::Admins {
             admins,
             locations_on,
         }) => (admins, locations_on),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             return plain(StatusCode::FORBIDDEN, &sentence(&message));
         }
         Ok(other) => {
@@ -4492,6 +6034,10 @@ async fn admins_view(
         Err(error) => return failure(&error),
     };
     let (vacation_from, vacation_to) = vacation_range(now);
+    let providers = match identity_pages::sign_in_options(app).await {
+        Ok(providers) => providers,
+        Err(response) => return *response,
+    };
     html(&AdminsPage {
         title: "Admins - OpenConnect admin",
         page: app.links(),
@@ -4499,9 +6045,11 @@ async fn admins_view(
         summary: admins_summary(&admins),
         notice,
         handover,
+        invitation,
+        providers_on: !providers.is_empty() || app.access.is_some(),
         rows: admins
             .into_iter()
-            .map(|admin| admin_row(admin, &who.name, now))
+            .map(|admin| admin_row(admin, &who.name, now, &providers))
             .collect(),
         roles: &ROLE_OPTIONS,
         csrf: who.csrf.clone(),
@@ -4553,16 +6101,16 @@ async fn change_admin(
         (other, _) => return bad_request(&format!("'{other}' is not a change to an admin")),
     };
     let added = matches!(change, AdminChange::Add { .. });
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ChangeAdmin {
+        .call(Call::ChangeAdmin {
             session: who.session.clone(),
             csrf,
             change,
         })
         .await;
-    match answer {
-        Ok(Answer::AdminChanged {
+    match reply {
+        Ok(Reply::AdminChanged {
             one_time_password: Some(password),
         }) => {
             let notice = Notice::done(&if added {
@@ -4576,11 +6124,11 @@ async fn change_admin(
             };
             admins_view(&app, &who, Some(notice), Some(handover)).await
         }
-        Ok(Answer::AdminChanged {
+        Ok(Reply::AdminChanged {
             one_time_password: None,
         }) => see_other(done, &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             admins_view(&app, &who, Some(Notice::refused(sentence(&message))), None).await
         }
         Ok(other) => failure(&format!(
@@ -4597,8 +6145,61 @@ struct CertificatesPage {
     page: PageLinks,
     shell: Shell,
     notice: Option<Notice>,
+    /// Each standing's pill, with what stands so.
+    legend: Vec<(Grade, &'static str)>,
     cards: Vec<CertificateCard>,
+    /// Whether an owner can replace the VPN users' CA, or retire the CA a
+    /// replacement waits for, each from a dialog on the page.
+    can_replace: bool,
+    can_retire: bool,
+    /// Whether an owner can email the VPN users with no certificate from the
+    /// new CA a link to the portal's page that gives them one.
+    can_email_links: bool,
+    /// The key a new CA is made on.
+    new_ca_key: Grade,
+    /// For the retire dialog, the VPN users with no certificate from the new
+    /// CA yet, in a sentence.
+    ca_left: Option<String>,
+    /// The key a new failover CA is made on, while an owner on the primary
+    /// can replace the failover CA from a dialog on the page.
+    failover_key: Option<Grade>,
+    /// The key a new VPN server key is made on, while an owner can make
+    /// one, and whether an owner can switch the server to a new key that
+    /// waits, each from a dialog on the page.
+    server_key: Option<Grade>,
+    can_switch: bool,
+    /// The kinds of key a CA replacing the image's may be made on, the
+    /// classical one first, while an owner can replace it from a dialog on
+    /// the page; none otherwise.
+    image_ca_kinds: Vec<CaKindChoice>,
+    /// Whether an owner can retire the image's CA for the one that waits,
+    /// from a dialog on the page.
+    can_retire_image_ca: bool,
+    /// Whether the VPN users' CA, the VPN server's key or the image's CA that
+    /// waits has an ML-DSA key, so that the dialog that moves to it warns
+    /// and asks for acceptance.
+    client_ca_next_ml_dsa: bool,
+    server_next_ml_dsa: bool,
+    image_ca_next_ml_dsa: bool,
+    /// Who no kit or portal page has given the image's new CA, in a
+    /// sentence, for that dialog.
+    image_ca_left: Option<String>,
+    /// The kind of key a new panel key is made on, graded, while an owner
+    /// can give the panel one from a dialog on the page.
+    panel_key: Option<Grade>,
+    /// The help dialogs the page's advisory and interim pills open.
+    helps: Vec<HelpDialog>,
     icon: &'static str,
+    /// The key exchange of ocpanel's TLS and of ocserv's.
+    exchange: Vec<ExchangeRow>,
+    /// The groups the connected sessions' TLS uses, with how many use each,
+    /// or why the sessions could not be listed.
+    session_groups: Result<Vec<(u64, Grade)>, String>,
+    key_icon: &'static str,
+    /// How many of the VPN users' certificates that sign in have each kind
+    /// of key, and for each one that cannot be read, its user and why.
+    client_keys: Vec<(u64, Grade)>,
+    unreadable_keys: Vec<String>,
     /// The VPN users' client certificates, newest first.
     clients: Vec<ClientRow>,
     /// The VPN users a certificate can be issued for; none for a viewer.
@@ -4612,6 +6213,17 @@ struct CertificatesPage {
     csrf: String,
 }
 
+/// A kind of key the dialog that replaces the image's CA offers.
+struct CaKindChoice {
+    /// The value its form sends, as CERT_KEY_TYPE names the kind.
+    setting: &'static str,
+    /// The kind's name and its standing.
+    grade: Grade,
+    /// Whether it is an ML-DSA kind, whose certificates some browsers that
+    /// open the panel and the portal cannot verify yet.
+    ml_dsa: bool,
+}
+
 /// A VPN user's client certificate as the Certificates page lists it.
 struct ClientRow {
     serial: String,
@@ -4620,7 +6232,10 @@ struct ClientRow {
     serial_short: String,
     user: String,
     groups: String,
+    /// How its key came to be.
     key: &'static str,
+    /// Its key graded, or why its certificate cannot be read.
+    grade: Result<Grade, String>,
     until: Stamp,
     state: String,
     state_class: &'static str,
@@ -4628,16 +6243,304 @@ struct ClientRow {
     active: bool,
 }
 
-fn client_row(certificate: ClientCertificate, now: u64) -> ClientRow {
-    let days = |seconds: u64| match seconds / 86_400 {
-        1 => "1 day".to_owned(),
-        count => format!("{count} days"),
+/// An algorithm as the page shows it: its name, and how it stands in words
+/// with the class and icon of the pill that shows that.
+struct Grade {
+    label: String,
+    standing: &'static str,
+    class: &'static str,
+    icon: &'static str,
+    /// The dialog its pill opens with help to move off the key, and the
+    /// summary its tooltip gives; none for a pill that opens nothing.
+    help: Option<&'static str>,
+    tip: &'static str,
+}
+
+fn grade(graded: &Graded) -> Grade {
+    Grade {
+        label: graded.label.clone(),
+        ..standing_pill(graded.standing)
+    }
+}
+
+/// The pill that shows `standing`, with no algorithm named: a green check
+/// for post-quantum, a blue information sign for interim, an amber warning
+/// for an advisory.
+fn standing_pill(standing: Standing) -> Grade {
+    let (class, icon) = match standing {
+        Standing::PostQuantum => ("pill-ok", icons::CHECK_CIRCLE),
+        Standing::Interim => ("pill-info", icons::INFO),
+        Standing::Advisory => ("pill-warn", icons::WARNING),
     };
+    Grade {
+        label: String::new(),
+        standing: standing.label(),
+        class,
+        icon,
+        help: None,
+        tip: "",
+    }
+}
+
+/// The base address of ocpanel's documentation.
+const DOCS: &str = "https://docs.ocpanel.app/";
+
+/// What a standing pill's help is about. Each topic has one dialog on the
+/// page, which every pill on it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HelpTopic {
+    ServerKey,
+    ImageCa,
+    PanelKey,
+    Own,
+    ClientCa,
+    ClientKey,
+    Failover,
+    ServerGroups,
+    Sessions,
+}
+
+impl HelpTopic {
+    /// The id of the topic's dialog.
+    fn dialog(self) -> &'static str {
+        match self {
+            HelpTopic::ServerKey => "help-server-key",
+            HelpTopic::ImageCa => "help-image-ca",
+            HelpTopic::PanelKey => "help-panel-key",
+            HelpTopic::Own => "help-own",
+            HelpTopic::ClientCa => "help-client-ca",
+            HelpTopic::ClientKey => "help-client-key",
+            HelpTopic::Failover => "help-failover",
+            HelpTopic::ServerGroups => "help-server-groups",
+            HelpTopic::Sessions => "help-sessions",
+        }
+    }
+
+    /// The one line a pill's tooltip gives.
+    fn tip(self) -> &'static str {
+        match self {
+            HelpTopic::ServerKey => {
+                "New key moves the VPN server to a new key, with both pins first"
+            }
+            HelpTopic::ImageCa => {
+                "Replace makes a new CA, offered beside this one until you retire it"
+            }
+            HelpTopic::PanelKey => "New key gives the panel a new key from the image's CA",
+            HelpTopic::Own => "Ask your CA or vendor for a new certificate",
+            HelpTopic::ClientCa => "Replace makes a new CA for VPN users' certificates",
+            HelpTopic::ClientKey => "Issue the user a new key file, then revoke this certificate",
+            HelpTopic::Failover => "Replace moves the cluster to a new CA with no gap in failover",
+            HelpTopic::ServerGroups => {
+                "ocserv needs a GnuTLS with ML-KEM, and priorities that enable it"
+            }
+            HelpTopic::Sessions => "A session uses ML-KEM when its client offers it",
+        }
+    }
+}
+
+/// `pill` opening the help of `topic`, which `topics` then contains, when it
+/// is advisory or interim; a post-quantum pill opens nothing.
+fn helped(
+    mut pill: Grade,
+    topic: HelpTopic,
+    topics: &mut std::collections::BTreeSet<HelpTopic>,
+) -> Grade {
+    if matches!(pill.class, "pill-warn" | "pill-info") {
+        pill.help = Some(topic.dialog());
+        pill.tip = topic.tip();
+        topics.insert(topic);
+    }
+    pill
+}
+
+/// The help topics of a certificate card in `slot`'s key and signature
+/// pills: the admin's own certificate is theirs to replace.
+fn card_topics(slot: Slot, brought: bool) -> (HelpTopic, HelpTopic) {
+    if brought {
+        return (HelpTopic::Own, HelpTopic::Own);
+    }
+    match slot {
+        Slot::VpnServer | Slot::VpnServerNext => (HelpTopic::ServerKey, HelpTopic::ImageCa),
+        Slot::ImageCa | Slot::ImageCaNext => (HelpTopic::ImageCa, HelpTopic::ImageCa),
+        Slot::Panel => (HelpTopic::PanelKey, HelpTopic::ImageCa),
+        Slot::Portal => (HelpTopic::Own, HelpTopic::Own),
+        Slot::ClientCa | Slot::ClientCaNext => (HelpTopic::ClientCa, HelpTopic::ClientCa),
+        Slot::FailoverCa | Slot::FailoverMember => (HelpTopic::Failover, HelpTopic::Failover),
+    }
+}
+
+/// The steps the Keys and certificates page offers now, by whether the
+/// dialog that takes each one is on it.
+#[derive(Clone, Copy)]
+struct PageSteps {
+    server_prepare: bool,
+    server_switch: bool,
+    image_replace: bool,
+    image_retire: bool,
+    panel_key: bool,
+    client_replace: bool,
+    client_retire: bool,
+    failover_replace: bool,
+    on_host: bool,
+}
+
+/// A help dialog as the page shows it.
+struct HelpDialog {
+    id: &'static str,
+    title: &'static str,
+    text: String,
+    /// The page's dialog that takes the step, and the button's words.
+    action: Option<(&'static str, &'static str)>,
+    /// A page of the panel that takes it, and the link's words.
+    link: Option<(&'static str, &'static str)>,
+    /// The documentation's section on it, and its title.
+    wiki: String,
+    wiki_title: &'static str,
+}
+
+/// A help dialog's title and text, the dialog and the panel page that take
+/// its step, each with its words, its guide section's anchor and title.
+type HelpParts = (
+    &'static str,
+    String,
+    Option<(&'static str, &'static str)>,
+    Option<(&'static str, &'static str)>,
+    &'static str,
+    &'static str,
+);
+
+/// The dialog of `topic`, with the step `steps` offers for it; `priorities`
+/// names where ocserv's TLS priorities are set.
+fn help_dialog(topic: HelpTopic, steps: &PageSteps, priorities: &str) -> HelpDialog {
+    let pick = |first: (bool, &'static str, &'static str),
+                then: (bool, &'static str, &'static str)| {
+        [first, then]
+            .into_iter()
+            .find(|(offered, _dialog, _words)| *offered)
+            .map(|(_offered, dialog, words)| (dialog, words))
+    };
+    let (title, text, action, link, anchor, wiki_title): HelpParts = match topic {
+        HelpTopic::ServerKey => (
+            "Move the VPN server to a new key",
+            "New key makes a key on the kind CERT_KEY_TYPE names, with a certificate from the \
+             image's CA. Kits and the portal give both pins until Switch moves ocserv to it."
+                .to_owned(),
+            pick(
+                (steps.server_prepare, "server-key-prepare-dialog", "New key"),
+                (steps.server_switch, "server-key-switch-dialog", "Switch"),
+            ),
+            None,
+            "the-vpn-servers-key-in-the-image",
+            "The VPN server's key in the image",
+        ),
+        HelpTopic::ImageCa => (
+            "Replace the certificate authority",
+            "Replace makes a new CA on the kind of key you pick, classical or ML-DSA, which kits, \
+             the portal and this page offer beside the old one. Retire then issues the VPN \
+             server's and the panel's certificates from it."
+                .to_owned(),
+            pick(
+                (steps.image_replace, "image-ca-replace-dialog", "Replace"),
+                (steps.image_retire, "image-ca-retire-dialog", "Retire"),
+            ),
+            None,
+            "the-images-ca",
+            "The image's CA",
+        ),
+        HelpTopic::PanelKey => (
+            "Give the panel a new key",
+            "New key makes a key on the kind CERT_KEY_TYPE names, or P-384 when that is \
+             ML-DSA, which not every browser takes, with a certificate from the image's CA, and \
+             the panel serves it at once."
+                .to_owned(),
+            steps.panel_key.then_some(("panel-key-dialog", "New key")),
+            None,
+            "the-panels-key-in-the-image",
+            "The panel's key in the image",
+        ),
+        HelpTopic::Own => (
+            "Your own certificate",
+            "The panel does not replace a certificate you brought. Ask your CA or vendor for \
+             ML-DSA, or for P-384, P-521 or RSA 3072 meanwhile."
+                .to_owned(),
+            None,
+            None,
+            "your-own-certificates",
+            "Your own certificates",
+        ),
+        HelpTopic::ClientCa => (
+            "Replace the VPN users' CA",
+            "Replace makes a new CA on the kind CERT_KEY_TYPE names. Both sign users in until \
+             you retire the old one, and users take key files from the new one on the portal."
+                .to_owned(),
+            pick(
+                (steps.client_replace, "ca-replace-dialog", "Replace"),
+                (steps.client_retire, "ca-retire-dialog", "Retire"),
+            ),
+            None,
+            "vpn-users-certificates",
+            "VPN users' certificates",
+        ),
+        HelpTopic::ClientKey => (
+            "Give a VPN user a new key",
+            "Issue the user a new key file below, on the kind CERT_KEY_TYPE names, then revoke \
+             the old certificate."
+                .to_owned(),
+            None,
+            Some(("#clients-title", "VPN users' certificates")),
+            "vpn-users-certificates",
+            "VPN users' certificates",
+        ),
+        HelpTopic::Failover => (
+            "Replace the failover CA",
+            "On the primary, Replace moves every member to a new CA on the kind \
+             FAILOVER_KEY_TYPE names, with no gap in failover."
+                .to_owned(),
+            steps
+                .failover_replace
+                .then_some(("failover-ca-replace-dialog", "Replace")),
+            None,
+            "the-failover-ca",
+            "The failover CA",
+        ),
+        HelpTopic::ServerGroups => (
+            "Offer ML-KEM key exchange",
+            format!(
+                "ocserv offers an ML-KEM group only when its GnuTLS has one and {priorities} \
+                 puts it first."
+            ),
+            None,
+            (!steps.on_host).then_some(("/settings", "Settings")),
+            "key-exchange",
+            "Key exchange",
+        ),
+        HelpTopic::Sessions => (
+            "Post-quantum key exchange for sessions",
+            "A session uses ML-KEM only when its client offers it and ocserv enables it."
+                .to_owned(),
+            None,
+            None,
+            "key-exchange",
+            "Key exchange",
+        ),
+    };
+    HelpDialog {
+        id: topic.dialog(),
+        title,
+        text,
+        action,
+        link,
+        wiki: format!("{DOCS}docs/how-to/move-to-post-quantum-keys/#{anchor}"),
+        wiki_title,
+    }
+}
+
+fn client_row(certificate: ClientCertificate, now: u64) -> ClientRow {
     let (state, state_class) = match &certificate.revoked {
         Some(revocation) => (format!("Revoked by {}", revocation.by), "pill-bad"),
         None if certificate.not_after <= now => ("Expired".to_owned(), "pill-bad"),
         None if certificate.not_after - now <= EXPIRY_WARNING_DAYS * 86_400 => (
-            format!("Expires in {}", days(certificate.not_after - now)),
+            format!("Expires in {}", duration_words(certificate.not_after - now)),
             "pill-warn",
         ),
         None => ("Valid".to_owned(), "pill-ok"),
@@ -4650,6 +6553,11 @@ fn client_row(certificate: ClientCertificate, now: u64) -> ClientRow {
             KeyOrigin::KeyFile => "Key file",
             KeyOrigin::Request => "Signing request",
         },
+        grade: certificate
+            .key
+            .as_ref()
+            .map(grade)
+            .map_err(|problem| sentence(&format!("this certificate could not be read: {problem}"))),
         until: stamp(certificate.not_after),
         active: certificate.revoked.is_none() && now < certificate.not_after,
         state,
@@ -4669,7 +6577,7 @@ struct CertificateIssuedPage {
     until: Stamp,
     /// The URL a client opens and the server key's pin.
     url: String,
-    pin: String,
+    pins: Vec<String>,
     /// The certificate in PEM, in base64 for its download link.
     certificate_base64: String,
     key_file: Option<KeyFileView>,
@@ -4700,9 +6608,9 @@ fn cipher_of(text: &str) -> Option<Cipher> {
     }
 }
 
-/// A certificate as the Certificates page shows it.
+/// A certificate as the Keys and certificates page shows it.
 struct CertificateCard {
-    role: String,
+    role: &'static str,
     path: String,
     subject: String,
     issuer: String,
@@ -4714,18 +6622,296 @@ struct CertificateCard {
     left_class: &'static str,
     pin: Option<String>,
     problem: Option<String>,
+    /// Its key, graded.
+    key: Option<Grade>,
+    /// How its issuer signed it, graded where the signature's algorithm
+    /// alone determines how it stands.
+    signature: Option<(String, Option<Grade>)>,
+    /// The certificates after it in its file: each one's subject and key.
+    chain: Vec<(String, Grade)>,
+    /// What the admin can do about a certificate of their own that is not
+    /// post-quantum.
+    advice: Option<&'static str>,
+    buttons: Vec<CardButton>,
+    /// On the card of a CA that replaces the VPN users' CA, or of the
+    /// failover CA while it is replaced, how far the replacement got, in a
+    /// sentence.
+    moved: Option<String>,
+    /// The file clients install it from, for a CA they trust the server by.
+    download: Option<crate::kit::CaFile>,
 }
 
-/// Days before expiry from which the Certificates page warns.
-const EXPIRY_WARNING_DAYS: u64 = 30;
+/// How many of the VPN users with a certificate that signs in have one from
+/// the new CA, in a sentence; none while no user has a certificate.
+fn moved_line(ca_move: &CaMove) -> Option<String> {
+    let total = ca_move.moved.len() + ca_move.left.len();
+    (total > 0).then(|| {
+        format!(
+            "{} of {total} VPN users with a certificate have one from this CA.",
+            ca_move.moved.len()
+        )
+    })
+}
+
+/// The VPN users with a certificate that signs in but none from the new CA,
+/// in a sentence; none when there are none.
+fn left_line(ca_move: &CaMove) -> Option<String> {
+    match ca_move.left.as_slice() {
+        [] => None,
+        [one] => Some(format!("{one} has no certificate from the new CA yet.")),
+        many => Some(format!(
+            "{} have no certificate from the new CA yet.",
+            in_a_list(many)
+        )),
+    }
+}
+
+/// Who of the VPN users no kit or portal page has given the image's new CA,
+/// in a sentence; none when every one has had it.
+fn image_ca_left_line(left: &[String]) -> Option<String> {
+    match left {
+        [] => None,
+        [one] => Some(format!(
+            "{one} has not been given the new CA in a kit or on the portal."
+        )),
+        many => Some(format!(
+            "{} have not been given the new CA in a kit or on the portal.",
+            in_a_list(many)
+        )),
+    }
+}
+
+/// A button in a certificate card's header that opens one of the page's
+/// dialogs.
+struct CardButton {
+    dialog: &'static str,
+    /// What it does, for screen readers.
+    label: &'static str,
+    tip: &'static str,
+    icon: &'static str,
+}
+
+impl CardButton {
+    const REPLACE: CardButton = CardButton {
+        dialog: "ca-replace-dialog",
+        label: "Replace the VPN users' CA",
+        tip: "Replace",
+        icon: icons::ARROWS_CLOCKWISE,
+    };
+    const RETIRE: CardButton = CardButton {
+        dialog: "ca-retire-dialog",
+        label: "Retire the VPN users' old CA",
+        tip: "Retire",
+        icon: icons::ARCHIVE,
+    };
+    const LINKS: CardButton = CardButton {
+        dialog: "ca-links-dialog",
+        label: "Email users a link to their new key file",
+        tip: "Email a link",
+        icon: icons::ENVELOPE_SIMPLE,
+    };
+    const SERVER_PREPARE: CardButton = CardButton {
+        dialog: "server-key-prepare-dialog",
+        label: "Make a new key for the VPN server",
+        tip: "New key",
+        icon: icons::ARROWS_CLOCKWISE,
+    };
+    const SERVER_SWITCH: CardButton = CardButton {
+        dialog: "server-key-switch-dialog",
+        label: "Switch the VPN server to its new key",
+        tip: "Switch",
+        icon: icons::ARROWS_CLOCKWISE,
+    };
+    const FAILOVER_REPLACE: CardButton = CardButton {
+        dialog: "failover-ca-replace-dialog",
+        label: "Replace the failover CA",
+        tip: "Replace",
+        icon: icons::ARROWS_CLOCKWISE,
+    };
+    const IMAGE_CA_REPLACE: CardButton = CardButton {
+        dialog: "image-ca-replace-dialog",
+        label: "Replace the certificate authority",
+        tip: "Replace",
+        icon: icons::ARROWS_CLOCKWISE,
+    };
+    const IMAGE_CA_RETIRE: CardButton = CardButton {
+        dialog: "image-ca-retire-dialog",
+        label: "Retire the old certificate authority",
+        tip: "Retire",
+        icon: icons::ARCHIVE,
+    };
+    const PANEL_KEY: CardButton = CardButton {
+        dialog: "panel-key-dialog",
+        label: "Make a new key for the admin panel",
+        tip: "New key",
+        icon: icons::ARROWS_CLOCKWISE,
+    };
+}
+
+/// The advice for a certificate the admin brought that stands at
+/// `standing`; none for a post-quantum one.
+fn own_certificate_advice(standing: Standing) -> Option<&'static str> {
+    match standing {
+        Standing::PostQuantum => None,
+        Standing::Interim => {
+            Some("Your own certificate: ask your CA or vendor when it can issue ML-DSA.")
+        }
+        Standing::Advisory => Some(
+            "Your own certificate: ask your CA or vendor for ML-DSA, or for P-384, P-521 or RSA 3072 \
+             meanwhile.",
+        ),
+    }
+}
+
+/// One line of the Keys and certificates page's key exchange: whose TLS,
+/// its preferred group, the groups after it in words, or why they could not
+/// be listed, and what to do when the preferred group is not post-quantum.
+struct ExchangeRow {
+    label: &'static str,
+    first: Option<Grade>,
+    /// Each group after it, with the words that follow it in the list.
+    rest: Vec<(String, &'static str)>,
+    problem: Option<String>,
+    advice: Option<String>,
+}
+
+/// `names` as the parts of a list in a sentence, each with the words after
+/// it: a comma, `and` before the last, nothing after the last.
+fn listed(names: Vec<String>) -> Vec<(String, &'static str)> {
+    let count = names.len();
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let after = match count - index {
+                1 => "",
+                2 => " and ",
+                _more => ", ",
+            };
+            (name, after)
+        })
+        .collect()
+}
+
+/// The key exchange lines of `exchange`: ocpanel's own TLS, then ocserv's,
+/// whose priorities `priorities` names, as TLS_PRIORITIES in the image or
+/// ocserv.conf's tls-priorities on a plain host.
+fn exchange_rows(exchange: &KeyExchange, priorities: &str) -> Vec<ExchangeRow> {
+    let row = |label, groups: &[Graded]| {
+        let (first, rest) = match groups.split_first() {
+            Some((first, rest)) => (Some(grade(first)), rest),
+            None => (None, &[][..]),
+        };
+        ExchangeRow {
+            label,
+            first,
+            rest: listed(rest.iter().map(|group| group.label.clone()).collect()),
+            problem: None,
+            advice: None,
+        }
+    };
+    let mut rows = vec![row("Panel, portal and failover", &exchange.panel)];
+    match &exchange.server {
+        Ok(groups) => {
+            let mut server = row("VPN server", groups);
+            let post_quantum = |group: &Graded| group.standing == Standing::PostQuantum;
+            server.advice = match (
+                groups.first().is_some_and(post_quantum),
+                groups.iter().any(post_quantum),
+            ) {
+                (true, _offered) => None,
+                (false, true) => Some(format!("Put its ML-KEM group first in {priorities}.")),
+                (false, false) => Some(format!(
+                    "No ML-KEM group: ocserv needs a GnuTLS with ML-KEM, and {priorities} that \
+                     enable it."
+                )),
+            };
+            rows.push(server);
+        }
+        Err(problem) => rows.push(ExchangeRow {
+            label: "VPN server",
+            first: None,
+            rest: Vec::new(),
+            problem: Some(sentence(problem)),
+            advice: None,
+        }),
+    }
+    rows
+}
+
+/// `items` in a sentence: `a`, `a and b`, or `a, b and c`.
+fn in_a_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// How many of `certificates` that still sign in at `now` have each kind of
+/// key, the most first; and, for each one whose certificate cannot be read,
+/// its user and why.
+fn key_tally(certificates: &[ClientCertificate], now: u64) -> (Vec<(u64, Grade)>, Vec<String>) {
+    let mut tally: Vec<(u64, &Graded)> = Vec::new();
+    let mut unreadable = Vec::new();
+    for certificate in certificates
+        .iter()
+        .filter(|certificate| certificate.revoked.is_none() && now < certificate.not_after)
+    {
+        match &certificate.key {
+            Ok(key) => match tally.iter_mut().find(|(_count, known)| *known == key) {
+                Some((count, _known)) => *count += 1,
+                None => tally.push((1, key)),
+            },
+            Err(problem) => unreadable.push(format!("{}: {problem}", certificate.user)),
+        }
+    }
+    tally.sort_by(|(one_count, one), (other_count, other)| {
+        other_count
+            .cmp(one_count)
+            .then_with(|| one.label.cmp(&other.label))
+    });
+    let graded = tally
+        .into_iter()
+        .map(|(count, key)| (count, grade(key)))
+        .collect();
+    (graded, unreadable)
+}
+
+/// The Unix time of the notAfter RFC 5280 gives a certificate with no end,
+/// the last second of the year 9999.
+const NO_END: u64 = 253_402_300_799;
+
+/// A span of seconds in words: less than a day, whole days up to 90, then
+/// years and months, a year 365 days and a month 30.
+fn duration_words(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let count = |n: u64, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    if days == 0 {
+        return "less than a day".to_owned();
+    }
+    if days <= 90 {
+        return count(days, "day", "days");
+    }
+    let years = days / 365;
+    let months = (days % 365 / 30).min(11);
+    match (years, months) {
+        (0, months) => count(months, "month", "months"),
+        (years, 0) => count(years, "year", "years"),
+        (years, months) => format!(
+            "{}, {}",
+            count(years, "year", "years"),
+            count(months, "month", "months")
+        ),
+    }
+}
 
 fn certificate_card(entry: CertificateEntry, now: u64) -> CertificateCard {
-    let days = |seconds: u64| match seconds / 86_400 {
-        1 => "1 day".to_owned(),
-        count => format!("{count} days"),
-    };
     let mut card = CertificateCard {
-        role: entry.role,
+        role: entry.slot.label(),
         path: entry.path,
         subject: String::new(),
         issuer: String::new(),
@@ -4738,32 +6924,52 @@ fn certificate_card(entry: CertificateEntry, now: u64) -> CertificateCard {
         problem: entry
             .problem
             .map(|problem| sentence(&format!("this certificate could not be read: {problem}"))),
+        key: None,
+        signature: None,
+        chain: Vec::new(),
+        advice: None,
+        buttons: Vec::new(),
+        moved: None,
+        download: entry.download,
     };
     if let Some(facts) = entry.facts {
-        let (left, class) = if facts.not_after <= now {
+        let (left, class) = if facts.not_after >= NO_END {
+            ("Never expires".to_owned(), "pill-ok")
+        } else if facts.not_after <= now {
             (
-                format!("Expired {} ago", days(now - facts.not_after)),
+                format!("Expired {} ago", duration_words(now - facts.not_after)),
                 "pill-bad",
             )
         } else if facts.not_after - now <= EXPIRY_WARNING_DAYS * 86_400 {
             (
-                format!("Expires in {}", days(facts.not_after - now)),
+                format!("Expires in {}", duration_words(facts.not_after - now)),
                 "pill-warn",
             )
         } else {
             (
-                format!("Expires in {}", days(facts.not_after - now)),
+                format!("Expires in {}", duration_words(facts.not_after - now)),
                 "pill-ok",
             )
         };
         card.left = Some(left);
         card.left_class = class;
-        card.pin = (card.role == "VPN server").then_some(facts.pin);
+        card.pin = matches!(entry.slot, Slot::VpnServer | Slot::VpnServerNext).then_some(facts.pin);
         card.subject = facts.subject;
         card.issuer = facts.issuer;
         card.names = facts.names.join(", ");
         card.from = Some(stamp(facts.not_before));
         card.until = Some(stamp(facts.not_after));
+        card.key = Some(grade(&facts.key));
+        let signed = facts.signed.map(standing_pill);
+        card.signature = Some((facts.signature, signed));
+        card.chain = facts
+            .chain
+            .iter()
+            .map(|link| (link.subject.clone(), grade(&link.key)))
+            .collect();
+        if entry.brought {
+            card.advice = own_certificate_advice(facts.standing);
+        }
     }
     card
 }
@@ -4790,23 +6996,78 @@ async fn certificates_page(
         Some("revoked") => Some(Notice::done(
             "Revoked the certificate and ended its sessions.",
         )),
+        Some("ca_replaced") => Some(Notice::done(
+            "Made a new CA. New certificates come from it, and both CAs sign users in.",
+        )),
+        Some("ca_retired") => Some(Notice::done(
+            "Retired the old CA. Its certificates no longer sign in.",
+        )),
+        Some("server_key_prepared") => Some(Notice::done(
+            "Made a new key for the VPN server. Kits and the portal give both pins until you \
+             switch.",
+        )),
+        Some("server_key_switched") => Some(Notice::done("The VPN server presents its new key.")),
+        Some("image_ca_replaced") => Some(Notice::done(
+            "Made a new CA. Kits, the portal and this page offer both CAs until you retire the old \
+             one.",
+        )),
+        Some("image_ca_retired") => Some(Notice::done(
+            "Retired the old CA. The VPN server's and the panel's certificates come from the new \
+             one.",
+        )),
+        Some("panel_key_switched") => Some(Notice::done("The panel serves its new key.")),
+        Some("failover_ca_replacing") => Some(Notice::done(
+            "Replacing the failover CA. Each member switches to a certificate from the new CA, \
+             then the old CA is retired.",
+        )),
         Some(_) | None => None,
     };
     certificates_view(&app, &who, notice).await
 }
 
-/// The Certificates page: the server's and the panel's certificates, then
-/// the VPN users' client certificates with the form that issues one.
+/// The Keys and certificates page: the server's and the panel's
+/// certificates and key exchange, then the VPN users' client certificates
+/// with the form that issues one.
 async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Certificates {
+        .call(Call::Certificates {
             session: who.session.clone(),
         })
         .await;
-    let certificates = match answer {
-        Ok(Answer::Certificates { certificates }) => certificates,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+    let (
+        certificates,
+        exchange,
+        new_ca_key,
+        ca_move,
+        failover_ca,
+        new_server_key,
+        new_image_ca_kinds,
+        image_ca_left,
+        new_panel_key,
+    ) = match reply {
+        Ok(Reply::Certificates {
+            certificates,
+            exchange,
+            new_ca_key,
+            ca_move,
+            failover_ca,
+            new_server_key,
+            new_image_ca_kinds,
+            image_ca_left,
+            new_panel_key,
+        }) => (
+            certificates,
+            exchange,
+            new_ca_key,
+            ca_move,
+            failover_ca,
+            new_server_key,
+            new_image_ca_kinds,
+            image_ca_left,
+            new_panel_key,
+        ),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a certificates request with {other:?}"
@@ -4814,19 +7075,19 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
         }
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ClientCertificates {
+        .call(Call::ClientCertificates {
             session: who.session.clone(),
         })
         .await;
-    let (clients, days, ca_lines) = match answer {
-        Ok(Answer::ClientCertificates {
+    let (clients, days, ca_lines) = match reply {
+        Ok(Reply::ClientCertificates {
             certificates,
             days,
             ocserv_lines,
         }) => (certificates, days, ocserv_lines.join("\n")),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a client certificates request with {other:?}"
@@ -4836,15 +7097,15 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
     };
     let can_operate = !matches!(who.role, Role::Viewer) && who.accepts_changes();
     let users = if can_operate {
-        let answer = app
+        let reply = app
             .helper
-            .call(Ask::ListVpnUsers {
+            .call(Call::ListVpnUsers {
                 session: who.session.clone(),
             })
             .await;
-        match answer {
-            Ok(Answer::VpnUsers { users, .. }) => users.into_iter().map(|user| user.name).collect(),
-            Ok(Answer::Denied) => return see_other("/login", &[]),
+        match reply {
+            Ok(Reply::VpnUsers { users, .. }) => users.into_iter().map(|user| user.name).collect(),
+            Ok(Reply::Denied) => return see_other("/login", &[]),
             Ok(other) => {
                 return failure(&format!(
                     "the helper replied to a VPN user list request with {other:?}"
@@ -4859,20 +7120,218 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
         Ok(now) => now,
         Err(error) => return failure(&error),
     };
+    let priorities = match app.on_host() {
+        true => "ocserv.conf's tls-priorities",
+        false => "TLS_PRIORITIES",
+    };
+    let (client_keys, unreadable_keys) = key_tally(&clients, now);
+    let owner = matches!(who.role, Role::Owner) && who.accepts_changes();
+    let replacing = certificates
+        .iter()
+        .any(|entry| entry.slot == Slot::ClientCaNext);
+    let own_ca = certificates
+        .iter()
+        .any(|entry| entry.slot == Slot::ClientCa && !entry.brought && entry.facts.is_some());
+    let can_replace = owner && own_ca && !replacing;
+    let can_retire = owner && replacing;
+    let can_email_links =
+        owner && replacing && ca_move.as_ref().is_some_and(|moved| !moved.left.is_empty());
+    let failover_key = failover_ca
+        .as_ref()
+        .filter(|failover_ca| owner && failover_ca.primary && failover_ca.replacing.is_none())
+        .map(|failover_ca| grade(&failover_ca.key));
+    let server_key = new_server_key
+        .filter(|_kind| owner)
+        .map(|kind| grade(&kind));
+    let can_switch = owner
+        && certificates
+            .iter()
+            .any(|entry| entry.slot == Slot::VpnServerNext && entry.facts.is_some());
+    let image_ca_kinds: Vec<CaKindChoice> = match owner {
+        true => new_image_ca_kinds
+            .into_iter()
+            .map(|kind| CaKindChoice {
+                setting: kind.setting(),
+                grade: grade(&crate::pki::Graded {
+                    label: kind.label().to_owned(),
+                    standing: crate::pki::KeyKind::from(kind).standing(),
+                }),
+                ml_dsa: kind.is_ml_dsa(),
+            })
+            .collect(),
+        false => Vec::new(),
+    };
+    let can_retire_image_ca = owner
+        && certificates
+            .iter()
+            .any(|entry| entry.slot == Slot::ImageCaNext && entry.facts.is_some());
+    let waits_on_ml_dsa = |slot: Slot| {
+        certificates.iter().any(|entry| {
+            entry.slot == slot
+                && entry
+                    .facts
+                    .as_ref()
+                    .is_some_and(|facts| facts.key.label.starts_with("ML-DSA"))
+        })
+    };
+    let client_ca_next_ml_dsa = waits_on_ml_dsa(Slot::ClientCaNext);
+    let server_next_ml_dsa = waits_on_ml_dsa(Slot::VpnServerNext);
+    let image_ca_next_ml_dsa = waits_on_ml_dsa(Slot::ImageCaNext);
+    let panel_key = new_panel_key.filter(|_kind| owner).map(|kind| grade(&kind));
+    let mut topics = std::collections::BTreeSet::new();
+    let cards = certificates
+        .into_iter()
+        .map(|entry| {
+            let slot = entry.slot;
+            let (key_topic, signature_topic) = card_topics(slot, entry.brought);
+            let mut card = certificate_card(entry, now);
+            card.key = card.key.map(|pill| helped(pill, key_topic, &mut topics));
+            card.signature = card.signature.map(|(signature, signed)| {
+                (
+                    signature,
+                    signed.map(|pill| helped(pill, signature_topic, &mut topics)),
+                )
+            });
+            card.chain = card
+                .chain
+                .into_iter()
+                .map(|(subject, pill)| (subject, helped(pill, HelpTopic::Own, &mut topics)))
+                .collect();
+            if slot == Slot::VpnServer && server_key.is_some() {
+                card.buttons.push(CardButton::SERVER_PREPARE);
+            }
+            if slot == Slot::ImageCa && !image_ca_kinds.is_empty() {
+                card.buttons.push(CardButton::IMAGE_CA_REPLACE);
+            }
+            if slot == Slot::ImageCa && can_retire_image_ca {
+                card.buttons.push(CardButton::IMAGE_CA_RETIRE);
+            }
+            if slot == Slot::Panel && panel_key.is_some() {
+                card.buttons.push(CardButton::PANEL_KEY);
+            }
+            if slot == Slot::VpnServerNext && can_switch {
+                card.buttons.push(CardButton::SERVER_SWITCH);
+            }
+            if slot == Slot::ClientCa && can_replace {
+                card.buttons.push(CardButton::REPLACE);
+            }
+            if slot == Slot::ClientCa && can_retire {
+                card.buttons.push(CardButton::RETIRE);
+            }
+            if slot == Slot::ClientCaNext {
+                card.moved = ca_move.as_ref().and_then(moved_line);
+                if can_email_links {
+                    card.buttons.push(CardButton::LINKS);
+                }
+            }
+            if slot == Slot::FailoverCa {
+                card.moved = failover_ca
+                    .as_ref()
+                    .and_then(|failover_ca| failover_ca.replacing.clone());
+                if failover_key.is_some() {
+                    card.buttons.push(CardButton::FAILOVER_REPLACE);
+                }
+            }
+            card
+        })
+        .collect();
+    let mut exchange_list = exchange_rows(&exchange, priorities);
+    for row in &mut exchange_list {
+        if row.label == "VPN server" {
+            row.first = row
+                .first
+                .take()
+                .map(|pill| helped(pill, HelpTopic::ServerGroups, &mut topics));
+        }
+    }
+    let session_groups = exchange
+        .sessions
+        .as_ref()
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|(group, count)| {
+                    (
+                        *count,
+                        helped(grade(group), HelpTopic::Sessions, &mut topics),
+                    )
+                })
+                .collect()
+        })
+        .map_err(|problem| sentence(problem));
+    let client_keys = client_keys
+        .into_iter()
+        .map(|(count, pill)| (count, helped(pill, HelpTopic::ClientKey, &mut topics)))
+        .collect();
+    let clients = clients
+        .into_iter()
+        .map(|certificate| {
+            let mut row = client_row(certificate, now);
+            row.grade = row
+                .grade
+                .map(|pill| helped(pill, HelpTopic::ClientKey, &mut topics));
+            row
+        })
+        .collect();
+    let steps = PageSteps {
+        server_prepare: server_key.is_some(),
+        server_switch: can_switch,
+        image_replace: !image_ca_kinds.is_empty(),
+        image_retire: can_retire_image_ca,
+        panel_key: panel_key.is_some(),
+        client_replace: can_replace,
+        client_retire: can_retire,
+        failover_replace: failover_key.is_some(),
+        on_host: app.on_host(),
+    };
+    let helps = topics
+        .iter()
+        .map(|topic| help_dialog(*topic, &steps, priorities))
+        .collect();
     html(&CertificatesPage {
-        title: "Certificates - OpenConnect admin",
+        title: "Keys and certificates - OpenConnect admin",
         page: app.links(),
         shell: shell(app, who, "/certificates"),
         notice,
-        cards: certificates
-            .into_iter()
-            .map(|entry| certificate_card(entry, now))
-            .collect(),
+        legend: vec![
+            (
+                standing_pill(Standing::PostQuantum),
+                "ML-DSA keys, and key exchange with ML-KEM.",
+            ),
+            (
+                standing_pill(Standing::Interim),
+                "P-384, P-521, and RSA of 3072 bits or more.",
+            ),
+            (
+                standing_pill(Standing::Advisory),
+                "P-256, X25519, EdDSA, and RSA below 3072 bits, per the NSA's advisory. \
+                 Chrome and Edge plan to stop trusting P-256 CAs on March 15, 2027.",
+            ),
+        ],
+        cards,
+        can_replace,
+        can_retire,
+        can_email_links,
+        new_ca_key: grade(&new_ca_key),
+        ca_left: ca_move.as_ref().and_then(left_line),
+        failover_key,
+        server_key,
+        can_switch,
+        image_ca_kinds,
+        can_retire_image_ca,
+        client_ca_next_ml_dsa,
+        server_next_ml_dsa,
+        image_ca_next_ml_dsa,
+        image_ca_left: image_ca_left_line(&image_ca_left),
+        panel_key,
         icon: icons::CERTIFICATE,
-        clients: clients
-            .into_iter()
-            .map(|certificate| client_row(certificate, now))
-            .collect(),
+        exchange: exchange_list,
+        session_groups,
+        key_icon: icons::KEY,
+        client_keys,
+        unreadable_keys,
+        clients,
+        helps,
         users,
         days,
         ca_lines,
@@ -4909,16 +7368,16 @@ async fn issue_certificate(
         "request" => IssueHow::Request { pem: form.request },
         other => return bad_request(&format!("'{other}' is not a way to issue a certificate")),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::IssueClientCertificate {
+        .call(Call::IssueClientCertificate {
             session: who.session.clone(),
             csrf: form.csrf,
             user: form.user,
             how,
         })
         .await;
-    issued_answer(&app, &who, answer).await
+    issued_reply(&app, &who, reply).await
 }
 
 #[derive(Deserialize)]
@@ -4937,15 +7396,15 @@ async fn renew_certificate(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RenewClientCertificate {
+        .call(Call::RenewClientCertificate {
             session: who.session.clone(),
             csrf: form.csrf,
             serial: form.serial,
         })
         .await;
-    issued_answer(&app, &who, answer).await
+    issued_reply(&app, &who, reply).await
 }
 
 async fn revoke_certificate(
@@ -4958,18 +7417,18 @@ async fn revoke_certificate(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RevokeClientCertificate {
+        .call(Call::RevokeClientCertificate {
             session: who.session.clone(),
             csrf: form.csrf,
             serial: form.serial,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/certificates?done=revoked", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other("/certificates?done=revoked", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             certificates_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -4979,13 +7438,369 @@ async fn revoke_certificate(
     }
 }
 
+/// A dialog's form on the Keys and certificates page: its token, and for a
+/// step to ML-DSA, whether its warning was accepted.
+#[derive(Deserialize)]
+struct ClientCaForm {
+    csrf: String,
+    accept: Option<String>,
+}
+
+impl ClientCaForm {
+    /// Whether the form's box accepting the ML-DSA warning was ticked.
+    fn accepted(&self) -> bool {
+        self.accept.as_deref() == Some("yes")
+    }
+}
+
+/// Makes the CA that replaces the VPN users' CA, for an owner, from the
+/// Keys and certificates page's dialog.
+async fn replace_client_ca(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    let accept = form.accepted();
+    change_client_ca(&app, &headers, form.csrf, true, accept).await
+}
+
+/// Retires the VPN users' CA a replacement waits for, for an owner, from
+/// the Keys and certificates page's dialog.
+async fn retire_client_ca(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    let accept = form.accepted();
+    change_client_ca(&app, &headers, form.csrf, false, accept).await
+}
+
+/// Emails each VPN user with no certificate from the new CA a link to the
+/// portal's page that gives them one, for an owner, then shows the Keys and
+/// certificates page with who got one.
+async fn email_key_file_links(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let reply = app
+        .helper
+        .call(Call::EmailKeyFileLinks {
+            session: who.session.clone(),
+            csrf: form.csrf,
+        })
+        .await;
+    match reply {
+        Ok(Reply::KeyFileLinks {
+            sent,
+            failed,
+            without_address,
+        }) => {
+            let mut parts = Vec::new();
+            if !sent.is_empty() {
+                parts.push(format!("Emailed a link to {}.", in_a_list(&sent)));
+            }
+            if !failed.is_empty() {
+                parts.push(format!(
+                    "It could not be emailed to {}.",
+                    in_a_list(&failed)
+                ));
+            }
+            if !without_address.is_empty() {
+                parts.push(format!(
+                    "No email address for {}.",
+                    in_a_list(&without_address)
+                ));
+            }
+            let text = parts.join(" ");
+            let notice = match sent.is_empty() {
+                true => Notice::refused(text),
+                false => Notice::done(&text),
+            };
+            certificates_view(&app, &who, Some(notice)).await
+        }
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
+            certificates_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to emailing links to new key files with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Replaces the VPN users' CA when `replace`, else retires the one its
+/// replacement waits for, then shows the Keys and certificates page.
+async fn change_client_ca(
+    app: &App,
+    headers: &HeaderMap,
+    csrf: String,
+    replace: bool,
+    accept: bool,
+) -> Response {
+    let who = match signed_in(app, headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let session = who.session.clone();
+    let ask = match replace {
+        true => Call::ReplaceClientCa {
+            session,
+            csrf,
+            accept,
+        },
+        false => Call::RetireClientCa {
+            session,
+            csrf,
+            accept,
+        },
+    };
+    match app.helper.call(ask).await {
+        Ok(Reply::Done) => see_other(
+            match replace {
+                true => "/certificates?done=ca_replaced",
+                false => "/certificates?done=ca_retired",
+            },
+            &[],
+        ),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
+            certificates_view(app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a change of the VPN users' CA with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Makes a new key for the image's VPN server, for an owner, from the Keys
+/// and certificates page's dialog.
+async fn prepare_server_key(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    let accept = form.accepted();
+    change_server_key(&app, &headers, form.csrf, true, accept).await
+}
+
+/// Moves the image's VPN server to the new key that waits, for an owner,
+/// from the Keys and certificates page's dialog.
+async fn switch_server_key(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    let accept = form.accepted();
+    change_server_key(&app, &headers, form.csrf, false, accept).await
+}
+
+async fn change_server_key(
+    app: &App,
+    headers: &HeaderMap,
+    csrf: String,
+    prepare: bool,
+    accept: bool,
+) -> Response {
+    let who = match signed_in(app, headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let session = who.session.clone();
+    let ask = match prepare {
+        true => Call::PrepareServerKey {
+            session,
+            csrf,
+            accept,
+        },
+        false => Call::SwitchServerKey {
+            session,
+            csrf,
+            accept,
+        },
+    };
+    match app.helper.call(ask).await {
+        Ok(Reply::Done) => see_other(
+            match prepare {
+                true => "/certificates?done=server_key_prepared",
+                false => "/certificates?done=server_key_switched",
+            },
+            &[],
+        ),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
+            certificates_view(app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a change of the VPN server's key with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Makes the CA that replaces the image's, for an owner, from the Keys and
+/// certificates page's dialog, on the kind of key its form names.
+async fn replace_image_ca(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ImageCaForm>,
+) -> Response {
+    let accept = form.accept.as_deref() == Some("yes");
+    let change = ImageChange::Replace(form.kind, accept);
+    change_image_ca(&app, &headers, form.csrf, change).await
+}
+
+/// The form of the dialog that replaces the image's CA: the kind of key, as
+/// CERT_KEY_TYPE names it, and for ML-DSA, whether its warning was accepted.
+/// Without a kind, the classical kind offered is made.
+#[derive(Deserialize)]
+struct ImageCaForm {
+    csrf: String,
+    kind: Option<String>,
+    accept: Option<String>,
+}
+
+/// Retires the image's CA for the one that waits, for an owner, from the
+/// Keys and certificates page's dialog.
+async fn retire_image_ca(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    let accept = form.accepted();
+    change_image_ca(&app, &headers, form.csrf, ImageChange::Retire(accept)).await
+}
+
+/// Moves the panel to a new key from the image's CA, for an owner, from the
+/// Keys and certificates page's dialog.
+async fn new_panel_key(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    change_image_ca(&app, &headers, form.csrf, ImageChange::PanelKey).await
+}
+
+/// A change an owner makes to the image's CA or the panel's key.
+enum ImageChange {
+    /// Replaces the image's CA, on the kind of key the dialog's form names,
+    /// with whether its ML-DSA warning was accepted.
+    Replace(Option<String>, bool),
+    /// Retires the image's CA, with whether the ML-DSA warning was accepted.
+    Retire(bool),
+    PanelKey,
+}
+
+async fn change_image_ca(
+    app: &App,
+    headers: &HeaderMap,
+    csrf: String,
+    change: ImageChange,
+) -> Response {
+    let who = match signed_in(app, headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let session = who.session.clone();
+    let (ask, done) = match change {
+        ImageChange::Replace(kind, accept) => {
+            let kind = match kind.as_deref() {
+                None => None,
+                Some(value) => match crate::config::KeyType::from_setting(value) {
+                    Some(kind) => Some(kind),
+                    None => {
+                        let message = format!("'{value}' is not a kind of key this dialog offers");
+                        return certificates_view(
+                            app,
+                            &who,
+                            Some(Notice::refused(sentence(&message))),
+                        )
+                        .await;
+                    }
+                },
+            };
+            (
+                Call::ReplaceImageCa {
+                    session,
+                    csrf,
+                    kind,
+                    accept,
+                },
+                "/certificates?done=image_ca_replaced",
+            )
+        }
+        ImageChange::Retire(accept) => (
+            Call::RetireImageCa {
+                session,
+                csrf,
+                accept,
+            },
+            "/certificates?done=image_ca_retired",
+        ),
+        ImageChange::PanelKey => (
+            Call::NewPanelKey { session, csrf },
+            "/certificates?done=panel_key_switched",
+        ),
+    };
+    match app.helper.call(ask).await {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
+            certificates_view(app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a change of the certificate authority with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Starts replacing the failover CA, for an owner on the primary, from the
+/// Keys and certificates page's dialog.
+async fn replace_failover_ca(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClientCaForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let ask = Call::ReplaceFailoverCa {
+        session: who.session.clone(),
+        csrf: form.csrf,
+    };
+    match app.helper.call(ask).await {
+        Ok(Reply::Done) => see_other("/certificates?done=failover_ca_replacing", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
+            certificates_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a replacement of the failover CA with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
 /// The page after a certificate is issued or renewed: the certificate and
 /// any key file, once; else the Certificates page with the reason.
-async fn issued_answer(app: &App, who: &Who, answer: Result<Answer, String>) -> Response {
-    let issued = match answer {
-        Ok(Answer::ClientCertificateIssued { issued }) => issued,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+async fn issued_reply(app: &App, who: &Who, reply: Result<Reply, String>) -> Response {
+    let issued = match reply {
+        Ok(Reply::ClientCertificateIssued { issued }) => issued,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             return certificates_view(app, who, Some(Notice::refused(sentence(&message)))).await;
         }
         Ok(other) => {
@@ -5011,7 +7826,7 @@ async fn issued_answer(app: &App, who: &Who, answer: Result<Answer, String>) -> 
         serial: issued.serial.clone(),
         until: stamp(issued.not_after),
         url: issued.url.clone(),
-        pin: issued.pin.clone(),
+        pins: issued.pins.clone(),
         certificate_base64: data_encoding::BASE64.encode(issued.certificate.as_bytes()),
         key_file,
         copy_icon: icons::COPY,
@@ -5046,6 +7861,8 @@ struct ServerSettingsPage {
     metrics_tokens: Option<Vec<metrics_page::TokenRow>>,
     /// A metrics token made just now, shown only this once.
     made_token: Option<metrics_page::TokenShown>,
+    /// The Grafana dashboard files, on the Metrics tab; none elsewhere.
+    grafana: &'static [crate::metrics::Dashboard],
     copy_icon: &'static str,
     /// The backup and restore cards, on the Backups tab for an owner; none
     /// elsewhere.
@@ -5053,6 +7870,9 @@ struct ServerSettingsPage {
     /// The rules card and the muted signatures, on the Intrusion detection
     /// tab; none elsewhere.
     intrusions: Option<intrusions_page::IntrusionsCard>,
+    /// What the last dynamic DNS check found, on the Dynamic DNS tab; none
+    /// elsewhere.
+    dynamic_dns: Option<dynamic_dns_page::DynamicDnsCard>,
 }
 
 /// A tab of the Settings page: a section's icon, its title as the tab's
@@ -5067,8 +7887,9 @@ struct SettingsTab {
 /// The icon of the Settings tab that shows the section `title`. A section
 /// the page shares a subject with keeps that page's icon from the sidebar:
 /// Connections the Sessions plugs, Bans the Bans sign, Groups at sign-in the
-/// Groups people, and Onboarding the Add user button's icon, whose choices
-/// it sets. A title not listed gets the Settings sliders; a test checks
+/// Groups people, Onboarding the Add user button's icon, whose choices it
+/// sets, and User portal the Apps window, whose terminals and desktops
+/// it governs. A title not listed gets the Settings sliders; a test checks
 /// that every title is listed.
 fn section_icon(title: &str) -> &'static str {
     match title {
@@ -5084,10 +7905,12 @@ fn section_icon(title: &str) -> &'static str {
         "Tunnel and firewall" => icons::WALL,
         "RADIUS" => icons::DATABASE,
         crate::server_settings::SINGLE_SIGN_ON => icons::KEY,
+        crate::server_settings::DDNS => icons::GLOBE_HEMISPHERE_WEST,
         crate::server_settings::METRICS => icons::CHART_LINE,
         crate::server_settings::BACKUPS => icons::ARCHIVE,
         crate::server_settings::QUOTAS => icons::CHART_PIE_SLICE,
         crate::server_settings::ONBOARDING => icons::USER_PLUS,
+        crate::server_settings::USER_PORTAL => icons::APP_WINDOW,
         crate::server_settings::INTRUSION_DETECTION => icons::EYE,
         _ => icons::SLIDERS,
     }
@@ -5126,6 +7949,10 @@ struct SettingField {
     /// Whether it is a secret, typed into a password field that never shows
     /// the stored value.
     secret: bool,
+    /// What its ? says where the container's environment applies it, and
+    /// on a plain host.
+    help: String,
+    help_on_host: String,
 }
 
 struct SettingChoice {
@@ -5136,8 +7963,10 @@ struct SettingChoice {
 
 /// The options of a choice, with the current value selected. A current
 /// value the choice does not list is offered too, so that saving the page
-/// never changes a setting nobody touched.
-fn setting_choices(options: &[(&str, &str)], current: &str) -> Vec<SettingChoice> {
+/// never changes a setting nobody touched. An empty one reads Not set in a
+/// field the panel may change, and nothing in one it may not, as a plain
+/// host's setting that ocserv.conf keeps.
+fn setting_choices(options: &[(&str, &str)], current: &str, open: bool) -> Vec<SettingChoice> {
     let mut choices: Vec<SettingChoice> = options
         .iter()
         .map(|(value, label)| SettingChoice {
@@ -5149,7 +7978,11 @@ fn setting_choices(options: &[(&str, &str)], current: &str) -> Vec<SettingChoice
     if !choices.iter().any(|choice| choice.selected) {
         choices.push(SettingChoice {
             value: current.to_owned(),
-            label: format!("{current} (not one of the listed values)"),
+            label: match (current.is_empty(), open) {
+                (true, true) => "Not set".to_owned(),
+                (true, false) => String::new(),
+                (false, _) => format!("{current} (not one of the listed values)"),
+            },
             selected: true,
         });
     }
@@ -5185,24 +8018,35 @@ fn settings_tab_known(tab: &str) -> bool {
     SPECS.iter().any(|spec| section_slug(spec.section) == tab)
 }
 
-/// What a section of the Settings page tells about when its changes apply.
-/// The note in a section's header, from its title and the source of its
-/// first setting.
-fn section_note(title: &str, source: &ServerSource) -> &'static str {
+/// What a section of the Settings page tells about when its changes apply,
+/// on a plain host when `on_host`. The note in a section's header, from its
+/// title and the source of its first setting.
+fn section_note(title: &str, source: &ServerSource, on_host: bool) -> &'static str {
     match title {
         crate::server_settings::SINGLE_SIGN_ON if *source == ServerSource::Image => {
             "Not in this image; use an -oidc image tag"
         }
+        "Sign-in" | "RADIUS" | crate::server_settings::SINGLE_SIGN_ON if on_host => {
+            "Set by ocserv.conf"
+        }
+        "Tunnel and firewall" if on_host => "Changes wait for ocserv's restart",
         "Sign-in" | "Tunnel and firewall" | "RADIUS" | crate::server_settings::SINGLE_SIGN_ON => {
             "Changes wait for the next container start"
         }
         "Load balancer" => "Changes apply at once; connected users stay connected",
+        crate::server_settings::DDNS => "Changes apply at once",
+        crate::server_settings::METRICS if on_host => "Changes apply at once",
         crate::server_settings::METRICS => {
             "A new port waits for the next container start; other changes apply at the next scrape"
         }
         crate::server_settings::BACKUPS => "Changes apply from the next backup or restore",
         crate::server_settings::QUOTAS => "Changes apply from the next traffic count",
         crate::server_settings::ONBOARDING => "Changes apply from the next setup link or kit",
+        crate::server_settings::USER_PORTAL => {
+            "Changes apply at each open terminal's and desktop's next check, and at the next app \
+             sign-in"
+        }
+        crate::server_settings::INTRUSION_DETECTION if on_host => "Not on this host",
         crate::server_settings::INTRUSION_DETECTION => {
             "Turning it on or off waits for the next container start; alert filters apply at once"
         }
@@ -5243,6 +8087,7 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
         | Kind::Servers
         | Kind::Secret
         | Kind::HostPort
+        | Kind::HostName
         | Kind::Https
         | Kind::Identifier
         | Kind::ConfigPath
@@ -5256,11 +8101,19 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
     };
     let (choices, hint, numeric) = match spec.kind {
         Kind::Switch => (
-            Some(setting_choices(&[("true", "On"), ("false", "Off")], &value)),
+            Some(setting_choices(
+                &[("true", "On"), ("false", "Off")],
+                &value,
+                open,
+            )),
             String::new(),
             false,
         ),
-        Kind::Choice(options) => (Some(setting_choices(options, &value)), String::new(), false),
+        Kind::Choice(options) => (
+            Some(setting_choices(options, &value, open)),
+            String::new(),
+            false,
+        ),
         Kind::Number(_) | Kind::Positive(_) => (None, "Empty for the default.".to_owned(), true),
         Kind::Rate => (
             None,
@@ -5323,6 +8176,11 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
                 .to_owned(),
             false,
         ),
+        Kind::HostName => (
+            None,
+            "A host name, such as vpn.example.com. Empty for none.".to_owned(),
+            false,
+        ),
         Kind::Https => (
             None,
             "An https:// address. Empty for none.".to_owned(),
@@ -5360,6 +8218,8 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
         choices,
         boxes: None,
         secret,
+        help: crate::settings_help::server(spec.name, false),
+        help_on_host: crate::settings_help::server(spec.name, true),
     }
 }
 
@@ -5384,21 +8244,21 @@ async fn server_settings_view_with(
     made_token: Option<metrics_page::TokenShown>,
     typed: &[(String, String)],
 ) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ServerSettings {
+        .call(Call::ServerSettings {
             session: who.session.clone(),
         })
         .await;
-    let (settings, servers, sign_on_off, restart) = match answer {
-        Ok(Answer::ServerSettings {
+    let (settings, servers, sign_on_off, restart) = match reply {
+        Ok(Reply::ServerSettings {
             settings,
             servers,
             sign_on_off,
             restart,
         }) => (settings, servers, sign_on_off, restart),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             return plain(StatusCode::FORBIDDEN, &sentence(&message));
         }
         Ok(other) => {
@@ -5412,6 +8272,14 @@ async fn server_settings_view_with(
     // and lists the muted signatures.
     let intrusions = match tab == Some(intrusions_page::TAB) {
         true => match intrusions_page::card(app, who).await {
+            Ok(card) => Some(card),
+            Err(response) => return *response,
+        },
+        false => None,
+    };
+    // The Dynamic DNS tab shows what the last check found.
+    let dynamic_dns = match tab == Some(dynamic_dns_page::TAB) {
+        true => match dynamic_dns_page::card(app, who).await {
             Ok(card) => Some(card),
             Err(response) => return *response,
         },
@@ -5435,13 +8303,19 @@ async fn server_settings_view_with(
                 if spec.name == "GROUP_BY_URL" && cisco_compat && field.open {
                     field.open = false;
                     field.locked = Some("On while Cisco client compatibility is on.".to_owned());
-                    field.choices =
-                        Some(setting_choices(&[("true", "On"), ("false", "Off")], "true"));
+                    field.choices = Some(setting_choices(
+                        &[("true", "On"), ("false", "Off")],
+                        "true",
+                        false,
+                    ));
                 }
                 if spec.name == "OIDC_REDIRECT_URI" {
                     field.hint = "Empty for this server's own address with /sso/callback. \
                                   Register the same address with the provider."
                         .to_owned();
+                }
+                if spec.name == "METRICS_PORT" && restart {
+                    field.hint = "Empty for no plain metrics port.".to_owned();
                 }
                 if spec.name == "OIDC_USER_CLAIM" {
                     field.hint = "Empty for preferred_username.".to_owned();
@@ -5512,6 +8386,21 @@ async fn server_settings_view_with(
                                   password and authenticator key only when checked."
                         .to_owned();
                 }
+                if spec.name == "PORTAL_CONNECTIONS_KEEP_ALIVE" {
+                    field.hint = "Off: an open terminal or desktop keeps the session alive only \
+                                  while the user gives it input. On: it always does."
+                        .to_owned();
+                }
+                if spec.name == "OIDC_KEY_ROTATION_DAYS" {
+                    field.hint = "7 to 365 days. Empty for 90. Apps keep accepting the old key \
+                                  for 7 days."
+                        .to_owned();
+                }
+                if spec.name == "PORTAL_APPS_VIEW" {
+                    field.hint = "Each user may switch to another view offered. This one is \
+                                  always offered."
+                        .to_owned();
+                }
                 if spec.name == "IDS_ENABLED" {
                     field.hint = "Uses about 0.5 GB of memory, up to 0.75 GB during the daily \
                                   rule update."
@@ -5561,7 +8450,7 @@ async fn server_settings_view_with(
                     None => sections.push(SettingsSection {
                         id: format!("section-{}", sections.len()),
                         title: spec.section,
-                        note: section_note(spec.section, &setting.source),
+                        note: section_note(spec.section, &setting.source, restart),
                         fields: vec![field],
                     }),
                 }
@@ -5602,16 +8491,16 @@ async fn server_settings_view_with(
     }
     // The Metrics tab also lists the tokens, which only owners manage.
     let metrics_tokens = if current == metrics_page::TAB && matches!(who.role, Role::Owner) {
-        let answer = app
+        let reply = app
             .helper
-            .call(Ask::MetricsTokens {
+            .call(Call::MetricsTokens {
                 session: who.session.clone(),
             })
             .await;
-        match answer {
-            Ok(Answer::MetricsTokens { tokens }) => Some(metrics_page::rows(tokens)),
-            Ok(Answer::Denied) => return see_other("/login", &[]),
-            Ok(Answer::Invalid { message }) => {
+        match reply {
+            Ok(Reply::MetricsTokens { tokens }) => Some(metrics_page::rows(tokens)),
+            Ok(Reply::Denied) => return see_other("/login", &[]),
+            Ok(Reply::Invalid { message }) => {
                 return plain(StatusCode::FORBIDDEN, &sentence(&message));
             }
             Ok(other) => {
@@ -5623,6 +8512,11 @@ async fn server_settings_view_with(
         }
     } else {
         None
+    };
+    // The Metrics tab also offers the Grafana dashboard files, to every role.
+    let grafana: &'static [crate::metrics::Dashboard] = match current == metrics_page::TAB {
+        true => &crate::metrics::DASHBOARDS,
+        false => &[],
     };
     // The Backups tab also makes and restores backups, which only owners do.
     let backups = if current == backups_page::TAB && matches!(who.role, Role::Owner) {
@@ -5642,23 +8536,18 @@ async fn server_settings_view_with(
         tabs,
         tab: current,
         pending,
-        pending_text: match (pending, restart) {
-            (1, true) => "1 saved setting waits for ocserv's restart.".to_owned(),
-            (count, true) => format!("{count} saved settings wait for ocserv's restart."),
-            (1, false) => "1 saved setting waits for the next container start.".to_owned(),
-            (count, false) => {
-                format!("{count} saved settings wait for the next container start.")
-            }
-        },
+        pending_text: format!("{}.", waiting_words(pending, restart)),
         restart,
         csrf: who.csrf.clone(),
         warning_icon: icons::WARNING,
         sign_on_off,
         metrics_tokens,
         made_token,
+        grafana,
         copy_icon: icons::COPY,
         backups,
         intrusions,
+        dynamic_dns,
     })
 }
 
@@ -5763,7 +8652,7 @@ async fn save_server_settings(
         }
     }
     let Some(csrf) = csrf else {
-        return bad_request("the form carried no CSRF token");
+        return bad_request("the form had no CSRF token");
     };
     let values = joined_families(values);
     // A saved change goes on to the tab the admin chose when the page asked
@@ -5778,16 +8667,16 @@ async fn save_server_settings(
         None => "/settings".to_owned(),
     };
     let typed = values.clone();
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetServerSettings {
+        .call(Call::SetServerSettings {
             session: who.session.clone(),
             csrf,
             values,
         })
         .await;
-    match answer {
-        Ok(Answer::ServerSettingsSaved { effect }) => {
+    match reply {
+        Ok(Reply::ServerSettingsSaved { effect }) => {
             let done = match effect {
                 SettingsEffect::Reloaded => "reloaded",
                 SettingsEffect::NextStart => "waiting",
@@ -5796,8 +8685,8 @@ async fn save_server_settings(
             };
             see_other_to(&format!("{page}?done={done}"))
         }
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let notice = Some(Notice::refused(sentence(&message)));
             server_settings_view_with(&app, &who, notice, tab.as_deref(), None, &typed).await
         }
@@ -5830,6 +8719,11 @@ struct AlertsPage {
     email_note: Option<&'static str>,
     /// The mail server card, for an owner.
     mail: Option<MailCard>,
+    /// The ticks of the dialog for a new channel: a new choice's defaults.
+    new_events: alert_channels::EventTicks,
+    /// The priorities the dialog offers a new Gotify or Pushover channel.
+    gotify_priorities: Vec<alert_channels::PriorityChoice>,
+    pushover_priorities: Vec<alert_channels::PriorityChoice>,
     bell_icon: &'static str,
     send_icon: &'static str,
     mail_icon: &'static str,
@@ -5857,6 +8751,12 @@ struct ChannelRow {
     before: String,
     at: Option<Stamp>,
     after: String,
+    /// What it takes of the live events and audit lines, in words.
+    events: String,
+    /// The ticks of its Events dialog.
+    ticks: alert_channels::EventTicks,
+    /// Whether its admin has saved a choice of events.
+    chosen: bool,
 }
 
 /// The mail server card an owner sees.
@@ -5951,17 +8851,27 @@ fn topic_choice(topic: Topic, view: &AlertsView) -> TopicChoice {
     }
 }
 
-fn alert_count(alerts: usize) -> String {
-    match alerts {
-        1 => "1 alert".to_owned(),
-        count => format!("{count} alerts"),
+fn channel_row(channel: &ChannelView, owner: bool) -> ChannelRow {
+    let status = &channel.status;
+    let pending = status.pending.words();
+    if let (Some(why), Some(due)) = (&status.limited, status.due) {
+        return ChannelRow {
+            pill: ("pill-warn", "Rate limited"),
+            before: format!("{pending}, next try at"),
+            at: Some(stamp(due)),
+            after: format!(". {}", sentence(why)),
+            ..channel_row_with(channel, owner)
+        };
     }
+    channel_row_with(channel, owner)
 }
 
-fn channel_row(channel: &ChannelView) -> ChannelRow {
+/// `channel`'s row, its pill and words from how its messages stand
+/// without a wait the service asked for.
+fn channel_row_with(channel: &ChannelView, owner: bool) -> ChannelRow {
     let tries = alerts::RETRY_AFTER.len() + 1;
     let status = &channel.status;
-    let pending = alert_count(status.pending);
+    let pending = status.pending.words();
     let (pill, before, at, after) = match (status.trying, status.due, &status.last) {
         (Some(attempt), None, _) => (
             ("pill-info", "Sending"),
@@ -5981,9 +8891,9 @@ fn channel_row(channel: &ChannelView) -> ChannelRow {
             Some(stamp(due)),
             String::new(),
         ),
-        (None, None, Some(Last::Sent { time, alerts })) => (
+        (None, None, Some(Last::Sent { time, count })) => (
             ("pill-ok", "Sent"),
-            format!("{} at", alert_count(*alerts)),
+            format!("{} at", count.words()),
             Some(stamp(*time)),
             String::new(),
         ),
@@ -5992,14 +8902,19 @@ fn channel_row(channel: &ChannelView) -> ChannelRow {
             None,
             Some(Last::Failed {
                 time,
-                alerts,
+                count,
+                tries: made,
                 error,
             }),
         ) => (
             ("pill-bad", "Failed"),
-            format!("Gave up on {} at", alert_count(*alerts)),
+            format!("Could not send {} at", count.words()),
             Some(stamp(*time)),
-            format!(", after {tries} tries: {}", sentence(error)),
+            format!(
+                ", after {}: {}",
+                alerts::tries_words(*made),
+                sentence(error)
+            ),
         ),
         (None, None, None) => (
             ("pill-mute", "Nothing sent"),
@@ -6009,9 +8924,12 @@ fn channel_row(channel: &ChannelView) -> ChannelRow {
         ),
     };
     let icon = match channel.kind.as_str() {
-        "ntfy" => icons::BELL_SIMPLE,
+        "ntfy" | "Gotify" => icons::BELL_SIMPLE,
         "Telegram" => icons::TELEGRAM_LOGO,
         "webhook" => icons::WEBHOOKS_LOGO,
+        "Microsoft Teams" => icons::USERS_THREE,
+        "Pushover" => icons::PHONE,
+        "Matrix" => icons::CHAT_CENTERED_TEXT,
         "email" => icons::ENVELOPE_SIMPLE,
         _other => icons::PAPER_PLANE_TILT,
     };
@@ -6025,6 +8943,9 @@ fn channel_row(channel: &ChannelView) -> ChannelRow {
         before,
         at,
         after,
+        events: alert_channels::events_label(channel.events.as_ref()),
+        ticks: alert_channels::event_ticks(channel.events.as_ref(), owner),
+        chosen: channel.events.is_some(),
     }
 }
 
@@ -6097,12 +9018,19 @@ fn alerts_page_of(app: &App, who: &Who, notice: Option<Notice>, view: AlertsView
             .map(|topic| topic_choice(*topic, &view))
             .collect(),
         chosen,
-        channels: view.channels.iter().map(channel_row).collect(),
+        channels: view
+            .channels
+            .iter()
+            .map(|channel| channel_row(channel, view.owner))
+            .collect(),
         count: format!("{} of {}", view.channels.len(), view.max_channels),
         full: view.channels.len() >= view.max_channels,
         max_channels: view.max_channels,
         email_note,
         mail: mail_card(&view),
+        new_events: alert_channels::event_ticks(None, view.owner),
+        gotify_priorities: alert_channels::gotify_priorities(),
+        pushover_priorities: alert_channels::pushover_priorities(),
         bell_icon: icons::BELL_RINGING,
         send_icon: icons::PAPER_PLANE_TILT,
         mail_icon: icons::ENVELOPE_SIMPLE,
@@ -6126,6 +9054,7 @@ async fn alerts_page(
     let notice = match query.done.as_deref() {
         Some("topics") => Some(Notice::done("Saved what alerts you.")),
         Some("added") => Some(Notice::done("Added the channel.")),
+        Some("events") => Some(Notice::done("Saved the channel's events.")),
         Some("test") => Some(Notice::done("Sent a test. Reload to see the result.")),
         Some("removed") => Some(Notice::done("Removed the channel.")),
         Some("mail") => Some(Notice::done("Saved the mail server.")),
@@ -6136,15 +9065,15 @@ async fn alerts_page(
 }
 
 async fn alerts_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::Alerts {
+        .call(Call::Alerts {
             session: who.session.clone(),
         })
         .await;
-    match answer {
-        Ok(Answer::Alerts { view }) => html(&alerts_page_of(app, who, notice, *view)),
-        Ok(Answer::Denied) => see_other("/login", &[]),
+    match reply {
+        Ok(Reply::Alerts { view }) => html(&alerts_page_of(app, who, notice, *view)),
+        Ok(Reply::Denied) => see_other("/login", &[]),
         Ok(other) => failure(&format!(
             "the helper replied to an alerts request with {other:?}"
         )),
@@ -6154,16 +9083,16 @@ async fn alerts_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
 
 /// The page after a change on the Alerts page: `done` when it was made,
 /// else the Alerts page with the reason.
-async fn alerts_answer(
+async fn alerts_reply(
     app: &App,
     who: &Who,
-    answer: Result<Answer, String>,
+    reply: Result<Reply, String>,
     done: &'static str,
 ) -> Response {
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             alerts_view(app, who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -6196,72 +9125,15 @@ async fn set_alert_topics(
             other => return bad_request(&format!("'{other}' is not a field of the alerts")),
         }
     }
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetAlertTopics {
+        .call(Call::SetAlertTopics {
             session: who.session.clone(),
             csrf,
             topics,
         })
         .await;
-    alerts_answer(&app, &who, answer, "/alerts?done=topics").await
-}
-
-/// One of the Alerts page's forms for a new channel; each sends the fields
-/// of its kind only.
-#[derive(Deserialize)]
-struct ChannelForm {
-    csrf: String,
-    kind: String,
-    #[serde(default)]
-    server: String,
-    #[serde(default)]
-    topic: String,
-    #[serde(default)]
-    token: String,
-    #[serde(default)]
-    chat: String,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    address: String,
-}
-
-async fn add_alert_channel(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Form(form): Form<ChannelForm>,
-) -> Response {
-    let who = match signed_in(&app, &headers).await {
-        Ok(Some(who)) => who,
-        Ok(None) => return see_other("/login", &[]),
-        Err(error) => return failure(&error),
-    };
-    let channel = match form.kind.as_str() {
-        "ntfy" => ChannelEntry::Ntfy {
-            server: form.server,
-            topic: form.topic,
-            token: form.token,
-        },
-        "telegram" => ChannelEntry::Telegram {
-            token: form.token,
-            chat: form.chat,
-        },
-        "webhook" => ChannelEntry::Webhook { url: form.url },
-        "email" => ChannelEntry::Email {
-            address: form.address,
-        },
-        other => return bad_request(&format!("'{other}' is not a kind of channel")),
-    };
-    let answer = app
-        .helper
-        .call(Ask::AddAlertChannel {
-            session: who.session.clone(),
-            csrf: form.csrf,
-            channel,
-        })
-        .await;
-    alerts_answer(&app, &who, answer, "/alerts?done=added").await
+    alerts_reply(&app, &who, reply, "/alerts?done=topics").await
 }
 
 #[derive(Deserialize)]
@@ -6280,15 +9152,15 @@ async fn test_alert_channel(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::TestAlertChannel {
+        .call(Call::TestAlertChannel {
             session: who.session.clone(),
             csrf: form.csrf,
             id: form.id,
         })
         .await;
-    alerts_answer(&app, &who, answer, "/alerts?done=test").await
+    alerts_reply(&app, &who, reply, "/alerts?done=test").await
 }
 
 async fn remove_alert_channel(
@@ -6301,15 +9173,15 @@ async fn remove_alert_channel(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RemoveAlertChannel {
+        .call(Call::RemoveAlertChannel {
             session: who.session.clone(),
             csrf: form.csrf,
             id: form.id,
         })
         .await;
-    alerts_answer(&app, &who, answer, "/alerts?done=removed").await
+    alerts_reply(&app, &who, reply, "/alerts?done=removed").await
 }
 
 #[derive(Deserialize)]
@@ -6336,9 +9208,9 @@ async fn set_mail_server(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetMailServer {
+        .call(Call::SetMailServer {
             session: who.session.clone(),
             csrf: form.csrf,
             server: MailEntry {
@@ -6351,7 +9223,7 @@ async fn set_mail_server(
             },
         })
         .await;
-    alerts_answer(&app, &who, answer, "/alerts?done=mail").await
+    alerts_reply(&app, &who, reply, "/alerts?done=mail").await
 }
 
 #[derive(Deserialize)]
@@ -6369,14 +9241,14 @@ async fn remove_mail_server(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RemoveMailServer {
+        .call(Call::RemoveMailServer {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    alerts_answer(&app, &who, answer, "/alerts?done=mail_removed").await
+    alerts_reply(&app, &who, reply, "/alerts?done=mail_removed").await
 }
 
 #[derive(Template)]
@@ -6418,6 +9290,20 @@ struct AccountPage {
     vacation_from: String,
     vacation_to: String,
     location_icon: &'static str,
+    /// The provider accounts linked to the admin's.
+    linked: Vec<identity_pages::LinkedRow>,
+    /// The identity providers the admin can link an account of.
+    link_options: Vec<crate::protocol::ProviderButton>,
+    /// The LDAP directories the admin can link an account of.
+    link_directories: Vec<crate::protocol::DirectoryButton>,
+    /// The email of the Cloudflare Access identity the page offers to link,
+    /// or an empty text when the token names none.
+    access_link: Option<String>,
+    /// The admin's API tokens, a token made just now, shown once, and the
+    /// first day a token's last day may be: today, in UTC.
+    api_tokens: Vec<api_tokens_page::TokenRow>,
+    made_token: Option<api_tokens_page::TokenShown>,
+    token_first_day: String,
 }
 
 /// A passkey as an Account page, the portal's included, or a VPN user's
@@ -6449,6 +9335,7 @@ fn role_scope(role: Role) -> &'static str {
 
 async fn account_page(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     Query(query): Query<DoneQuery>,
     headers: HeaderMap,
 ) -> Response {
@@ -6469,21 +9356,49 @@ async fn account_page(
         Some("passkey_removed") => Some(Notice::done("Removed the passkey.")),
         Some("signed_out") => Some(Notice::done("Signed out everywhere else.")),
         Some("vacation") => Some(Notice::done("Saved your vacation.")),
+        Some("linked") => Some(Notice::done("Linked the account.")),
+        Some("already_linked") => Some(Notice::done("That account was already linked.")),
+        Some("unlinked") => Some(Notice::done("Unlinked the account.")),
+        Some("api_token_removed") => Some(Notice::done("Removed the API token.")),
         Some(_) | None => None,
     };
-    account_view(&app, &who, notice).await
+    account_view(&app, &who, notice, &access).await
 }
 
-/// The Account page, with `notice` at its top.
-async fn account_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
-    let answer = app
+/// The Account page, with `notice` at its top. It offers to link the
+/// Cloudflare Access identity that came with the request when that identity
+/// is linked to no admin.
+async fn account_view(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    access: &access_gate::AccessSeen,
+) -> Response {
+    account_view_with(app, who, notice, access, None).await
+}
+
+/// The Account page, with `notice` at its top and the API token `made`
+/// just now shown once.
+async fn account_view_with(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    access: &access_gate::AccessSeen,
+    made: Option<api_tokens_page::TokenShown>,
+) -> Response {
+    let access_link = access.unlinked_email();
+    let api_tokens = match api_tokens_page::tokens(app, who).await {
+        Ok(view) => api_tokens_page::rows(view.personal),
+        Err(response) => return *response,
+    };
+    let reply = app
         .helper
-        .call(Ask::Account {
+        .call(Call::Account {
             session: who.session.clone(),
         })
         .await;
-    let (admin, other_sessions, passkeys, passkeys_unavailable, locations_on) = match answer {
-        Ok(Answer::AdminAccount {
+    let (admin, other_sessions, passkeys, passkeys_unavailable, locations_on) = match reply {
+        Ok(Reply::AdminAccount {
             admin,
             other_sessions,
             passkeys,
@@ -6496,7 +9411,7 @@ async fn account_view(app: &App, who: &Who, notice: Option<Notice>) -> Response 
             passkeys_unavailable,
             locations_on,
         ),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to an account request with {other:?}"
@@ -6508,13 +9423,21 @@ async fn account_view(app: &App, who: &Who, notice: Option<Notice>) -> Response 
         Ok(now) => vacation_range(now),
         Err(error) => return failure(&error),
     };
+    let options = match identity_pages::sign_in_options(app).await {
+        Ok(options) => options,
+        Err(response) => return *response,
+    };
     html(&AccountPage {
         title: "Your account - OpenConnect admin",
         page: app.links(),
         shell: shell(app, who, "/account"),
         notice,
+        linked: identity_pages::linked_rows(&admin.identities, &options),
+        link_options: options.providers,
+        link_directories: options.directories,
         locations_on,
         vacation: admin.vacation_until.map(vacation_last_day),
+        token_first_day: vacation_from.clone(),
         vacation_from,
         vacation_to,
         location_icon: icons::MAP_PIN,
@@ -6545,6 +9468,9 @@ async fn account_view(app: &App, who: &Who, notice: Option<Notice>) -> Response 
         passkey_icon: icons::FINGERPRINT,
         laptop_icon: icons::LAPTOP,
         warning: icons::WARNING,
+        access_link,
+        api_tokens,
+        made_token: made,
     })
 }
 
@@ -6569,20 +9495,20 @@ async fn add_passkey_begin(
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, SESSION_ENDED, &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::PasskeyBegin {
+        .call(Call::PasskeyBegin {
             session: who.session,
             csrf: form.csrf,
             name: form.name,
         })
         .await;
-    match answer {
-        Ok(Answer::PasskeyOptions { options }) => json_body(StatusCode::OK, options, &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::PasskeyOptions { options }) => json_body(StatusCode::OK, options, &[]),
+        Ok(Reply::Invalid { message }) => {
             json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
         }
-        Ok(Answer::Denied) => json_error(StatusCode::UNAUTHORIZED, SESSION_ENDED, &[]),
+        Ok(Reply::Denied) => json_error(StatusCode::UNAUTHORIZED, SESSION_ENDED, &[]),
         Ok(other) => failure(&format!(
             "the helper replied to the start of a passkey with {other:?}"
         )),
@@ -6613,20 +9539,20 @@ async fn add_passkey_finish(
         Scope::Enrollment => "/",
         Scope::Full => "/account?done=passkey",
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::PasskeyFinish {
+        .call(Call::PasskeyFinish {
             session: who.session,
             csrf: form.csrf,
             credential: form.credential,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => json_next(next, &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => json_next(next, &[]),
+        Ok(Reply::Invalid { message }) => {
             json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
         }
-        Ok(Answer::Denied) => json_error(StatusCode::UNAUTHORIZED, SESSION_ENDED, &[]),
+        Ok(Reply::Denied) => json_error(StatusCode::UNAUTHORIZED, SESSION_ENDED, &[]),
         Ok(other) => failure(&format!(
             "the helper replied to a new passkey with {other:?}"
         )),
@@ -6636,6 +9562,7 @@ async fn add_passkey_finish(
 
 async fn remove_passkey(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     headers: HeaderMap,
     Form(form): Form<PasskeyNameForm>,
 ) -> Response {
@@ -6644,20 +9571,26 @@ async fn remove_passkey(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RemovePasskey {
+        .call(Call::RemovePasskey {
             session: who.session.clone(),
             csrf: form.csrf,
             name: form.name,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/account?done=passkey_removed", &[]),
-        Ok(Answer::Invalid { message }) => {
-            account_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+    match reply {
+        Ok(Reply::Done) => see_other("/account?done=passkey_removed", &[]),
+        Ok(Reply::Invalid { message }) => {
+            account_view(
+                &app,
+                &who,
+                Some(Notice::refused(sentence(&message))),
+                &access,
+            )
+            .await
         }
-        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
         Ok(other) => failure(&format!(
             "the helper replied to a passkey removal with {other:?}"
         )),
@@ -6680,16 +9613,16 @@ async fn end_other_sessions(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::EndOtherSessions {
+        .call(Call::EndOtherSessions {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other("/account?done=signed_out", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
+    match reply {
+        Ok(Reply::Done) => see_other("/account?done=signed_out", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
         Ok(other) => failure(&format!(
             "the helper replied to a sign-out elsewhere with {other:?}"
         )),
@@ -6730,20 +9663,21 @@ async fn groups_page(
 /// The Groups page: every group the password file names or that has a
 /// settings file, with its members and the settings in effect for them.
 async fn groups_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ListGroups {
+        .call(Call::ListGroups {
             session: who.session.clone(),
         })
         .await;
-    let (groups, server, readable, sign_in) = match answer {
-        Ok(Answer::Groups {
+    let (groups, server, readable, sign_in, uncovered) = match reply {
+        Ok(Reply::Groups {
             groups,
             server,
             readable,
             sign_in,
-        }) => (groups, server, readable, sign_in),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+            uncovered,
+        }) => (groups, server, readable, sign_in, uncovered),
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a group list request with {other:?}"
@@ -6792,6 +9726,7 @@ async fn groups_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
                     Some(true) => "Yes, to its routes",
                     Some(false) | None => "No",
                 },
+                uncovered: uncovered.contains(&group.name),
                 name: group.name,
             }
         })
@@ -6838,9 +9773,9 @@ async fn set_sign_in_group(
         "no" => false,
         other => return bad_request(&format!("'{other}' is not yes or no")),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetSignInGroup {
+        .call(Call::SetSignInGroup {
             session: who.session.clone(),
             csrf: form.csrf,
             group: name,
@@ -6848,10 +9783,10 @@ async fn set_sign_in_group(
             label: form.label,
         })
         .await;
-    match answer {
-        Ok(Answer::ServerSettingsSaved { .. }) => see_other("/groups?done=sign-in", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::ServerSettingsSaved { .. }) => see_other("/groups?done=sign-in", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             groups_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
@@ -6882,15 +9817,15 @@ async fn create_group(
     let name = form.name.trim().to_owned();
     let existing = app
         .helper
-        .call(Ask::GetOverrides {
+        .call(Call::GetOverrides {
             session: who.session.clone(),
             owner: Owner::Group,
             name: name.clone(),
         })
         .await;
     match existing {
-        Ok(Answer::Overrides { own: None, .. }) => {}
-        Ok(Answer::Overrides { own: Some(_), .. }) => {
+        Ok(Reply::Overrides { own: None, .. }) => {}
+        Ok(Reply::Overrides { own: Some(_), .. }) => {
             return groups_view(
                 &app,
                 &who,
@@ -6900,8 +9835,8 @@ async fn create_group(
             )
             .await;
         }
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             return groups_view(&app, &who, Some(Notice::refused(sentence(&message)))).await;
         }
         Ok(other) => {
@@ -6911,9 +9846,9 @@ async fn create_group(
         }
         Err(error) => return failure(&error),
     }
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetOverrides {
+        .call(Call::SetOverrides {
             session: who.session.clone(),
             csrf: form.csrf,
             owner: Owner::Group,
@@ -6922,10 +9857,10 @@ async fn create_group(
             section: None,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other_to(&format!("/groups/{name}?done=created")),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other_to(&format!("/groups/{name}?done=created")),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             groups_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!("the helper replied to a new group with {other:?}")),
@@ -7071,18 +10006,22 @@ struct ExtraField {
     /// The unit symbol shown beside a measured number, as "s"; empty for
     /// other fields.
     unit: &'static str,
+    /// What its ? says.
+    help: &'static str,
 }
 
 /// The further options on `section`'s tab that `owner` takes, with their
 /// values in `values` and what each takes when empty: the group's value,
 /// else the server's. Under a list the group sets, it adds that the user's
-/// entries add to it.
+/// entries add to it. On a plain host, when `on_host`, the pool's hint
+/// leaves out the image's firewall, which a host does not have.
 fn extra_fields_of(
     (owner, section): (Owner, Section),
     values: &BTreeMap<String, String>,
     group: Option<&str>,
     group_settings: Option<&Overrides>,
     server: &Overrides,
+    on_host: bool,
 ) -> Vec<ExtraField> {
     let shown = |extra: &extras::Extra, found: &[String]| {
         if extra.kind == ExtraKind::Switch {
@@ -7121,6 +10060,11 @@ fn extra_fields_of(
                 ExtraKind::Number { .. } => ("line", "A whole number."),
                 ExtraKind::Address => ("line", "An IP address."),
                 ExtraKind::Address6 => ("line", "An IPv6 address inside the VPN's IPv6 pool."),
+                ExtraKind::Pool if on_host => (
+                    "line",
+                    "A private network for this group only, such as 10.20.0.0/24. It must not \
+                     overlap another pool.",
+                ),
                 ExtraKind::Pool => (
                     "line",
                     "A private network for this group only, such as 10.20.0.0/24. It must not \
@@ -7134,7 +10078,7 @@ fn extra_fields_of(
                 ExtraKind::Published => (
                     "list",
                     "One network per line, such as 10.10.0.0/24, reached through this user's \
-                     VPN connection. Rules on the Sites page decide who can reach them.",
+                     VPN connection. Rules on the Sites page determine who can reach them.",
                 ),
             };
             ExtraField {
@@ -7154,6 +10098,7 @@ fn extra_fields_of(
                 } else {
                     ""
                 },
+                help: crate::settings_help::option(extra.option),
             }
         })
         .collect()
@@ -7328,16 +10273,16 @@ async fn settings_view(
         Tab::Form(section) => section,
         Tab::SessionsGet => Section::Addresses,
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::GetOverrides {
+        .call(Call::GetOverrides {
             session: who.session.clone(),
             owner,
             name: name.to_owned(),
         })
         .await;
-    let (own, group, group_settings, server, readable, sessions, append_routes) = match answer {
-        Ok(Answer::Overrides {
+    let (own, group, group_settings, server, readable, sessions, append_routes) = match reply {
+        Ok(Reply::Overrides {
             own,
             group,
             group_settings,
@@ -7354,8 +10299,8 @@ async fn settings_view(
             sessions,
             append_routes,
         ),
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             return plain(StatusCode::NOT_FOUND, &sentence(&message));
         }
         Ok(other) => {
@@ -7365,18 +10310,18 @@ async fn settings_view(
         }
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::GetLimit {
+        .call(Call::GetLimit {
             session: who.session.clone(),
             owner,
             name: name.to_owned(),
         })
         .await;
-    let mut limit = match answer {
-        Ok(Answer::Limit { view }) => *view,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    let mut limit = match reply {
+        Ok(Reply::Limit { view }) => *view,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             return plain(StatusCode::NOT_FOUND, &sentence(&message));
         }
         Ok(other) => {
@@ -7395,21 +10340,21 @@ async fn settings_view(
     };
     let (events, keep_hours, places, muted) = match owner {
         Owner::User => {
-            let answer = app
+            let reply = app
                 .helper
-                .call(Ask::UserEvents {
+                .call(Call::UserEvents {
                     session: who.session.clone(),
                     name: name.to_owned(),
                 })
                 .await;
-            match answer {
-                Ok(Answer::Events {
+            match reply {
+                Ok(Reply::Events {
                     events,
                     hours,
                     places,
                     muted,
                 }) => (events, hours, Places::of(places), muted),
-                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(Reply::Denied) => return see_other("/login", &[]),
                 Ok(other) => {
                     return failure(&format!(
                         "the helper replied to a request for a user's events with {other:?}"
@@ -7422,21 +10367,21 @@ async fn settings_view(
     };
     let sign_ins = events
         .iter()
-        .map(|logged| event_row(logged, &places, &app.assets, &muted))
+        .map(|logged| event_row(logged, &places, &app.assets, &muted, &BTreeSet::new()))
         .map(|row| EventRow { mute: None, ..row })
         .collect();
     let devices = match owner {
         Owner::User => {
-            let answer = app
+            let reply = app
                 .helper
-                .call(Ask::UserDevices {
+                .call(Call::UserDevices {
                     session: who.session.clone(),
                     name: name.to_owned(),
                 })
                 .await;
-            match answer {
-                Ok(Answer::Devices { devices }) => devices.iter().map(device_row).collect(),
-                Ok(Answer::Denied) => return see_other("/login", &[]),
+            match reply {
+                Ok(Reply::Devices { devices }) => devices.iter().map(device_row).collect(),
+                Ok(Reply::Denied) => return see_other("/login", &[]),
                 Ok(other) => {
                     return failure(&format!(
                         "the helper replied to a request for a user's devices with {other:?}"
@@ -7449,15 +10394,15 @@ async fn settings_view(
     };
     let (email, others, portal_passkeys, passkeys_offered) = match owner {
         Owner::User => {
-            let answer = app
+            let reply = app
                 .helper
-                .call(Ask::UserProfile {
+                .call(Call::UserProfile {
                     session: who.session.clone(),
                     name: name.to_owned(),
                 })
                 .await;
-            match answer {
-                Ok(Answer::Profile {
+            match reply {
+                Ok(Reply::Profile {
                     email,
                     others,
                     passkeys,
@@ -7468,7 +10413,7 @@ async fn settings_view(
                     passkey_rows(passkeys),
                     passkeys_offered,
                 ),
-                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(Reply::Denied) => return see_other("/login", &[]),
                 Ok(other) => {
                     return failure(&format!(
                         "the helper replied to a request for a user's profile with {other:?}"
@@ -7522,6 +10467,7 @@ async fn settings_view(
         group.as_deref(),
         group_settings.as_deref(),
         &server,
+        app.on_host(),
     );
     let mut tabs: Vec<SettingsTab> = Section::ALL
         .into_iter()
@@ -7696,19 +10642,19 @@ async fn forget_device(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ForgetDevice {
+        .call(Call::ForgetDevice {
             session: who.session.clone(),
             csrf: form.csrf,
             name: name.clone(),
             fingerprint: form.fingerprint,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=forgot")),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other_to(&format!("/users/{name}/settings?done=forgot")),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let notice = Some(Notice::refused(sentence(&message)));
             let page = (Owner::User, name.as_str());
             let tab = Tab::Form(Section::Addresses);
@@ -7739,19 +10685,19 @@ async fn remove_user_passkey(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::RemovePortalPasskey {
+        .call(Call::RemovePortalPasskey {
             session: who.session.clone(),
             csrf: form.csrf,
             name: name.clone(),
             passkey: form.passkey,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=passkey-removed")),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other_to(&format!("/users/{name}/settings?done=passkey-removed")),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             let notice = Some(Notice::refused(sentence(&message)));
             let page = (Owner::User, name.as_str());
             let tab = Tab::Form(Section::Addresses);
@@ -7899,9 +10845,9 @@ async fn save_settings(
         "remove" => (None, "removed"),
         other => return bad_request(&format!("'{other}' is not an action on settings")),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetOverrides {
+        .call(Call::SetOverrides {
             session: who.session.clone(),
             csrf,
             owner,
@@ -7914,8 +10860,8 @@ async fn save_settings(
         Some(section) => section,
         None => Section::Addresses,
     };
-    match answer {
-        Ok(Answer::Done) => match (owner, done, section) {
+    match reply {
+        Ok(Reply::Done) => match (owner, done, section) {
             (Owner::Group, "removed", _) => see_other("/groups?done=removed", &[]),
             (Owner::Group, _, None) => see_other_to(&format!("/groups/{name}?done={done}")),
             (Owner::User, _, None) | (Owner::User, "removed", _) => {
@@ -7926,8 +10872,8 @@ async fn save_settings(
                 settings_section_href(owner, name, section)
             )),
         },
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             settings_view(
                 app,
                 &who,
@@ -7986,9 +10932,9 @@ async fn save_user_email(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ChangeVpnUser {
+        .call(Call::ChangeVpnUser {
             session: who.session.clone(),
             csrf: form.csrf,
             change: UserChange::SetEmail {
@@ -7997,10 +10943,10 @@ async fn save_user_email(
             },
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=email")),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other_to(&format!("/users/{name}/settings?done=email")),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             settings_view(
                 &app,
                 &who,
@@ -8032,9 +10978,9 @@ async fn remove_user_email(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ChangeVpnUser {
+        .call(Call::ChangeVpnUser {
             session: who.session.clone(),
             csrf: form.csrf,
             change: UserChange::RemoveOtherEmail {
@@ -8043,10 +10989,10 @@ async fn remove_user_email(
             },
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=email-removed")),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+    match reply {
+        Ok(Reply::Done) => see_other_to(&format!("/users/{name}/settings?done=email-removed")),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             settings_view(
                 &app,
                 &who,
@@ -8099,9 +11045,9 @@ async fn save_limit(
         per,
         last_day,
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SetLimit {
+        .call(Call::SetLimit {
             session: who.session.clone(),
             csrf,
             owner,
@@ -8109,13 +11055,13 @@ async fn save_limit(
             form: typed.clone(),
         })
         .await;
-    match answer {
-        Ok(Answer::Done) => match owner {
+    match reply {
+        Ok(Reply::Done) => match owner {
             Owner::Group => see_other_to(&format!("/groups/{name}?done=limit")),
             Owner::User => see_other_to(&format!("/users/{name}/settings?done=limit")),
         },
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => {
             settings_view(
                 app,
                 &who,
@@ -8158,6 +11104,11 @@ async fn history_json(
     Query(query): Query<HistoryQuery>,
     headers: HeaderMap,
 ) -> Response {
+    match published_history(&app, &headers, query.since) {
+        Ok(Some(answer)) => return answer,
+        Ok(None) => {}
+        Err(error) => return failure(&error),
+    }
     let who = match signed_in(&app, &headers).await {
         Ok(Some(who)) if who.landing() == "/" => who,
         Ok(Some(_) | None) => {
@@ -8165,16 +11116,16 @@ async fn history_json(
         }
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::History {
+        .call(Call::History {
             session: who.session.clone(),
             since: query.since,
         })
         .await;
-    let (interval, samples) = match answer {
-        Ok(Answer::History { interval, samples }) => (interval, samples),
-        Ok(Answer::Denied) => {
+    let (interval, samples) = match reply {
+        Ok(Reply::History { interval, samples }) => (interval, samples),
+        Ok(Reply::Denied) => {
             return plain(StatusCode::UNAUTHORIZED, "Sign in to see the history.");
         }
         Ok(other) => {
@@ -8191,7 +11142,44 @@ async fn history_json(
         to_clients: samples.iter().map(|sample| sample.to_clients).collect(),
         from_clients: samples.iter().map(|sample| sample.from_clients).collect(),
     };
-    match serde_json::to_string(&columns) {
+    history_body(&columns)
+}
+
+/// The history after `since` as the views the helper publishes give it, for
+/// a session they hold; none when the helper has to answer.
+fn published_history(
+    app: &App,
+    headers: &HeaderMap,
+    since: Option<u64>,
+) -> Result<Option<Response>, String> {
+    let Some(views) = &app.views else {
+        return Ok(None);
+    };
+    match poll_session(app, headers)? {
+        Polled::Ask => return Ok(None),
+        Polled::Refused => {
+            return Ok(Some(plain(
+                StatusCode::UNAUTHORIZED,
+                "Sign in to see the history.",
+            )));
+        }
+        Polled::Admin { .. } => {}
+    }
+    let Some((interval, samples)) = views.history(since)? else {
+        return Ok(None);
+    };
+    let columns = HistoryColumns {
+        interval,
+        time: samples.iter().map(|sample| sample.time).collect(),
+        sessions: samples.iter().map(|sample| sample.sessions).collect(),
+        to_clients: samples.iter().map(|sample| sample.to_clients).collect(),
+        from_clients: samples.iter().map(|sample| sample.from_clients).collect(),
+    };
+    Ok(Some(history_body(&columns)))
+}
+
+fn history_body(columns: &HistoryColumns) -> Response {
+    match serde_json::to_string(columns) {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(error) => failure(&format!(
             "the history could not be written as JSON: {error}"
@@ -8221,29 +11209,210 @@ fn span(seconds: u64) -> String {
     }
 }
 
-async fn login_page(State(app): State<App>, headers: HeaderMap) -> Response {
+/// The sign-in page. A browser that comes through Cloudflare Access with an
+/// identity linked to an admin is signed in at once, unless it has signed in
+/// here before in this browser session; then the page offers a Continue
+/// button instead.
+async fn login_page(
+    State(app): State<App>,
+    Extension(Peer(address)): Extension<Peer>,
+    Extension(access_gate::AccessSeen(seen)): Extension<access_gate::AccessSeen>,
+    headers: HeaderMap,
+) -> Response {
     match signed_in(&app, &headers).await {
         Ok(Some(who)) => see_other(who.landing(), &[]),
-        Ok(None) => login_form(&app, String::new(), None),
+        Ok(None) => match seen {
+            None => login_form(&app, String::new(), None).await,
+            Some(seen) => {
+                match access_gate::marked(&headers, crate::protocol::AccessPlace::Panel) {
+                    Ok(false) if seen.linked.is_some() => {
+                        access_sign_in(&app, &seen.token, address, true).await
+                    }
+                    Ok(_marked) => {
+                        let typed = Typed::default();
+                        login_page_with(&app, typed, None, None, Some(&seen)).await
+                    }
+                    Err(error) => bad_request(&error),
+                }
+            }
+        },
         Err(error) => failure(&error),
     }
 }
 
-fn login_form(app: &App, name: String, error: Option<String>) -> Response {
+/// The sign-in page with `name` in its form and `error` at its top.
+async fn login_form(app: &App, name: String, error: Option<String>) -> Response {
+    login_form_with(app, name, error, None).await
+}
+
+/// The sign-in page with `name` in its form and `error` or `done` at its
+/// top, and a button for each identity provider admins sign in through.
+async fn login_form_with(
+    app: &App,
+    name: String,
+    error: Option<String>,
+    done: Option<&'static str>,
+) -> Response {
+    let typed = Typed {
+        name,
+        directory: String::new(),
+    };
+    login_page_with(app, typed, error, done, None).await
+}
+
+/// What a sign-in form had in it when the page shows again: the name, and
+/// the directory picked, empty for the panel's or the VPN's own password.
+#[derive(Default)]
+struct Typed {
+    name: String,
+    directory: String,
+}
+
+/// [`login_form_with`] with `typed` in the form, and the Continue button for
+/// a Cloudflare Access identity linked to an admin, or a note for one
+/// linked to none, when `access` names one.
+async fn login_page_with(
+    app: &App,
+    typed: Typed,
+    error: Option<String>,
+    done: Option<&'static str>,
+    access: Option<&access_gate::Seen>,
+) -> Response {
+    let Typed { name, directory } = typed;
+    let (access_continue, access_unlinked) = match access {
+        Some(access_gate::Seen {
+            linked: Some(admin),
+            ..
+        }) => (Some(admin.clone()), None),
+        Some(access_gate::Seen {
+            linked: None,
+            email,
+            ..
+        }) => (
+            None,
+            Some(match email {
+                Some(email) => email.clone(),
+                None => String::new(),
+            }),
+        ),
+        None => (None, None),
+    };
+    let (providers, directories, password_form) = match app.helper.call(Call::SignInProviders).await
+    {
+        Ok(Reply::SignInProviders {
+            providers,
+            directories,
+            password_form,
+        }) => (providers, directories, password_form),
+        Ok(other) => {
+            return failure(&format!(
+                "the helper replied to a request for the sign-in providers with {other:?}"
+            ));
+        }
+        Err(error) => return failure(&error),
+    };
     html(&LoginPage {
         title: "Sign in - OpenConnect admin",
         page: app.links(),
         host: app.host.clone(),
         error,
+        done,
         name,
         warning: icons::WARNING,
+        demo: DEMO_SIGN_IN.get().map(|demo| demo.admin),
+        owners_only: password_form == crate::identities::PasswordForm::OwnersOnly
+            && (!providers.is_empty() || !directories.is_empty()),
+        providers,
+        directories,
+        directory,
+        access_continue,
+        access_unlinked,
     })
 }
+
+/// Signs in through Cloudflare Access from the sign-in page's Continue
+/// button.
+async fn login_access(
+    State(app): State<App>,
+    Extension(Peer(address)): Extension<Peer>,
+    Extension(access_gate::AccessSeen(seen)): Extension<access_gate::AccessSeen>,
+) -> Response {
+    match seen {
+        Some(seen) if seen.linked.is_some() => {
+            access_sign_in(&app, &seen.token, address, false).await
+        }
+        Some(_) | None => {
+            login_form(
+                &app,
+                String::new(),
+                Some("No linked Cloudflare Access identity came with this request.".to_owned()),
+            )
+            .await
+        }
+    }
+}
+
+/// Signs in the admin linked to the Cloudflare Access `token`. On the
+/// sign-in page's first view, `continuing`, the reply is a page that goes on
+/// from the panel's own origin, so the browser sends the new session cookie
+/// even after arriving from another site.
+async fn access_sign_in(
+    app: &App,
+    token: &str,
+    address: std::net::IpAddr,
+    continuing: bool,
+) -> Response {
+    let reply = app
+        .helper
+        .call(Call::AccessSignIn {
+            token: token.to_owned(),
+            purpose: crate::protocol::ProviderPurpose::SignIn,
+            from: address.to_string(),
+        })
+        .await;
+    let refused = |message: String| login_form(app, String::new(), Some(message));
+    match reply {
+        Ok(Reply::SignedIn {
+            session,
+            must_change_password,
+            scope,
+            ..
+        }) => match continuing {
+            false => signed_in_now(&session, must_change_password, scope),
+            true => match cookie_header(SESSION_COOKIE, &session) {
+                Ok(cookie) => identity_pages::continue_page_titled(
+                    app,
+                    "Signing in - OpenConnect admin",
+                    "Signed in",
+                    landing(must_change_password, scope),
+                    "Continue to the panel",
+                    &[cookie, cleared(PENDING_COOKIE)],
+                ),
+                Err(error) => failure(&error),
+            },
+        },
+        Ok(Reply::ProviderRefused { message }) => refused(message).await,
+        Ok(Reply::LocationRefused) => refused(LOCATION_REFUSED.to_owned()).await,
+        Ok(Reply::Locked { retry_after }) => refused(locked(retry_after)).await,
+        Ok(other) => failure(&format!(
+            "the helper replied to a Cloudflare Access sign-in with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// The refusal of a sign-in the location checks find implausible.
+const LOCATION_REFUSED: &str = "This sign-in was refused: it does not match where this account \
+                                usually signs in. An admin has been alerted.";
 
 #[derive(Deserialize)]
 struct LoginForm {
     name: String,
     password: String,
+    /// The LDAP directory to check the password at; empty for the panel's
+    /// or the VPN's own password.
+    #[serde(default)]
+    directory: String,
 }
 
 async fn login(
@@ -8251,47 +11420,67 @@ async fn login(
     Extension(Peer(address)): Extension<Peer>,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let LoginForm { name, password } = form;
-    let answer = app
-        .helper
-        .call(Ask::Login {
+    let LoginForm {
+        name,
+        password,
+        directory,
+    } = form;
+    let call = match directory.is_empty() {
+        true => Call::Login {
             name: name.clone(),
             password,
             from: address.to_string(),
-        })
-        .await;
-    let refused = |message: String| login_form(&app, name.clone(), Some(message));
-    match answer {
-        Ok(Answer::SignedIn {
+        },
+        false => Call::DirectorySignIn {
+            directory: directory.clone(),
+            name: name.clone(),
+            password,
+            from: address.to_string(),
+            purpose: crate::protocol::ProviderPurpose::SignIn,
+        },
+    };
+    let reply = app.helper.call(call).await;
+    let refused = |message: String| {
+        let typed = Typed {
+            name: name.clone(),
+            directory: directory.clone(),
+        };
+        login_page_with(&app, typed, Some(message), None, None)
+    };
+    match reply {
+        Ok(Reply::SignedIn {
             session,
             must_change_password,
             scope,
             ..
         }) => signed_in_now(&session, must_change_password, scope),
-        Ok(Answer::SecondFactorRequired { pending }) => {
+        Ok(Reply::SecondFactorRequired { pending }) => {
             match cookie_header(PENDING_COOKIE, &pending) {
                 Ok(cookie) => see_other("/second-factor", &[cookie]),
                 Err(error) => failure(&error),
             }
         }
-        Ok(Answer::SecondFactorNotEnrolled) => refused(
-            "A second factor is required outside the trusted networks, and this account has none \
-             yet. Sign in from a trusted network to set one up, or ask an owner for help."
-                .to_owned(),
-        ),
-        Ok(Answer::LocationRefused) => refused(
-            "This sign-in was refused: it does not match where this account usually signs in. \
-             An admin has been alerted."
-                .to_owned(),
-        ),
-        Ok(Answer::SecondFactorUnavailable { reason }) => refused(format!(
-            "This account's only second factor is passkeys, and passkeys cannot be used here: \
-             {reason}. Sign in from a trusted network to set up the authenticator app, or ask an \
-             owner for help."
-        )),
-        Ok(Answer::Denied) => refused("The admin name or password is wrong.".to_owned()),
-        Ok(Answer::Locked { retry_after }) => refused(locked(retry_after)),
-        Ok(Answer::Invalid { message }) => refused(sentence(&message)),
+        Ok(Reply::SecondFactorNotEnrolled) => {
+            refused(
+                "A second factor is required outside the trusted networks, and this account has \
+                 none yet. Sign in from a trusted network to set one up, or ask an owner for help."
+                    .to_owned(),
+            )
+            .await
+        }
+        Ok(Reply::LocationRefused) => refused(LOCATION_REFUSED.to_owned()).await,
+        Ok(Reply::SecondFactorUnavailable { reason }) => {
+            refused(format!(
+                "This account's only second factor is passkeys, and passkeys cannot be used here: \
+                 {reason}. Sign in from a trusted network to set up the authenticator app, or ask \
+                 an owner for help."
+            ))
+            .await
+        }
+        Ok(Reply::Denied) => refused("The admin name or password is wrong.".to_owned()).await,
+        Ok(Reply::Locked { retry_after }) => refused(locked(retry_after)).await,
+        Ok(Reply::Invalid { message }) => refused(sentence(&message)).await,
+        Ok(Reply::ProviderRefused { message }) => refused(message).await,
         Ok(other) => failure(&format!("the helper replied to a sign-in with {other:?}")),
         Err(error) => failure(&error),
     }
@@ -8348,15 +11537,15 @@ async fn second_factor_page(State(app): State<App>, headers: HeaderMap) -> Respo
 /// The second-factor page for the sign-in waiting as `pending`, offering
 /// the factors its account has; the sign-in page once it has ended.
 async fn second_factor_form(app: &App, pending: &str) -> Response {
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SecondFactorOptions {
+        .call(Call::SecondFactorOptions {
             pending: pending.to_owned(),
         })
         .await;
-    let (code, passkey) = match answer {
-        Ok(Answer::SecondFactorOptions { code, passkey }) => (code, passkey),
-        Ok(Answer::Denied) => return see_other("/login", &[cleared(PENDING_COOKIE)]),
+    let (code, passkey) = match reply {
+        Ok(Reply::SecondFactorOptions { code, passkey }) => (code, passkey),
+        Ok(Reply::Denied) => return see_other("/login", &[cleared(PENDING_COOKIE)]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to a second-factor check with {other:?}"
@@ -8386,8 +11575,8 @@ async fn second_factor_form(app: &App, pending: &str) -> Response {
 
 /// The sign-in page with `message`, clearing the waiting sign-in's cookie:
 /// a refused second factor ends the sign-in it was for.
-fn start_over(app: &App, message: String) -> Response {
-    let mut response = login_form(app, String::new(), Some(message));
+async fn start_over(app: &App, message: String) -> Response {
+    let mut response = login_form(app, String::new(), Some(message)).await;
     response
         .headers_mut()
         .append(header::SET_COOKIE, cleared(PENDING_COOKIE));
@@ -8409,28 +11598,29 @@ async fn second_factor(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::SecondFactor {
+        .call(Call::SecondFactor {
             pending,
             code: form.code,
         })
         .await;
-    match answer {
-        Ok(Answer::SignedIn {
+    match reply {
+        Ok(Reply::SignedIn {
             session,
             must_change_password,
             scope,
             ..
         }) => signed_in_now(&session, must_change_password, scope),
-        Ok(Answer::Denied) => start_over(
+        Ok(Reply::Denied) => start_over(
             &app,
             "That code is not right, so this sign-in has ended. Sign in again, check that your \
              phone's clock is correct, and enter the newest code."
                 .to_owned(),
-        ),
-        Ok(Answer::Locked { retry_after }) => start_over(&app, locked(retry_after)),
-        Ok(Answer::Invalid { message }) => start_over(&app, sentence(&message)),
+        )
+        .await,
+        Ok(Reply::Locked { retry_after }) => start_over(&app, locked(retry_after)).await,
+        Ok(Reply::Invalid { message }) => start_over(&app, sentence(&message)).await,
         Ok(other) => failure(&format!(
             "the helper replied to a second factor with {other:?}"
         )),
@@ -8478,15 +11668,15 @@ async fn passkey_sign_in_begin(State(app): State<App>, headers: HeaderMap) -> Re
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, SIGN_IN_AGAIN, &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = app.helper.call(Ask::PasskeySignInBegin { pending }).await;
-    match answer {
-        Ok(Answer::PasskeyOptions { options }) => json_body(StatusCode::OK, options, &[]),
-        Ok(Answer::Denied) => json_error(
+    let reply = app.helper.call(Call::PasskeySignInBegin { pending }).await;
+    match reply {
+        Ok(Reply::PasskeyOptions { options }) => json_body(StatusCode::OK, options, &[]),
+        Ok(Reply::Denied) => json_error(
             StatusCode::UNAUTHORIZED,
             SIGN_IN_AGAIN,
             &[cleared(PENDING_COOKIE)],
         ),
-        Ok(Answer::Invalid { message }) => {
+        Ok(Reply::Invalid { message }) => {
             json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
         }
         Ok(other) => failure(&format!(
@@ -8513,15 +11703,15 @@ async fn passkey_sign_in(
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, SIGN_IN_AGAIN, &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::PasskeySignIn {
+        .call(Call::PasskeySignIn {
             pending,
             credential: form.credential,
         })
         .await;
-    match answer {
-        Ok(Answer::SignedIn {
+    match reply {
+        Ok(Reply::SignedIn {
             session,
             must_change_password,
             scope,
@@ -8533,12 +11723,12 @@ async fn passkey_sign_in(
             ),
             Err(error) => failure(&error),
         },
-        Ok(Answer::Denied) => json_error(
+        Ok(Reply::Denied) => json_error(
             StatusCode::UNAUTHORIZED,
             "The passkey was not accepted, so this sign-in has ended. Sign in again.",
             &[cleared(PENDING_COOKIE)],
         ),
-        Ok(Answer::Locked { retry_after }) => json_error(
+        Ok(Reply::Locked { retry_after }) => json_error(
             StatusCode::TOO_MANY_REQUESTS,
             &locked(retry_after),
             &[cleared(PENDING_COOKIE)],
@@ -8608,9 +11798,9 @@ async fn change_password(
             Some("The two new passwords are different.".to_owned()),
         );
     }
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::ChangePassword {
+        .call(Call::ChangePassword {
             session: who.session.clone(),
             csrf: form.csrf,
             current: form.current,
@@ -8622,15 +11812,15 @@ async fn change_password(
     } else {
         "/"
     };
-    match answer {
-        Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Denied) => password_form(
+    match reply {
+        Ok(Reply::Done) => see_other(done, &[]),
+        Ok(Reply::Denied) => password_form(
             &app,
             &who,
             Some("The current password is wrong.".to_owned()),
         ),
-        Ok(Answer::Locked { retry_after }) => password_form(&app, &who, Some(locked(retry_after))),
-        Ok(Answer::Invalid { message }) => password_form(&app, &who, Some(sentence(&message))),
+        Ok(Reply::Locked { retry_after }) => password_form(&app, &who, Some(locked(retry_after))),
+        Ok(Reply::Invalid { message }) => password_form(&app, &who, Some(sentence(&message))),
         Ok(other) => failure(&format!(
             "the helper replied to a password change with {other:?}"
         )),
@@ -8652,12 +11842,12 @@ async fn enroll_page(State(app): State<App>, headers: HeaderMap) -> Response {
 async fn enroll_form(app: &App, who: &Who, error: Option<String>) -> Response {
     let waiting = app
         .helper
-        .call(Ask::TotpPending {
+        .call(Call::TotpPending {
             session: who.session.clone(),
         })
         .await;
     let key = match waiting {
-        Ok(Answer::TotpSecret { secret, uri }) => match qr::svg(&uri) {
+        Ok(Reply::TotpSecret { secret, uri }) => match qr::svg(&uri) {
             Ok(qr) => Some(EnrollKey {
                 qr,
                 grouped: grouped(&secret),
@@ -8665,8 +11855,8 @@ async fn enroll_form(app: &App, who: &Who, error: Option<String>) -> Response {
             }),
             Err(error) => return failure(&error),
         },
-        Ok(Answer::NoTotpPending) => None,
-        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Reply::NoTotpPending) => None,
+        Ok(Reply::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
                 "the helper replied to an enrollment check with {other:?}"
@@ -8731,17 +11921,17 @@ async fn start_enrollment(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::TotpBegin {
+        .call(Call::TotpBegin {
             session: who.session.clone(),
             csrf: form.csrf,
         })
         .await;
-    match answer {
-        Ok(Answer::TotpSecret { .. }) => see_other("/enroll", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => enroll_form(&app, &who, Some(sentence(&message))).await,
+    match reply {
+        Ok(Reply::TotpSecret { .. }) => see_other("/enroll", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => enroll_form(&app, &who, Some(sentence(&message))).await,
         Ok(other) => failure(&format!(
             "the helper replied to an enrollment start with {other:?}"
         )),
@@ -8765,19 +11955,19 @@ async fn confirm_enrollment(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = app
+    let reply = app
         .helper
-        .call(Ask::TotpConfirm {
+        .call(Call::TotpConfirm {
             session: who.session.clone(),
             csrf: form.csrf,
             code: form.code,
         })
         .await;
-    match answer {
-        Ok(Answer::Done) if who.landing() == "/" => see_other("/account?done=app", &[]),
-        Ok(Answer::Done) => see_other("/", &[]),
-        Ok(Answer::Denied) => see_other("/login", &[]),
-        Ok(Answer::Invalid { message }) => enroll_form(&app, &who, Some(sentence(&message))).await,
+    match reply {
+        Ok(Reply::Done) if who.landing() == "/" => see_other("/account?done=app", &[]),
+        Ok(Reply::Done) => see_other("/", &[]),
+        Ok(Reply::Denied) => see_other("/login", &[]),
+        Ok(Reply::Invalid { message }) => enroll_form(&app, &who, Some(sentence(&message))).await,
         Ok(other) => failure(&format!(
             "the helper replied to an enrollment confirmation with {other:?}"
         )),
@@ -8800,13 +11990,13 @@ async fn logout(
 ) -> Response {
     match cookie(&headers, SESSION_COOKIE) {
         Ok(Some(session)) => {
-            let ask = Ask::Logout {
+            let ask = Call::Logout {
                 session,
                 csrf: form.csrf,
             };
             match app.helper.call(ask).await {
-                Ok(Answer::Done) => {}
-                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(Reply::Done) => {}
+                Ok(Reply::Denied) => return see_other("/login", &[]),
                 Ok(other) => {
                     return failure(&format!("the helper replied to a sign-out with {other:?}"));
                 }
@@ -8837,28 +12027,101 @@ struct PortalLoginPage {
     /// name.
     passkeys: bool,
     passkey_icon: &'static str,
+    /// A public demo's VPN user name and password.
+    demo: Option<(&'static str, &'static str)>,
+    /// The identity providers whose buttons the page shows.
+    providers: Vec<crate::protocol::ProviderButton>,
+    /// The LDAP directories the sign-in form can check a password at.
+    directories: Vec<crate::protocol::DirectoryButton>,
+    /// The directory the form had picked; empty for the VPN password.
+    directory: String,
+    /// Whether the page shows the password form, and with it the passkey
+    /// button.
+    password_form: bool,
+    /// What a linking sign-in did, shown above the form.
+    done: Option<&'static str>,
+    /// The VPN user a linked Cloudflare Access identity signs in as, for the
+    /// Continue button.
+    access_continue: Option<String>,
+    /// For a Cloudflare Access identity linked to no VPN user: the email it
+    /// names, or an empty text.
+    access_unlinked: Option<String>,
 }
 
 /// The header above every page of a signed-in portal session.
 struct PortalBar {
     host: String,
     user: String,
-    /// The page shown: "/" or "/account".
+    /// The page shown: "/", "/connect" or "/account".
     current: &'static str,
+    /// Whether the user has anything to open, so the bar shows the Apps tab.
+    apps: bool,
     sun: &'static str,
     sign_out: &'static str,
     /// The session's CSRF token, which the sign-out form sends.
     csrf: String,
 }
 
-fn portal_bar(app: &App, user: String, current: &'static str, csrf: String) -> PortalBar {
+fn portal_bar(
+    app: &App,
+    user: String,
+    current: &'static str,
+    apps: bool,
+    csrf: String,
+) -> PortalBar {
     PortalBar {
         host: app.host.clone(),
         user,
         current,
+        apps,
         sun: icons::SUN,
         sign_out: icons::SIGN_OUT,
         csrf,
+    }
+}
+
+/// Whether the lists contain anything the user can open from the portal: the
+/// web apps `apps` count only while the web apps' port serves, and the
+/// terminals, desktops and remote apps in `others` always.
+fn anything_to_open(
+    app: &App,
+    apps: &[crate::protocol::PortalApp],
+    others: &[&[crate::protocol::PortalApp]],
+) -> bool {
+    (app.apps_origin.is_some() && !apps.is_empty()) || others.iter().any(|list| !list.is_empty())
+}
+
+/// Whether the portal session's user has anything to open, for the Apps
+/// tab of a page that does not list them. A helper that cannot say hides
+/// the tab and the log says why.
+async fn portal_has_apps(app: &App, session: &str) -> bool {
+    let asked = PortalRequest::Apps {
+        session: session.to_owned(),
+    };
+    match portal_call(app, asked).await {
+        Ok(PortalResponse::Apps {
+            apps,
+            ssh_hosts,
+            vnc_desktops,
+            rdp_desktops,
+            remote_apps,
+            ..
+        }) => anything_to_open(
+            app,
+            &apps,
+            &[&ssh_hosts, &vnc_desktops, &rdp_desktops, &remote_apps],
+        ),
+        Ok(other) => {
+            crate::console::log_warn!(
+                "web",
+                "the helper replied to the portal's apps request with {other:?}"
+            );
+            false
+        }
+        Err(error) => {
+            crate::console::log_warn!("web", "the portal's apps could not be listed: {error}");
+            false
+        }
     }
 }
 
@@ -8874,7 +12137,7 @@ struct PortalHomePage {
     /// Whether the VPN asks for codes and the user has no key.
     needs_key: bool,
     address: String,
-    pin: String,
+    pins: Vec<String>,
     codes: bool,
     groups_label: &'static str,
     groups: String,
@@ -8883,6 +12146,148 @@ struct PortalHomePage {
     usage: Option<UsageView>,
     /// Whether the user has used all of an allowance.
     used_up: bool,
+    /// The card about the key file the portal offers; none when it offers
+    /// none.
+    new_key_file: Option<KeyFileCard>,
+    /// The identity provider the session signed in through; none for a
+    /// sign-in here.
+    provider: Option<String>,
+    /// Whether the page offers the VPN password page.
+    vpn_password: bool,
+}
+
+/// The portal's card about a key file it offers.
+struct KeyFileCard {
+    /// Whether the user may get it now.
+    ready: bool,
+    heading: &'static str,
+    text: &'static str,
+    /// The button's and the dialog's words.
+    action: &'static str,
+}
+
+/// The portal's card for `offer`: a key file from the CA that replaces the
+/// VPN users' CA, or a first one after a sign-in through a provider; none
+/// when there is nothing to offer.
+fn new_key_file_card(offer: KeyFileOffer) -> Option<KeyFileCard> {
+    match offer {
+        KeyFileOffer::Ready => Some(KeyFileCard {
+            ready: true,
+            heading: "New certificate",
+            text: "Your VPN certificate moves to a new CA. Get a key file from it. Your current \
+                   certificate signs in until the old CA retires.",
+            action: "Get a new key file",
+        }),
+        KeyFileOffer::NeedsSecondFactor => Some(KeyFileCard {
+            ready: false,
+            heading: "New certificate",
+            text: "Your VPN certificate moves to a new CA. Sign in with your authenticator app \
+                   or a passkey to get a key file from it.",
+            action: "Get a new key file",
+        }),
+        KeyFileOffer::First => Some(KeyFileCard {
+            ready: true,
+            heading: "Certificate",
+            text: "The VPN accepts a certificate from a key file. Get yours here.",
+            action: "Get a key file",
+        }),
+        KeyFileOffer::Moved | KeyFileOffer::Nothing => None,
+    }
+}
+
+#[derive(Template)]
+#[template(path = "portal_key_file.html")]
+struct PortalKeyFilePage {
+    title: &'static str,
+    page: PageLinks,
+    bar: PortalBar,
+    user: String,
+    until: Stamp,
+    url: String,
+    pins: Vec<String>,
+    key_file: KeyFileView,
+    copy_icon: &'static str,
+    /// Whether it is the user's first key file, rather than one from the CA
+    /// that replaces the VPN users' CA.
+    first: bool,
+}
+
+#[derive(Deserialize)]
+struct NewKeyFileForm {
+    csrf: String,
+    cipher: String,
+}
+
+/// Issues the signed-in VPN user a key file from the CA that replaces the
+/// VPN users' CA, and shows it once.
+async fn portal_new_key_file(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<NewKeyFileForm>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return bad_request(&error),
+    };
+    let Some(cipher) = cipher_of(&form.cipher) else {
+        return bad_request(&format!("'{}' is not a key file encryption", form.cipher));
+    };
+    let reply = portal_call(
+        &app,
+        PortalRequest::NewKeyFile {
+            session: session.clone(),
+            csrf: form.csrf,
+            cipher,
+        },
+    )
+    .await;
+    match reply {
+        Ok(PortalResponse::KeyFileIssued {
+            issued,
+            csrf,
+            first,
+        }) => {
+            let Some(key) = issued.key_file.as_ref() else {
+                return failure("the helper issued a key file without the key file");
+            };
+            let key_file = KeyFileView {
+                p12_base64: key.p12_base64.clone(),
+                passphrase: key.passphrase.clone(),
+                encryption: match key.cipher {
+                    Cipher::Aes256 => "AES-256",
+                    Cipher::TripleDes => "3DES, for older devices",
+                },
+            };
+            html(&PortalKeyFilePage {
+                title: match first {
+                    true => "Key file - OpenConnect VPN",
+                    false => "New key file - OpenConnect VPN",
+                },
+                page: app.links(),
+                bar: portal_bar(
+                    &app,
+                    issued.user.clone(),
+                    "/connect",
+                    portal_has_apps(&app, &session).await,
+                    csrf,
+                ),
+                user: issued.user.clone(),
+                until: stamp(issued.not_after),
+                url: issued.url.clone(),
+                pins: issued.pins.clone(),
+                key_file,
+                copy_icon: icons::COPY,
+                first,
+            })
+        }
+        Ok(PortalResponse::Invalid { .. }) => see_other("/", &[]),
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(other) => failure(&format!(
+            "the helper replied to a portal key file request with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
 }
 
 #[derive(Template)]
@@ -8929,6 +12334,17 @@ struct PortalAccountPage {
     plugs_icon: &'static str,
     passkey_icon: &'static str,
     warning: &'static str,
+    /// The identity provider the session signed in through, so the password
+    /// form asks for no current password; none for a sign-in here.
+    provider: Option<String>,
+    /// The user's linked provider and directory accounts, and the providers
+    /// and LDAP directories they may link an account of.
+    linked: Vec<identity_pages::LinkedRow>,
+    link_options: Vec<crate::protocol::ProviderButton>,
+    link_directories: Vec<crate::protocol::DirectoryButton>,
+    /// The email of the Cloudflare Access identity the page offers to link,
+    /// or an empty text when the token names none.
+    access_link: Option<String>,
 }
 
 /// One of the user's own VPN sessions, as the account page shows it.
@@ -8951,11 +12367,11 @@ struct PortalWho {
 /// Sends the helper a portal request. A failure inside the helper comes back
 /// as an error.
 async fn portal_call(app: &App, request: PortalRequest) -> Result<PortalResponse, String> {
-    match app.helper.call(Ask::Portal { request }).await? {
-        Answer::Portal {
+    match app.helper.call(Call::Portal { request }).await? {
+        Reply::Portal {
             response: PortalResponse::Error { message },
         } => Err(message),
-        Answer::Portal { response } => Ok(response),
+        Reply::Portal { response } => Ok(response),
         other => Err(format!(
             "the helper replied to a portal request with {other:?}"
         )),
@@ -8984,7 +12400,79 @@ async fn portal_who(app: &App, headers: &HeaderMap) -> Result<Option<PortalWho>,
     }
 }
 
-fn portal_login_form(app: &App, name: String, error: Option<String>, code_step: bool) -> Response {
+/// The portal's sign-in page, with a button for each identity provider
+/// that signs VPN users in to it.
+async fn portal_login_form(
+    app: &App,
+    name: String,
+    error: Option<String>,
+    code_step: bool,
+) -> Response {
+    portal_login_form_with(app, name, error, code_step, None).await
+}
+
+/// The portal's sign-in page with `done` above the form.
+async fn portal_login_form_with(
+    app: &App,
+    name: String,
+    error: Option<String>,
+    code_step: bool,
+    done: Option<&'static str>,
+) -> Response {
+    let typed = Typed {
+        name,
+        directory: String::new(),
+    };
+    portal_login_page_with(app, typed, error, code_step, done, None).await
+}
+
+/// [`portal_login_form_with`], with the Continue button for a Cloudflare
+/// Access identity linked to a VPN user, or a note for one linked to none,
+/// when `access` names one.
+async fn portal_login_page_with(
+    app: &App,
+    typed: Typed,
+    error: Option<String>,
+    code_step: bool,
+    done: Option<&'static str>,
+    access: Option<&access_gate::Seen>,
+) -> Response {
+    let Typed { name, directory } = typed;
+    let (access_continue, access_unlinked) = match access {
+        Some(access_gate::Seen {
+            linked: Some(user), ..
+        }) => (Some(user.clone()), None),
+        Some(access_gate::Seen {
+            linked: None,
+            email,
+            ..
+        }) => (
+            None,
+            Some(match email {
+                Some(email) => email.clone(),
+                None => String::new(),
+            }),
+        ),
+        None => (None, None),
+    };
+    let (providers, directories, password_form) = match portal_call(
+        app,
+        PortalRequest::SignInProviders,
+    )
+    .await
+    {
+        Ok(PortalResponse::SignInProviders {
+            providers,
+            directories,
+            password_form,
+        }) => (providers, directories, password_form),
+        Ok(other) => {
+            return failure(&format!(
+                "the helper replied to a request for the portal's sign-in providers with {other:?}"
+            ));
+        }
+        Err(error) => return failure(&error),
+    };
     html(&PortalLoginPage {
         title: "Sign in - OpenConnect VPN",
         page: app.links(),
@@ -8995,22 +12483,132 @@ fn portal_login_form(app: &App, name: String, error: Option<String>, code_step: 
         code_step,
         passkeys: app.portal_passkeys,
         passkey_icon: icons::FINGERPRINT,
+        demo: DEMO_SIGN_IN.get().map(|demo| demo.vpn_user),
+        providers,
+        directories,
+        directory,
+        password_form,
+        done,
+        access_continue,
+        access_unlinked,
     })
 }
 
-async fn portal_login_page(State(app): State<App>, headers: HeaderMap) -> Response {
+/// The portal's sign-in page; a signed-in user goes home, unless an app's
+/// sign-in in progress asks them to sign in again. A browser that comes
+/// through Cloudflare Access with an identity linked to a VPN user is signed
+/// in at once, unless it has signed in here before in this browser session
+/// or an app asks for a new sign-in; then the page offers a Continue button.
+async fn portal_login_page(
+    State(app): State<App>,
+    Extension(Peer(address)): Extension<Peer>,
+    Extension(access_gate::AccessSeen(seen)): Extension<access_gate::AccessSeen>,
+    headers: HeaderMap,
+) -> Response {
+    let landing = match oidc_endpoints::landing(&headers) {
+        Ok(landing) => landing,
+        Err(error) => return bad_request(&error),
+    };
+    let again = landing == oidc_endpoints::RESUME_PATH;
     match portal_who(&app, &headers).await {
-        Ok(Some(_signed_in)) => see_other("/", &[]),
-        Ok(None) => portal_login_form(&app, String::new(), None, false),
+        Ok(Some(_signed_in)) if !again => see_other("/", &[]),
+        Ok(Some(_) | None) => match seen {
+            None => portal_login_form(&app, String::new(), None, false).await,
+            Some(seen) => match access_gate::marked(&headers, crate::protocol::AccessPlace::Portal)
+            {
+                Ok(false) if seen.linked.is_some() && !again => {
+                    portal_access_sign_in(&app, &seen.token, address, landing, true).await
+                }
+                Ok(_marked) => {
+                    let typed = Typed::default();
+                    portal_login_page_with(&app, typed, None, false, None, Some(&seen)).await
+                }
+                Err(error) => bad_request(&error),
+            },
+        },
+        Err(error) => failure(&error),
+    }
+}
+
+/// Signs in to the portal through Cloudflare Access from the sign-in page's
+/// Continue button.
+async fn portal_login_access(
+    State(app): State<App>,
+    Extension(Peer(address)): Extension<Peer>,
+    Extension(access_gate::AccessSeen(seen)): Extension<access_gate::AccessSeen>,
+    headers: HeaderMap,
+) -> Response {
+    let landing = match oidc_endpoints::landing(&headers) {
+        Ok(landing) => landing,
+        Err(error) => return bad_request(&error),
+    };
+    match seen {
+        Some(seen) if seen.linked.is_some() => {
+            portal_access_sign_in(&app, &seen.token, address, landing, false).await
+        }
+        Some(_) | None => {
+            portal_login_form(
+                &app,
+                String::new(),
+                Some("No linked Cloudflare Access identity came with this request.".to_owned()),
+                false,
+            )
+            .await
+        }
+    }
+}
+
+/// Signs in the VPN user linked to the Cloudflare Access `token`, then sends
+/// the browser to `landing`. On the sign-in page's first view, `continuing`,
+/// the reply is a page that goes on from the portal's own origin, so the
+/// browser sends the new session cookie even after arriving from another
+/// site.
+async fn portal_access_sign_in(
+    app: &App,
+    token: &str,
+    address: std::net::IpAddr,
+    landing: &'static str,
+    continuing: bool,
+) -> Response {
+    let reply = portal_call(
+        app,
+        PortalRequest::AccessSignIn {
+            token: token.to_owned(),
+            purpose: crate::protocol::ProviderPurpose::SignIn,
+            from: address.to_string(),
+        },
+    )
+    .await;
+    let refused = |message: String| portal_login_form(app, String::new(), Some(message), false);
+    match reply {
+        Ok(PortalResponse::SignedIn { session, .. }) => match continuing {
+            false => portal_signed_in(&session, landing),
+            true => match cookie_header(PORTAL_COOKIE, &session) {
+                Ok(cookie) => identity_pages::continue_page_titled(
+                    app,
+                    "Signing in - OpenConnect VPN",
+                    "Signed in",
+                    landing,
+                    "Continue to the portal",
+                    &[cookie, cleared(PORTAL_PENDING_COOKIE)],
+                ),
+                Err(error) => failure(&error),
+            },
+        },
+        Ok(PortalResponse::ProviderRefused { message }) => refused(message).await,
+        Ok(PortalResponse::Locked { retry_after }) => refused(locked(retry_after)).await,
+        Ok(other) => failure(&format!(
+            "the helper replied to a portal Cloudflare Access sign-in with {other:?}"
+        )),
         Err(error) => failure(&error),
     }
 }
 
 /// Sets the portal session cookie, ends any waiting sign-in, and sends the
-/// user to the home page.
-fn portal_signed_in(session: &str) -> Response {
+/// user to `landing`: home, or back to an app's sign-in in progress.
+fn portal_signed_in(session: &str, landing: &'static str) -> Response {
     match cookie_header(PORTAL_COOKIE, session) {
-        Ok(cookie) => see_other("/", &[cookie, cleared(PORTAL_PENDING_COOKIE)]),
+        Ok(cookie) => see_other(landing, &[cookie, cleared(PORTAL_PENDING_COOKIE)]),
         Err(error) => failure(&error),
     }
 }
@@ -9018,22 +12616,51 @@ fn portal_signed_in(session: &str) -> Response {
 async fn portal_login(
     State(app): State<App>,
     Extension(Peer(address)): Extension<Peer>,
+    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let LoginForm { name, password } = form;
-    let answer = portal_call(
-        &app,
-        PortalRequest::Login {
+    let landing = match oidc_endpoints::landing(&headers) {
+        Ok(landing) => landing,
+        Err(error) => return bad_request(&error),
+    };
+    let LoginForm {
+        name,
+        password,
+        directory,
+    } = form;
+    let request = match directory.is_empty() {
+        true => PortalRequest::Login {
             name: name.clone(),
             password,
             code: None,
             from: address.to_string(),
         },
-    )
-    .await;
-    let refused = |message: String| portal_login_form(&app, name.clone(), Some(message), false);
-    match answer {
-        Ok(PortalResponse::SignedIn { session, .. }) => portal_signed_in(&session),
+        false => PortalRequest::DirectorySignIn {
+            directory: directory.clone(),
+            name: name.clone(),
+            password,
+            from: address.to_string(),
+            purpose: crate::protocol::ProviderPurpose::SignIn,
+        },
+    };
+    let reply = portal_call(&app, request).await;
+    let refused = |message: String| {
+        let typed = Typed {
+            name: name.clone(),
+            directory: directory.clone(),
+        };
+        portal_login_page_with(&app, typed, Some(message), false, None, None)
+    };
+    match reply {
+        Ok(PortalResponse::SignedIn {
+            session, created, ..
+        }) => {
+            let next = match (landing == oidc_endpoints::RESUME_PATH, created) {
+                (false, true) => "/connect?done=created",
+                (true, _) | (false, false) => landing,
+            };
+            portal_signed_in(&session, next)
+        }
         Ok(PortalResponse::CodeRequired { pending }) => {
             match cookie_header(PORTAL_PENDING_COOKIE, &pending) {
                 Ok(cookie) => see_other("/code", &[cookie]),
@@ -9041,10 +12668,11 @@ async fn portal_login(
             }
         }
         Ok(PortalResponse::Denied) => {
-            refused("That user name and password did not sign in.".to_owned())
+            refused("That user name and password did not sign in.".to_owned()).await
         }
-        Ok(PortalResponse::Locked { retry_after }) => refused(locked(retry_after)),
-        Ok(PortalResponse::Invalid { message }) => refused(sentence(&message)),
+        Ok(PortalResponse::Locked { retry_after }) => refused(locked(retry_after)).await,
+        Ok(PortalResponse::Invalid { message }) => refused(sentence(&message)).await,
+        Ok(PortalResponse::ProviderRefused { message }) => refused(message).await,
         Ok(other) => failure(&format!(
             "the helper replied to a portal sign-in with {other:?}"
         )),
@@ -9054,7 +12682,7 @@ async fn portal_login(
 
 async fn portal_code_page(State(app): State<App>, headers: HeaderMap) -> Response {
     match cookie(&headers, PORTAL_PENDING_COOKIE) {
-        Ok(Some(_pending)) => portal_login_form(&app, String::new(), None, true),
+        Ok(Some(_pending)) => portal_login_form(&app, String::new(), None, true).await,
         Ok(None) => see_other("/login", &[]),
         Err(error) => bad_request(&error),
     }
@@ -9072,7 +12700,7 @@ async fn portal_code(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::Code {
             pending,
@@ -9080,20 +12708,24 @@ async fn portal_code(
         },
     )
     .await;
-    let restart = |message: String| {
-        let mut response = portal_login_form(&app, String::new(), Some(message), false);
+    let app = &app;
+    let restart = |message: String| async move {
+        let mut response = portal_login_form(app, String::new(), Some(message), false).await;
         response
             .headers_mut()
             .append(header::SET_COOKIE, cleared(PORTAL_PENDING_COOKIE));
         response
     };
-    match answer {
-        Ok(PortalResponse::SignedIn { session, .. }) => portal_signed_in(&session),
+    match reply {
+        Ok(PortalResponse::SignedIn { session, .. }) => match oidc_endpoints::landing(&headers) {
+            Ok(landing) => portal_signed_in(&session, landing),
+            Err(error) => bad_request(&error),
+        },
         Ok(PortalResponse::Denied) => {
-            restart("That code did not sign in. Sign in again with your password.".to_owned())
+            restart("That code did not sign in. Sign in again with your password.".to_owned()).await
         }
-        Ok(PortalResponse::Locked { retry_after }) => restart(locked(retry_after)),
-        Ok(PortalResponse::Invalid { message }) => restart(sentence(&message)),
+        Ok(PortalResponse::Locked { retry_after }) => restart(locked(retry_after)).await,
+        Ok(PortalResponse::Invalid { message }) => restart(sentence(&message)).await,
         Ok(other) => failure(&format!(
             "the helper replied to a portal code with {other:?}"
         )),
@@ -9101,9 +12733,246 @@ async fn portal_code(
     }
 }
 
-/// The portal's home page: the connection details and client setup, or for
-/// a session that may only set up a key, the page that sets one up.
+#[derive(Template)]
+#[template(path = "portal_apps.html")]
+struct PortalAppsPage {
+    title: &'static str,
+    page: PageLinks,
+    bar: PortalBar,
+    /// The view the page lays the apps out in, and those its switch offers;
+    /// the switch shows only when it offers more than one.
+    view: crate::applook::View,
+    views: Vec<crate::applook::View>,
+    csrf: String,
+    /// The web apps, terminals and desktops, each kind a section with its
+    /// pinned apps first; a kind with nothing to open is left out.
+    sections: Vec<AppSection>,
+    /// The words the search box narrows the apps to, how many apps there
+    /// are and how many contain every word.
+    q: String,
+    total: usize,
+    matching: usize,
+    /// The apps the user opened last, newest first, for the Recent row,
+    /// which the page hides while the search box contains words.
+    recent: Vec<AppTile>,
+}
+
+/// How many apps the Apps page's Recent row shows.
+const RECENT_APPS: usize = 6;
+
+/// One kind of app on the Apps page, in the views that keep the kinds apart.
+struct AppSection {
+    title: &'static str,
+    icon: &'static str,
+    tiles: Vec<AppTile>,
+    /// Whether any of its apps contains every word of the search.
+    shown: bool,
+}
+
+/// The search the Apps page's box submits.
+#[derive(Deserialize, Default)]
+struct AppSearch {
+    #[serde(default)]
+    q: String,
+}
+
+/// What an app's icon shows on the Apps page.
+#[derive(Clone)]
+enum TileIcon {
+    /// SVG path data, of the app's kind or a built-in icon.
+    Glyph(&'static str),
+    /// The address of an image an admin uploaded.
+    Image(String),
+}
+
+/// One app as the Apps page shows it, in whichever view.
+#[derive(Clone)]
+struct AppTile {
+    title: String,
+    /// Its kind and name, such as `web/wiki`, as its pin names it.
+    key: String,
+    pinned: bool,
+    /// Its title and description in lower case, which the search matches,
+    /// and whether it contains every word of the search.
+    search: String,
+    shown: bool,
+    /// When the user last opened it, in Unix seconds.
+    last: Option<u64>,
+    /// Where following it opens the app.
+    href: String,
+    kind: crate::applook::Kind,
+    description: String,
+    icon: TileIcon,
+    /// The accent's class, such as `accent-teal`; empty for none.
+    accent: String,
+    /// The preview image's address, for the Panels view.
+    preview: Option<String>,
+    /// The address or host it opens, for the Details view.
+    place: String,
+    opened: Option<Stamp>,
+}
+
+/// `app` of the kind `kind`, which its pin and the user's notes call
+/// `noted` (`web`, `ssh`, `vnc` or `rdp`), opened at `href`, as the Apps
+/// page shows it.
+fn app_tile(
+    kind: crate::applook::Kind,
+    noted: &str,
+    href: String,
+    app: crate::protocol::PortalApp,
+) -> AppTile {
+    use crate::applook::Icon;
+    let icon = match &app.look.icon {
+        Icon::Kind => TileIcon::Glyph(kind.icon()),
+        Icon::Builtin(name) => TileIcon::Glyph(match crate::applook::builtin_icon(name) {
+            Some(builtin) => builtin.path,
+            None => kind.icon(),
+        }),
+        Icon::Image(file) => TileIcon::Image(format!("/app-images/{file}")),
+    };
+    AppTile {
+        key: format!("{noted}/{}", app.name),
+        pinned: app.pinned,
+        search: format!("{} {}", app.title, app.look.description).to_lowercase(),
+        shown: true,
+        last: app.opened,
+        title: app.title,
+        href,
+        kind,
+        description: app.look.description,
+        icon,
+        accent: match app.look.accent {
+            Some(accent) => format!("accent-{}", accent.name()),
+            None => String::new(),
+        },
+        preview: app.look.preview.map(|file| format!("/app-images/{file}")),
+        place: app.place,
+        opened: app.opened.map(stamp),
+    }
+}
+
+/// The section of the Apps page for `tiles`, its pinned apps first and the
+/// rest in their order, each marked shown when its title or description
+/// contains every one of `words`, which are in lower case.
+fn arranged(
+    title: &'static str,
+    icon: &'static str,
+    mut tiles: Vec<AppTile>,
+    words: &[String],
+) -> AppSection {
+    tiles.sort_by_key(|tile| !tile.pinned);
+    for tile in &mut tiles {
+        tile.shown = words.iter().all(|word| tile.search.contains(word.as_str()));
+    }
+    let shown = tiles.iter().any(|tile| tile.shown);
+    AppSection {
+        title,
+        icon,
+        tiles,
+        shown,
+    }
+}
+
+/// The portal's first page: the Apps tab, with what the user may open, or
+/// the Connect page for a user with nothing to open.
 async fn portal_home(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(search): Query<AppSearch>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return bad_request(&error),
+    };
+    match portal_call(&app, PortalRequest::Apps { session }).await {
+        Ok(PortalResponse::Apps {
+            user,
+            csrf,
+            apps,
+            ssh_hosts,
+            vnc_desktops,
+            rdp_desktops,
+            remote_apps,
+            view,
+            views,
+        }) => {
+            use crate::applook::Kind;
+            let others: [&[crate::protocol::PortalApp]; 4] =
+                [&ssh_hosts, &vnc_desktops, &rdp_desktops, &remote_apps];
+            if !anything_to_open(&app, &apps, &others) {
+                return see_other("/connect", &[]);
+            }
+            let web: Vec<AppTile> = match &app.apps_origin {
+                Some(origin) => apps
+                    .into_iter()
+                    .map(|one| {
+                        let href = format!("{origin}/apps/{}/", one.name);
+                        app_tile(Kind::Web, "web", href, one)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let terminals: Vec<AppTile> = ssh_hosts
+                .into_iter()
+                .map(|one| app_tile(Kind::Terminal, "ssh", format!("/ssh/{}/", one.name), one))
+                .collect();
+            let desktops: Vec<AppTile> =
+                vnc_desktops
+                    .into_iter()
+                    .map(|one| app_tile(Kind::Desktop, "vnc", format!("/vnc/{}/", one.name), one))
+                    .chain(rdp_desktops.into_iter().map(|one| {
+                        app_tile(Kind::Desktop, "rdp", format!("/rdp/{}/", one.name), one)
+                    }))
+                    .collect();
+            let remote: Vec<AppTile> = remote_apps
+                .into_iter()
+                .map(|one| app_tile(Kind::RemoteApp, "rdp", format!("/rdp/{}/", one.name), one))
+                .collect();
+            let words: Vec<String> = search.q.split_whitespace().map(str::to_lowercase).collect();
+            let sections: Vec<AppSection> = [
+                ("Web apps", icons::APP_WINDOW, web),
+                ("Remote apps", icons::APP_WINDOW, remote),
+                ("Terminals", icons::TERMINAL_WINDOW, terminals),
+                ("Desktops", icons::MONITOR, desktops),
+            ]
+            .into_iter()
+            .filter(|(_, _, tiles)| !tiles.is_empty())
+            .map(|(title, icon, tiles)| arranged(title, icon, tiles, &words))
+            .collect();
+            let all = sections.iter().flat_map(|section| section.tiles.iter());
+            let total = all.clone().count();
+            let matching = all.clone().filter(|tile| tile.shown).count();
+            let mut recent: Vec<AppTile> =
+                all.filter(|tile| tile.last.is_some()).cloned().collect();
+            recent.sort_by_key(|tile| std::cmp::Reverse(tile.last));
+            recent.truncate(RECENT_APPS);
+            html(&PortalAppsPage {
+                title: "Apps - OpenConnect VPN",
+                page: app.links(),
+                bar: portal_bar(&app, user, "/", true, csrf.clone()),
+                view,
+                views,
+                csrf,
+                sections,
+                q: search.q.trim().to_owned(),
+                total,
+                matching,
+                recent,
+            })
+        }
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(other) => failure(&format!(
+            "the helper replied to the portal's apps with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// The portal's Connect page: the connection details and client setup, or
+/// for a session that may only set up a key or the password, the page that
+/// sets it up.
+async fn portal_connect(
     State(app): State<App>,
     headers: HeaderMap,
     Query(query): Query<DoneQuery>,
@@ -9140,6 +13009,14 @@ async fn portal_home(
             kit: Some(kit),
             needs_key,
             usage,
+            key_file,
+            provider,
+            vpn_password,
+            apps,
+            ssh_hosts,
+            vnc_desktops,
+            rdp_desktops,
+            remote_apps,
             ..
         }) => {
             let usage = usage.map(|usage| *usage);
@@ -9160,25 +13037,41 @@ async fn portal_home(
                      under Account.",
                 )),
                 (Some("password"), false) => Some(Notice::done("Your password is set.")),
+                (Some("created"), _) => Some(Notice::done(
+                    "Your VPN account is ready. Choose how you sign in to the VPN below.",
+                )),
+                (Some("vpn_password"), _) => Some(Notice::done("Your VPN password is set.")),
                 (Some(_) | None, _) => None,
             };
             let (groups_label, groups) = groups_of(&kit);
+            let apps_tab = anything_to_open(
+                &app,
+                &apps,
+                &[&ssh_hosts, &vnc_desktops, &rdp_desktops, &remote_apps],
+            );
             html(&PortalHomePage {
                 title: "Connect - OpenConnect VPN",
                 page: app.links(),
-                bar: portal_bar(&app, user, "/", csrf.clone()),
+                bar: portal_bar(&app, user, "/connect", apps_tab, csrf.clone()),
                 icons: kit_icons(),
                 notice,
                 csrf,
                 needs_key,
                 address: kit.address.clone(),
-                pin: kit.pin.clone(),
+                pins: kit.pins(),
                 codes: kit.codes,
                 groups_label,
                 groups,
-                setup: setup_of(&kit, "your"),
+                setup: setup_of(
+                    &kit,
+                    "your",
+                    ProfileSource::Download("/connect/profile".to_owned()),
+                ),
                 usage,
                 used_up,
+                new_key_file: new_key_file_card(key_file),
+                provider,
+                vpn_password,
             })
         }
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
@@ -9237,6 +13130,7 @@ struct KeyForm {
 /// replacement goes back to the account page with the reason.
 async fn portal_key_begin(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     headers: HeaderMap,
     Form(form): Form<KeyForm>,
 ) -> Response {
@@ -9246,7 +13140,7 @@ async fn portal_key_begin(
         Err(error) => return failure(&error),
     };
     let replacing = form.old_code.is_some();
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::KeyBegin {
             session: who.session.clone(),
@@ -9255,7 +13149,7 @@ async fn portal_key_begin(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::Key { authenticator, .. }) => portal_key_view(
             &app,
             form.csrf,
@@ -9265,9 +13159,15 @@ async fn portal_key_begin(
             false,
         ),
         Ok(PortalResponse::Denied) => see_other("/login", &[]),
-        Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after),
+        Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after).await,
         Ok(PortalResponse::Invalid { message }) if replacing => {
-            portal_account_page(&app, who.session, Some(Notice::refused(sentence(&message)))).await
+            portal_account_page(
+                &app,
+                who.session,
+                Some(Notice::refused(sentence(&message))),
+                &access,
+            )
+            .await
         }
         Ok(PortalResponse::Invalid { message }) => portal_key_view(
             &app,
@@ -9294,7 +13194,7 @@ async fn portal_key_confirm(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
     };
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::KeyConfirm {
             session: who.session,
@@ -9303,9 +13203,9 @@ async fn portal_key_confirm(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::Done) => match who.scope {
-            PortalScope::EnrollKey | PortalScope::Setup => see_other("/?done=key", &[]),
+            PortalScope::EnrollKey | PortalScope::Setup => see_other("/connect?done=key", &[]),
             PortalScope::Full => see_other("/account?done=key", &[]),
         },
         Ok(PortalResponse::Key { authenticator, .. }) => portal_key_view(
@@ -9349,6 +13249,8 @@ struct PortalSetupPage {
     token: Option<String>,
     /// The session's CSRF token, on the page that sets the password.
     csrf: Option<String>,
+    /// Where the password form posts.
+    action: &'static str,
     min_length: usize,
     /// What the page says below its form; empty for nothing.
     foot: &'static str,
@@ -9371,10 +13273,18 @@ enum SetupStep {
         csrf: String,
         needs_key: bool,
     },
+    /// A user who signed in through a provider sets their VPN password.
+    VpnPassword { user: String, csrf: String },
 }
 
 /// The setup visit's page at `step`, with `error` above its form.
 fn portal_setup_view(app: &App, step: SetupStep, error: Option<String>) -> Response {
+    let action = match step {
+        SetupStep::VpnPassword { .. } => "/vpn-password",
+        SetupStep::Continue { .. } | SetupStep::Gone | SetupStep::Password { .. } => {
+            "/setup/password"
+        }
+    };
     let (heading, intro, token, csrf, foot) = match step {
         SetupStep::Continue {
             token,
@@ -9416,6 +13326,15 @@ fn portal_setup_view(app: &App, step: SetupStep, error: Option<String>) -> Respo
                 ""
             },
         ),
+        SetupStep::VpnPassword { user, csrf } => (
+            "Choose your VPN password",
+            format!(
+                "Your user name is {user}. The VPN asks for this password each time you connect."
+            ),
+            None,
+            Some(csrf),
+            "",
+        ),
     };
     html(&PortalSetupPage {
         title: "Set up - OpenConnect VPN",
@@ -9426,6 +13345,7 @@ fn portal_setup_view(app: &App, step: SetupStep, error: Option<String>) -> Respo
         warning: icons::WARNING,
         token,
         csrf,
+        action,
         min_length: app.min_password_length,
         foot,
     })
@@ -9435,14 +13355,14 @@ fn portal_setup_view(app: &App, step: SetupStep, error: Option<String>) -> Respo
 /// button that uses it, or that it does not work. Opening the page uses
 /// nothing, so a mail scanner that follows the link leaves it working.
 async fn portal_setup_page(State(app): State<App>, Path(token): Path<String>) -> Response {
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::SetupLink {
             token: token.clone(),
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::SetupLink { user, expires }) => portal_setup_view(
             &app,
             SetupStep::Continue {
@@ -9472,7 +13392,7 @@ async fn portal_setup_begin(
     Extension(Peer(address)): Extension<Peer>,
     Form(form): Form<SetupForm>,
 ) -> Response {
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::SetupBegin {
             token: form.token,
@@ -9480,10 +13400,10 @@ async fn portal_setup_begin(
         },
     )
     .await;
-    match answer {
-        Ok(PortalResponse::SignedIn { session, .. }) => portal_signed_in(&session),
+    match reply {
+        Ok(PortalResponse::SignedIn { session, .. }) => portal_signed_in(&session, "/"),
         Ok(PortalResponse::Denied) => portal_setup_view(&app, SetupStep::Gone, None),
-        Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after),
+        Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after).await,
         Ok(other) => failure(&format!(
             "the helper replied to the use of a setup link with {other:?}"
         )),
@@ -9515,7 +13435,7 @@ async fn portal_setup_password(
         let different = "The two passwords are different.".to_owned();
         return portal_setup_again(&app, session, different).await;
     }
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::SetupPassword {
             session: session.clone(),
@@ -9524,8 +13444,8 @@ async fn portal_setup_password(
         },
     )
     .await;
-    match answer {
-        Ok(PortalResponse::Done) => see_other("/?done=password", &[]),
+    match reply {
+        Ok(PortalResponse::Done) => see_other("/connect?done=password", &[]),
         Ok(PortalResponse::Invalid { message }) => {
             portal_setup_again(&app, session, sentence(&message)).await
         }
@@ -9566,8 +13486,9 @@ async fn portal_setup_again(app: &App, session: String, error: String) -> Respon
 
 /// The sign-in page after a wrong proof locked the user out, which ended
 /// their portal sessions.
-fn portal_locked_out(app: &App, retry_after: u64) -> Response {
-    let mut response = portal_login_form(app, String::new(), Some(locked(retry_after)), false);
+async fn portal_locked_out(app: &App, retry_after: u64) -> Response {
+    let mut response =
+        portal_login_form(app, String::new(), Some(locked(retry_after)), false).await;
     response
         .headers_mut()
         .append(header::SET_COOKIE, cleared(PORTAL_COOKIE));
@@ -9575,13 +13496,28 @@ fn portal_locked_out(app: &App, retry_after: u64) -> Response {
 }
 
 /// The account page of the portal session `session`, with `notice` above
-/// it. A session that may only set up a key goes to that page instead.
-async fn portal_account_page(app: &App, session: String, notice: Option<Notice>) -> Response {
+/// it. A session that may only set up a key goes to that page instead. It
+/// offers to link the Cloudflare Access identity that came with the request
+/// when that identity is linked to no VPN user.
+async fn portal_account_page(
+    app: &App,
+    session: String,
+    notice: Option<Notice>,
+    access: &access_gate::AccessSeen,
+) -> Response {
+    let access_link = access.unlinked_email();
     let now = match clock::now() {
         Ok(now) => now,
         Err(error) => return failure(&error),
     };
-    match portal_call(app, PortalRequest::Account { session }).await {
+    match portal_call(
+        app,
+        PortalRequest::Account {
+            session: session.clone(),
+        },
+    )
+    .await
+    {
         Ok(PortalResponse::Account {
             user,
             csrf,
@@ -9592,7 +13528,16 @@ async fn portal_account_page(app: &App, session: String, notice: Option<Notice>)
             this_session,
             passkeys,
             passkeys_unavailable,
+            provider,
+            linked,
+            link_options,
+            link_directories,
         }) => {
+            let options = identity_pages::Options {
+                providers: link_options,
+                directories: link_directories,
+            };
+            let linked = identity_pages::linked_rows(&linked, &options);
             let rows = sessions
                 .iter()
                 .map(|vpn| {
@@ -9610,7 +13555,13 @@ async fn portal_account_page(app: &App, session: String, notice: Option<Notice>)
             html(&PortalAccountPage {
                 title: "Account - OpenConnect VPN",
                 page: app.links(),
-                bar: portal_bar(app, user, "/account", csrf.clone()),
+                bar: portal_bar(
+                    app,
+                    user,
+                    "/account",
+                    portal_has_apps(app, &session).await,
+                    csrf.clone(),
+                ),
                 notice,
                 csrf,
                 recent,
@@ -9629,6 +13580,11 @@ async fn portal_account_page(app: &App, session: String, notice: Option<Notice>)
                 plugs_icon: icons::PLUGS,
                 passkey_icon: icons::FINGERPRINT,
                 warning: icons::WARNING,
+                provider,
+                linked,
+                link_options: options.providers,
+                link_directories: options.directories,
+                access_link,
             })
         }
         Ok(PortalResponse::Invalid { .. }) => see_other("/", &[]),
@@ -9642,6 +13598,7 @@ async fn portal_account_page(app: &App, session: String, notice: Option<Notice>)
 
 async fn portal_account(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     headers: HeaderMap,
     Query(query): Query<DoneQuery>,
 ) -> Response {
@@ -9662,9 +13619,14 @@ async fn portal_account(
         Some("passkey-removed") => Some(Notice::done(
             "Removed the passkey and signed out your other portal sessions.",
         )),
+        Some("linked") => Some(Notice::done(
+            "Linked. Its button on the sign-in page signs you in.",
+        )),
+        Some("already_linked") => Some(Notice::done("That account was already linked.")),
+        Some("unlinked") => Some(Notice::done("Unlinked the account.")),
         Some(_) | None => None,
     };
-    portal_account_page(&app, session, notice).await
+    portal_account_page(&app, session, notice, &access).await
 }
 
 /// What the portal page's script shows when the user's session is gone.
@@ -9687,7 +13649,7 @@ async fn portal_passkey_begin(
     Extension(Peer(address)): Extension<Peer>,
     Form(form): Form<PortalPasskeyStartForm>,
 ) -> Response {
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::PasskeyBegin {
             name: form.name,
@@ -9695,7 +13657,7 @@ async fn portal_passkey_begin(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::PasskeyOptions {
             options,
             pending: Some(pending),
@@ -9728,7 +13690,7 @@ async fn portal_passkey_sign_in(
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, PORTAL_PASSKEY_AGAIN, &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::PasskeySignIn {
             pending,
@@ -9736,11 +13698,15 @@ async fn portal_passkey_sign_in(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::SignedIn { session, .. }) => {
+            let landing = match oidc_endpoints::landing(&headers) {
+                Ok(landing) => landing,
+                Err(error) => return bad_request(&error),
+            };
             match cookie_header(PORTAL_COOKIE, &session) {
                 Ok(cookie) => json_next(
-                    "/",
+                    landing,
                     &[
                         cookie,
                         cleared(PORTAL_PASSKEY_COOKIE),
@@ -9779,7 +13745,7 @@ async fn portal_passkey_add_begin(
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, PORTAL_SESSION_ENDED, &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::PasskeyAddBegin {
             session,
@@ -9788,7 +13754,7 @@ async fn portal_passkey_add_begin(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::PasskeyOptions {
             options,
             pending: None,
@@ -9818,7 +13784,7 @@ async fn portal_passkey_add(
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, PORTAL_SESSION_ENDED, &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::PasskeyAdd {
             session,
@@ -9827,7 +13793,7 @@ async fn portal_passkey_add(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::Done) => json_next("/account?done=passkey-added", &[]),
         Ok(PortalResponse::Denied) => {
             json_error(StatusCode::UNAUTHORIZED, PORTAL_SESSION_ENDED, &[])
@@ -9846,6 +13812,7 @@ async fn portal_passkey_add(
 /// page.
 async fn portal_passkey_remove(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     headers: HeaderMap,
     Form(form): Form<PasskeyNameForm>,
 ) -> Response {
@@ -9854,7 +13821,7 @@ async fn portal_passkey_remove(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::PasskeyRemove {
             session: session.clone(),
@@ -9863,12 +13830,12 @@ async fn portal_passkey_remove(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::Done) => see_other("/account?done=passkey-removed", &[]),
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
         Ok(PortalResponse::Invalid { message }) => {
             let notice = Some(Notice::refused(sentence(&message)));
-            portal_account_page(&app, session, notice).await
+            portal_account_page(&app, session, notice, &access).await
         }
         Ok(other) => failure(&format!(
             "the helper replied to removing a portal passkey with {other:?}"
@@ -9880,6 +13847,8 @@ async fn portal_passkey_remove(
 #[derive(Deserialize)]
 struct PortalPasswordForm {
     csrf: String,
+    /// Empty after a sign-in through a provider, which needs none.
+    #[serde(default)]
     current: String,
     new: String,
     repeat: String,
@@ -9887,6 +13856,7 @@ struct PortalPasswordForm {
 
 async fn portal_change_password(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     headers: HeaderMap,
     Form(form): Form<PortalPasswordForm>,
 ) -> Response {
@@ -9897,9 +13867,9 @@ async fn portal_change_password(
     };
     if form.new != form.repeat {
         let different = Notice::refused("The two new passwords are different.".to_owned());
-        return portal_account_page(&app, session, Some(different)).await;
+        return portal_account_page(&app, session, Some(different), &access).await;
     }
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::ChangePassword {
             session: session.clone(),
@@ -9909,12 +13879,18 @@ async fn portal_change_password(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::Done) => see_other("/account?done=password", &[]),
         Ok(PortalResponse::Invalid { message }) => {
-            portal_account_page(&app, session, Some(Notice::refused(sentence(&message)))).await
+            portal_account_page(
+                &app,
+                session,
+                Some(Notice::refused(sentence(&message))),
+                &access,
+            )
+            .await
         }
-        Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after),
+        Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after).await,
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
         Ok(other) => failure(&format!(
             "the helper replied to a portal password change with {other:?}"
@@ -9925,6 +13901,7 @@ async fn portal_change_password(
 
 async fn portal_end_session(
     State(app): State<App>,
+    Extension(access): Extension<access_gate::AccessSeen>,
     headers: HeaderMap,
     Form(form): Form<EndForm>,
 ) -> Response {
@@ -9933,7 +13910,7 @@ async fn portal_end_session(
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return bad_request(&error),
     };
-    let answer = portal_call(
+    let reply = portal_call(
         &app,
         PortalRequest::EndSession {
             session: session.clone(),
@@ -9942,16 +13919,55 @@ async fn portal_end_session(
         },
     )
     .await;
-    match answer {
+    match reply {
         Ok(PortalResponse::Done) => see_other("/account?done=ended", &[]),
         Ok(PortalResponse::Invalid { message }) => {
-            portal_account_page(&app, session, Some(Notice::refused(sentence(&message)))).await
+            portal_account_page(
+                &app,
+                session,
+                Some(Notice::refused(sentence(&message))),
+                &access,
+            )
+            .await
         }
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
         Ok(other) => failure(&format!(
             "the helper replied to a portal disconnect with {other:?}"
         )),
         Err(error) => failure(&error),
+    }
+}
+
+/// Lets go of what this process keeps for a portal session that is ending:
+/// its app sign-ins and accepted desktop certificates here, and its
+/// terminals and remote desktops through every worker's follower.
+fn forget_portal_session(session: &str) {
+    apps_proxy::forget(session);
+    rdp_gateway::forget(session);
+    let signed_out = crate::fanout::Item::SignedOut(crate::secret::digest(session));
+    if let Err(error) = crate::fanout::publish(signed_out) {
+        crate::console::log_warn!(
+            "web",
+            "a signed-out session's terminals end at their next check: {error}"
+        );
+    }
+}
+
+/// What this worker does with an item another worker, or this one, told
+/// every worker: ends its terminals and remote desktops of a signed-out
+/// portal session, or passes an RDP page's input report to its viewers.
+/// The metrics port is the web process's own to follow.
+pub fn act_on(item: crate::fanout::Item) {
+    match item {
+        crate::fanout::Item::SignedOut(digest) => {
+            ssh_terminal::end_here(&digest);
+            vnc_viewer::end_here(&digest);
+            rdp_gateway::end_here(&digest);
+        }
+        crate::fanout::Item::RdpActive(digest, desktop) => {
+            rdp_gateway::active_here(&digest, &desktop);
+        }
+        crate::fanout::Item::MetricsMoved => {}
     }
 }
 
@@ -9962,6 +13978,7 @@ async fn portal_logout(
 ) -> Response {
     match cookie(&headers, PORTAL_COOKIE) {
         Ok(Some(session)) => {
+            forget_portal_session(&session);
             let request = PortalRequest::Logout {
                 session,
                 csrf: form.csrf,
@@ -10007,6 +14024,61 @@ async fn not_found() -> Response {
     plain(StatusCode::NOT_FOUND, "There is no page at this address.")
 }
 
+/// How long a poll's session may go unrefreshed before a poll has the
+/// helper restart its idle timer, in seconds.
+const TOUCH_EVERY: u64 = 60;
+
+/// What a poll's session comes to in the views the helper publishes.
+enum Polled {
+    /// A session that may see the dashboard, by its admin's name.
+    Admin { name: String },
+    /// No session, or one that ended or expired, as the helper would answer.
+    Refused,
+    /// No views, nothing in them for the session, or a session that must
+    /// first replace its password or set up a second factor: the helper
+    /// decides.
+    Ask,
+}
+
+/// Checks a poll's session in the views the helper publishes, and has the
+/// helper restart its idle timer, without waiting for it, when it last did
+/// a minute or more ago.
+fn poll_session(app: &App, headers: &HeaderMap) -> Result<Polled, String> {
+    let Some(views) = &app.views else {
+        return Ok(Polled::Ask);
+    };
+    let Some(token) = cookie(headers, SESSION_COOKIE)? else {
+        return Ok(Polled::Refused);
+    };
+    let slot = match views.session(&crate::secret::digest(&token))? {
+        crate::views::Found::Live(slot) => slot,
+        crate::views::Found::Gone => return Ok(Polled::Refused),
+        crate::views::Found::Unknown => return Ok(Polled::Ask),
+    };
+    let now = clock::now()?;
+    let expires = slot.last_seen.saturating_add(slot.idle).min(slot.ends);
+    if now >= expires {
+        return Ok(Polled::Refused);
+    }
+    if !slot.dashboard {
+        return Ok(Polled::Ask);
+    }
+    if now.saturating_sub(slot.last_seen) >= TOUCH_EVERY {
+        let helper = app.helper.clone();
+        tokio::spawn(async move {
+            if let Err(error) = helper.call(Call::Whoami { session: token }).await {
+                crate::console::log_warn!(
+                    "web",
+                    "a session's idle timer could not be restarted: {error}"
+                );
+            }
+        });
+    }
+    Ok(Polled::Admin {
+        name: slot.name()?.to_owned(),
+    })
+}
+
 /// The admin a request's session cookie belongs to, or none when there is no
 /// session or it has ended.
 async fn signed_in(app: &App, headers: &HeaderMap) -> Result<Option<Who>, String> {
@@ -10015,12 +14087,12 @@ async fn signed_in(app: &App, headers: &HeaderMap) -> Result<Option<Who>, String
     };
     match app
         .helper
-        .call(Ask::Whoami {
+        .call(Call::Whoami {
             session: session.clone(),
         })
         .await?
     {
-        Answer::Admin {
+        Reply::Admin {
             name,
             role,
             scope,
@@ -10028,6 +14100,8 @@ async fn signed_in(app: &App, headers: &HeaderMap) -> Result<Option<Who>, String
             must_change_password,
             passkeys,
             read_only,
+            unread,
+            newest,
             ..
         } => Ok(Some(Who {
             session,
@@ -10038,8 +14112,10 @@ async fn signed_in(app: &App, headers: &HeaderMap) -> Result<Option<Who>, String
             must_change_password,
             passkeys,
             read_only,
+            unread,
+            newest,
         })),
-        Answer::Denied => Ok(None),
+        Reply::Denied => Ok(None),
         other => Err(format!(
             "the helper replied to a session check with {other:?}"
         )),
@@ -10047,53 +14123,158 @@ async fn signed_in(app: &App, headers: &HeaderMap) -> Result<Option<Who>, String
 }
 
 /// Refuses requests for another host and forms from another origin, and adds
-/// the security headers to every response.
+/// the security headers to every response. After a form post, which may
+/// have ended a portal session, the apps it signed in to are told.
 async fn guard(State(app): State<App>, request: Request, next: Next) -> Response {
-    let mut response = match refusal(&app, request.method(), request.headers()) {
+    let path = request.uri().path();
+    let bearer_only = scim_endpoint::is_scim(path) || api::is_api(path);
+    let refused = match oidc_cross_origin(path) || bearer_only {
+        true => match host_of(&app, request.headers()) {
+            Ok(_host) => None,
+            Err(refused) => Some(*refused),
+        },
+        false => refusal(&app, request.method(), request.headers()),
+    };
+    let posted = request.method() == Method::POST;
+    let mut response = match refused {
         None => next.run(request).await,
         Some(refused) => refused,
     };
+    if posted {
+        backchannel::wake();
+    }
     secure(response.headers_mut(), app.scheme == "https");
+    if let Some(PagePolicy(policy)) = response.extensions_mut().remove::<PagePolicy>() {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
     response
 }
+
+/// Whether `path` is an OpenID Connect endpoint that takes requests from
+/// other origins: the authorization and end-session endpoints' form posts
+/// from an app's pages, and the token and UserInfo endpoints, which app
+/// servers call with no Origin at all. Each has its own protection instead:
+/// state and PKCE, the signed ID token hint or the user's yes, the client's
+/// secret, and the bearer token.
+fn oidc_cross_origin(path: &str) -> bool {
+    [
+        crate::oidcprovider::AUTHORIZE_PATH,
+        crate::oidcprovider::LOGOUT_PATH,
+        crate::oidcprovider::TOKEN_PATH,
+        crate::oidcprovider::USERINFO_PATH,
+    ]
+    .contains(&path)
+}
+
+/// A page's own Content-Security-Policy, which the guard sends in place of
+/// the site's.
+#[derive(Debug, Clone)]
+struct PagePolicy(HeaderValue);
 
 /// The response to a request for another host or a form from another
 /// origin, or none for a request the pages may serve.
 fn refusal(app: &App, method: &Method, headers: &HeaderMap) -> Option<Response> {
+    let host = match host_of(app, headers) {
+        Ok(host) => host,
+        Err(refused) => return Some(*refused),
+    };
+    match *method == Method::POST {
+        true => foreign(
+            app,
+            headers,
+            host,
+            "Forms are accepted only from the panel's own pages.",
+        ),
+        false => None,
+    }
+}
+
+/// The web apps' port's rules, and the headers its responses go out with.
+async fn apps_guard(State(app): State<App>, request: Request, next: Next) -> Response {
+    let mut response = match apps_refusal(&app, request.method(), request.headers()) {
+        None => next.run(request).await,
+        Some(refused) => refused,
+    };
+    apps_proxy::secure(response.headers_mut(), app.scheme == "https");
+    response
+}
+
+/// The response to a request for another host, or to one that can change
+/// something, a WebSocket included, from another origin; none for a
+/// request the apps may serve.
+fn apps_refusal(app: &App, method: &Method, headers: &HeaderMap) -> Option<Response> {
+    let host = match host_of(app, headers) {
+        Ok(host) => host,
+        Err(refused) => return Some(*refused),
+    };
+    let changes = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || headers.contains_key(header::UPGRADE);
+    match changes {
+        true if withheld_same_origin(headers) => None,
+        true => foreign(
+            app,
+            headers,
+            host,
+            "Changes are accepted only from the web apps' own pages.",
+        ),
+        false => None,
+    }
+}
+
+/// Whether the browser marks a request as sent from the page's own origin
+/// with the origin itself withheld: `Origin: null` with `Sec-Fetch-Site:
+/// same-origin`, which no page can set. A page whose referrer policy is
+/// no-referrer sends every form and fetch of its own this way.
+fn withheld_same_origin(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .is_some_and(|origin| origin == "null")
+        && headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site == "same-origin")
+}
+
+/// The host a request names when it is one the site replies at, and the
+/// refusal otherwise.
+fn host_of<'a>(app: &App, headers: &'a HeaderMap) -> Result<&'a str, Box<Response>> {
     let host = match header_text(headers, &header::HOST) {
         Ok(Some(host)) => host,
-        Ok(None) => return Some(bad_request("the request names no host")),
-        Err(error) => return Some(bad_request(&error)),
+        Ok(None) => return Err(Box::new(bad_request("the request names no host"))),
+        Err(error) => return Err(Box::new(bad_request(&error))),
     };
     let known = std::iter::once(&app.host)
         .chain(&app.other_hosts)
         .any(|expected| host_matches(host, expected));
-    if !known {
-        return Some(plain(
+    match known {
+        true => Ok(host),
+        false => Err(Box::new(plain(
             StatusCode::MISDIRECTED_REQUEST,
             &format!("This {} replies only at {}.", app.site, app.host),
-        ));
+        ))),
     }
-    if method == Method::POST {
-        let expected = format!("{}://{host}", app.scheme);
-        let origin = match header_text(headers, &header::ORIGIN) {
-            Ok(origin) => origin,
-            Err(error) => return Some(bad_request(&error)),
-        };
-        let site = match header_text(headers, &HeaderName::from_static("sec-fetch-site")) {
-            Ok(site) => site,
-            Err(error) => return Some(bad_request(&error)),
-        };
-        let same_origin = origin.is_some_and(|origin| origin.eq_ignore_ascii_case(&expected));
-        let same_site = site.is_none_or(|site| site == "same-origin" || site == "none");
-        if !same_origin || !same_site {
-            return Some(plain(
-                StatusCode::FORBIDDEN,
-                "Forms are accepted only from the panel's own pages.",
-            ));
-        }
+}
+
+/// The refusal, worded `refusal`, of a request that another origin sent:
+/// its Origin is not this site's at `host`, or its Sec-Fetch-Site names
+/// another site; none for a request from the site's own pages.
+fn foreign(app: &App, headers: &HeaderMap, host: &str, refusal: &str) -> Option<Response> {
+    let expected = format!("{}://{host}", app.scheme);
+    let origin = match header_text(headers, &header::ORIGIN) {
+        Ok(origin) => origin,
+        Err(error) => return Some(bad_request(&error)),
+    };
+    let site = match header_text(headers, &HeaderName::from_static("sec-fetch-site")) {
+        Ok(site) => site,
+        Err(error) => return Some(bad_request(&error)),
+    };
+    let same_origin = origin.is_some_and(|origin| origin.eq_ignore_ascii_case(&expected));
+    let same_site = site.is_none_or(|site| site == "same-origin" || site == "none");
+    match same_origin && same_site {
+        true => None,
+        false => Some(plain(StatusCode::FORBIDDEN, refusal)),
     }
-    None
 }
 
 /// Whether a Host header names `expected`, with or without a port.
@@ -10259,11 +14440,133 @@ fn bad_request(message: &str) -> Response {
 }
 
 fn failure(message: &str) -> Response {
-    eprintln!("ocpanel web: {message}");
+    crate::console::log_warn!("web", "{message}");
     plain(
         StatusCode::INTERNAL_SERVER_ERROR,
         &format!("The panel could not finish this request: {message}."),
     )
+}
+
+#[derive(Deserialize)]
+struct AppsViewForm {
+    csrf: String,
+    view: String,
+}
+
+/// Keeps the view the user picked on the Apps page's switch, then shows the
+/// page in it.
+async fn portal_apps_view(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<AppsViewForm>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return bad_request(&error),
+    };
+    let asked = PortalRequest::AppsView {
+        session,
+        csrf: form.csrf,
+        view: form.view,
+    };
+    match portal_call(&app, asked).await {
+        Ok(PortalResponse::Done) => see_other("/", &[]),
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(PortalResponse::Invalid { message }) => bad_request(&message),
+        Ok(other) => failure(&format!(
+            "the helper replied to the Apps page's view with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+#[derive(Deserialize)]
+struct PinAppForm {
+    csrf: String,
+    app: String,
+    pinned: bool,
+}
+
+/// Pins an app to the top of its section on the Apps page, or unpins it,
+/// then shows the page.
+async fn portal_pin_app(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<PinAppForm>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return bad_request(&error),
+    };
+    let asked = PortalRequest::PinApp {
+        session,
+        csrf: form.csrf,
+        app: form.app,
+        pinned: form.pinned,
+    };
+    match portal_call(&app, asked).await {
+        Ok(PortalResponse::Done) => see_other("/", &[]),
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(PortalResponse::Invalid { message }) => bad_request(&message),
+        Ok(other) => failure(&format!(
+            "the helper replied to pinning an app with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// An uploaded app image, for the portal's Apps page.
+async fn portal_app_image(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(file): Path<String>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return bad_request(&error),
+    };
+    app_images::send(&app, app_images::Asker::Portal(session), file).await
+}
+
+/// The AnyConnect profile, as a file for Cisco Secure Client's profile
+/// folder, for the portal's Connect page.
+async fn portal_anyconnect_profile(State(app): State<App>, headers: HeaderMap) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return bad_request(&error),
+    };
+    match portal_call(&app, PortalRequest::AnyConnectProfile { session }).await {
+        Ok(PortalResponse::AnyConnectProfile { name, xml }) => {
+            let disposition =
+                match HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+                    Ok(disposition) => disposition,
+                    Err(error) => {
+                        return failure(&format!(
+                            "the profile's name {name} cannot be sent: {error}"
+                        ));
+                    }
+                };
+            let mut response = Response::new(axum::body::Body::from(xml));
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/xml; charset=utf-8"),
+            );
+            headers.insert(header::CONTENT_DISPOSITION, disposition);
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(PortalResponse::Invalid { message }) => bad_request(&message),
+        Ok(other) => failure(&format!(
+            "the helper replied to the AnyConnect profile with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
 }
 
 #[cfg(test)]
@@ -10303,7 +14606,7 @@ mod tests {
     }
 
     #[test]
-    fn every_response_carries_the_security_headers() {
+    fn every_response_sends_the_security_headers() {
         let mut headers = HeaderMap::new();
         secure(&mut headers, true);
         for (name, value) in [
@@ -10408,8 +14711,10 @@ mod tests {
     /// Every button, button-styled link and button-styled summary outside a
     /// dialog is an icon: its words in aria-label and in data-tip for the
     /// panel's tooltip, no title for the browser's own, and an SVG as its
-    /// only content. Tabs, the sidebar's items and buttons styled as links
-    /// keep their words.
+    /// only content apart from a count badge hidden from screen readers; an
+    /// identity provider's mark from `crate::brands`, one SVG element, counts.
+    /// Tabs, the sidebar's items, menu entries, app tiles and buttons styled
+    /// as links keep their words, and so does the portal.
     #[test]
     fn every_button_outside_a_dialog_is_an_icon_with_its_words_in_the_tooltip() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
@@ -10423,6 +14728,9 @@ mod tests {
         for path in paths {
             let text = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("portal_") {
+                continue;
+            }
             for (at, _) in text.match_indices('<') {
                 let rest = &text[at..];
                 let tag = if rest.starts_with("<button") {
@@ -10439,15 +14747,34 @@ mod tests {
                     continue;
                 }
                 let open = &rest[..=rest.find('>').unwrap()];
-                if ["role=\"tab\"", "nav-item", "link-btn"]
-                    .iter()
-                    .any(|kept| open.contains(kept))
+                if [
+                    "role=\"tab\"",
+                    "nav-item",
+                    "link-btn",
+                    "pill-btn",
+                    "menu-item",
+                    "app-tile",
+                    "help-btn",
+                ]
+                .iter()
+                .any(|kept| open.contains(kept))
                 {
                     continue;
                 }
                 checked += 1;
                 let inner = &rest[open.len()..rest.find(&format!("</{tag}>")).unwrap()];
-                let icon_only = inner.starts_with("<svg") && inner.ends_with("</svg>");
+                let after_icon = match inner.find("</svg>") {
+                    Some(end) => &inner[end + "</svg>".len()..],
+                    None => "<no icon>",
+                };
+                let hidden_badge = after_icon.starts_with("<span ")
+                    && after_icon[..=after_icon.find('>').unwrap()]
+                        .contains(" aria-hidden=\"true\"")
+                    && after_icon.ends_with("</span>");
+                let brand_mark =
+                    inner.starts_with("{{ crate::brands::mark(") && inner.ends_with("|safe }}");
+                let icon_only = brand_mark
+                    || inner.starts_with("<svg") && (after_icon.is_empty() || hidden_badge);
                 if !open.contains(" aria-label=\"")
                     || !open.contains(" data-tip=\"")
                     || open.contains(" title=\"")
@@ -10464,6 +14791,69 @@ mod tests {
             problems.join("\n")
         );
         assert!(checked >= 100, "only {checked} buttons were found to check");
+    }
+
+    #[test]
+    fn advisory_and_interim_pills_open_help_with_the_step_the_page_offers() {
+        let mut topics = std::collections::BTreeSet::new();
+        let advisory = helped(
+            standing_pill(Standing::Advisory),
+            HelpTopic::ImageCa,
+            &mut topics,
+        );
+        let interim = helped(
+            standing_pill(Standing::Interim),
+            HelpTopic::ServerKey,
+            &mut topics,
+        );
+        let post_quantum = helped(
+            standing_pill(Standing::PostQuantum),
+            HelpTopic::PanelKey,
+            &mut topics,
+        );
+        assert_eq!(advisory.help, Some("help-image-ca"));
+        assert_eq!(interim.help, Some("help-server-key"));
+        assert_eq!(post_quantum.help, None, "a post-quantum pill opens nothing");
+        assert_eq!(
+            topics.into_iter().collect::<Vec<_>>(),
+            [HelpTopic::ServerKey, HelpTopic::ImageCa]
+        );
+        let steps = PageSteps {
+            server_prepare: false,
+            server_switch: true,
+            image_replace: true,
+            image_retire: false,
+            panel_key: false,
+            client_replace: false,
+            client_retire: false,
+            failover_replace: false,
+            on_host: false,
+        };
+        let server = help_dialog(HelpTopic::ServerKey, &steps, "TLS_PRIORITIES");
+        assert_eq!(
+            server.action,
+            Some(("server-key-switch-dialog", "Switch")),
+            "a new key waits, so the step is the switch"
+        );
+        assert_eq!(
+            server.wiki,
+            "https://docs.ocpanel.app/docs/how-to/move-to-post-quantum-keys/\
+             #the-vpn-servers-key-in-the-image"
+        );
+        assert_eq!(help_dialog(HelpTopic::PanelKey, &steps, "").action, None);
+        let image = help_dialog(HelpTopic::ServerGroups, &steps, "TLS_PRIORITIES");
+        assert_eq!(image.link, Some(("/settings", "Settings")));
+        let host = PageSteps {
+            on_host: true,
+            ..steps
+        };
+        let groups = help_dialog(
+            HelpTopic::ServerGroups,
+            &host,
+            "ocserv.conf's tls-priorities",
+        );
+        assert_eq!(groups.link, None, "a host sets them in ocserv.conf");
+        assert!(groups.text.contains("ocserv.conf's tls-priorities"));
     }
 
     #[test]
@@ -10640,6 +15030,8 @@ mod tests {
             created: 0,
             last_login: None,
             vacation_until: None,
+            identities: Vec::new(),
+            role_from: None,
         }
     }
 
@@ -10669,7 +15061,8 @@ mod tests {
         let mut locked = admin("sam", Role::Operator);
         locked.locked_until = Some(1000 + 600);
         locked.must_change_password = true;
-        let row = admin_row(locked, "alex", 1000);
+        let none = identity_pages::Options::default();
+        let row = admin_row(locked, "alex", 1000, &none);
         assert_eq!(
             (row.status, row.locked, row.is_self),
             ("Locked", true, false)
@@ -10677,7 +15070,7 @@ mod tests {
         assert_eq!(row.status_note.as_deref(), Some("Lifts in 10 minutes"));
         let mut fresh = admin("alex", Role::Owner);
         fresh.must_change_password = true;
-        let row = admin_row(fresh, "alex", 1000);
+        let row = admin_row(fresh, "alex", 1000, &none);
         assert_eq!((row.status, row.is_self), ("One-time password", true));
         assert_eq!(row.last_login.map(|last| last.text), None);
         assert_eq!(row.added.text, "1970-01-01 00:00:00");
@@ -10685,25 +15078,160 @@ mod tests {
     }
 
     #[test]
+    fn admin_rows_name_linked_providers_and_the_one_setting_the_role() {
+        let identity = |provider: &str, subject: &str| crate::identities::LinkedIdentity {
+            provider: provider.to_owned(),
+            issuer: "https://id.example.com".to_owned(),
+            subject: subject.to_owned(),
+            label: Some("ida@example.com".to_owned()),
+            linked: 1000,
+            last_used: None,
+        };
+        let mut ida = admin("ida", Role::Operator);
+        ida.identities = vec![
+            identity("entra", "a"),
+            identity("entra", "b"),
+            identity("gone", "c"),
+        ];
+        ida.role_from = Some("entra".to_owned());
+        let providers = identity_pages::Options {
+            providers: vec![crate::protocol::ProviderButton {
+                id: "entra".to_owned(),
+                name: "Microsoft".to_owned(),
+                preset: crate::identities::Preset::Entra,
+            }],
+            directories: Vec::new(),
+        };
+        let row = admin_row(ida, "alex", 1000, &providers);
+        assert_eq!(row.linked.len(), 3);
+        assert_eq!(row.linked_names, "Microsoft, gone (no longer offered)");
+        assert_eq!(row.role_from.as_deref(), Some("Microsoft"));
+        assert_eq!(row.linked[0].label.as_deref(), Some("ida@example.com"));
+    }
+
+    fn graded(label: &str, standing: Standing) -> Graded {
+        Graded {
+            label: label.to_owned(),
+            standing,
+        }
+    }
+
+    /// The facts of a certificate for vpn.example.com on `key`, valid
+    /// until `not_after`.
+    fn facts(key: Graded, not_after: u64) -> crate::kit::Facts {
+        crate::kit::Facts {
+            subject: "vpn.example.com".to_owned(),
+            issuer: "VPN CA".to_owned(),
+            names: vec!["vpn.example.com".to_owned()],
+            not_before: 0,
+            not_after,
+            pin: "pin-sha256:x".to_owned(),
+            standing: key.standing,
+            key,
+            signature: "ECDSA with SHA-384".to_owned(),
+            signed: None,
+            chain: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_audit_filter_comes_from_the_address_and_exports_as_safe_csv() {
+        let query = AuditQuery {
+            q: " wrong ".to_owned(),
+            who: "alex".to_owned(),
+            result: "denied".to_owned(),
+            from: "2026-12-01".to_owned(),
+            ..AuditQuery::default()
+        };
+        let filter = query.filter().unwrap();
+        assert_eq!(filter.text, "wrong");
+        assert_eq!(filter.actor.as_deref(), Some("alex"));
+        assert_eq!(filter.action, None);
+        assert_eq!(filter.result, Some(Outcome::Denied));
+        assert_eq!(filter.from.as_deref(), Some("2026-12-01"));
+        assert_eq!(
+            query.query(Some(42)),
+            "?q=wrong&who=alex&result=denied&from=2026-12-01&before=42"
+        );
+        assert_eq!(AuditQuery::default().query(None), "");
+        let typed = AuditQuery {
+            pattern: r" \I{in:10.0.0.0/8} ".to_owned(),
+            ..AuditQuery::default()
+        };
+        assert_eq!(typed.filter().unwrap().pattern, r"\I{in:10.0.0.0/8}");
+        assert_eq!(typed.query(None), "?pattern=%5CI%7Bin%3A10.0.0.0%2F8%7D");
+        let bad_day = AuditQuery {
+            to: "12/01/2026".to_owned(),
+            ..AuditQuery::default()
+        };
+        assert!(bad_day.filter().is_err());
+        let bad_result = AuditQuery {
+            result: "maybe".to_owned(),
+            ..AuditQuery::default()
+        };
+        assert!(bad_result.filter().is_err());
+        assert_eq!(csv_field("a \"quoted\" word"), "\"a \"\"quoted\"\" word\"");
+        assert_eq!(csv_field("=HYPERLINK(1)"), "\"'=HYPERLINK(1)\"");
+        assert_eq!(csv_field("-5"), "\"'-5\"");
+        assert_eq!(csv_field("line one\nline two"), "\"line one\nline two\"");
+    }
+
+    #[test]
+    fn a_bans_address_opens_its_tab() {
+        assert!(BansTab::of("/bans/countries?done=5") == BansTab::Countries);
+        assert!(BansTab::of("/bans/locations?done=8") == BansTab::Locations);
+        assert!(BansTab::of("/bans/crowdsec") == BansTab::Crowdsec);
+        assert!(BansTab::of("/bans?done=2") == BansTab::Bans);
+        assert!(BansTab::of("/elsewhere") == BansTab::Bans);
+    }
+
+    #[test]
+    fn durations_read_in_days_up_to_90_then_years_and_months() {
+        let day = 86_400;
+        assert_eq!(duration_words(day - 1), "less than a day");
+        assert_eq!(duration_words(day + 5), "1 day");
+        assert_eq!(duration_words(90 * day), "90 days");
+        assert_eq!(duration_words(91 * day), "3 months");
+        assert_eq!(duration_words(365 * day), "1 year");
+        assert_eq!(duration_words(3636 * day), "9 years, 11 months");
+    }
+
+    #[test]
+    fn a_client_version_is_the_last_word_when_it_reads_as_one() {
+        let split = |agent: &str| client_and_version(agent);
+        assert_eq!(
+            split("Open AnyConnect VPN Agent v9.12"),
+            ("Open AnyConnect VPN Agent".to_owned(), "v9.12".to_owned())
+        );
+        assert_eq!(
+            split("AnyConnect Windows 4.10.07073"),
+            ("AnyConnect Windows".to_owned(), "4.10.07073".to_owned())
+        );
+        assert_eq!(
+            split("Cisco Secure Client"),
+            ("Cisco Secure Client".to_owned(), String::new())
+        );
+        assert_eq!(
+            split("OpenConnect"),
+            ("OpenConnect".to_owned(), String::new())
+        );
+    }
+
+    #[test]
     fn certificate_cards_warn_before_and_after_expiry() {
         let entry = |not_after| CertificateEntry {
-            role: "VPN server".to_owned(),
+            slot: Slot::VpnServer,
             path: "/config/certs/server-cert.pem".to_owned(),
-            facts: Some(crate::kit::Facts {
-                subject: "vpn.example.com".to_owned(),
-                issuer: "VPN CA".to_owned(),
-                names: vec!["vpn.example.com".to_owned()],
-                not_before: 0,
-                not_after,
-                pin: "pin-sha256:x".to_owned(),
-            }),
+            facts: Some(facts(graded("P-384", Standing::Interim), not_after)),
             problem: None,
+            brought: false,
+            download: None,
         };
         let now = 1_000_000_000;
         let card = certificate_card(entry(now + 400 * 86_400), now);
         assert_eq!(
             (card.left.as_deref(), card.left_class),
-            (Some("Expires in 400 days"), "pill-ok")
+            (Some("Expires in 1 year, 1 month"), "pill-ok")
         );
         assert_eq!(card.pin.as_deref(), Some("pin-sha256:x"));
         let card = certificate_card(entry(now + 86_400 + 5), now);
@@ -10716,16 +15244,365 @@ mod tests {
             (card.left.as_deref(), card.left_class),
             (Some("Expired 3 days ago"), "pill-bad")
         );
+        let card = certificate_card(entry(NO_END), now);
+        assert_eq!(
+            (card.left.as_deref(), card.left_class),
+            (Some("Never expires"), "pill-ok")
+        );
+    }
+
+    #[test]
+    fn only_the_admin_s_own_certificates_get_the_advice_to_ask_their_ca() {
+        let now = 1_000_000_000;
+        let entry = |key, brought| CertificateEntry {
+            slot: Slot::Panel,
+            path: "/etc/ocpanel/panel.pem".to_owned(),
+            facts: Some(facts(key, now + 86_400 * 90)),
+            problem: None,
+            brought,
+            download: None,
+        };
+        let card = certificate_card(entry(graded("P-256", Standing::Advisory), true), now);
+        let key = card.key.as_ref().unwrap();
+        assert_eq!(
+            (key.label.as_str(), key.standing, key.class, key.icon),
+            ("P-256", "Advisory", "pill-warn", icons::WARNING)
+        );
+        assert!(card.advice.unwrap().contains("ML-DSA, or for P-384"));
+        let card = certificate_card(entry(graded("P-384", Standing::Interim), true), now);
+        assert!(card.advice.unwrap().contains("when it can issue ML-DSA"));
+        let card = certificate_card(entry(graded("ML-DSA-65", Standing::PostQuantum), true), now);
+        assert_eq!(card.advice, None);
+        let card = certificate_card(entry(graded("P-256", Standing::Advisory), false), now);
+        assert_eq!(card.advice, None);
+    }
+
+    #[test]
+    fn a_waiting_ca_says_who_has_a_certificate_from_it_and_who_does_not() {
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let ca_move = |moved: &[&str], left: &[&str]| CaMove {
+            moved: names(moved),
+            left: names(left),
+        };
+        assert_eq!(
+            moved_line(&ca_move(&["sam"], &["alex"])).as_deref(),
+            Some("1 of 2 VPN users with a certificate have one from this CA.")
+        );
+        assert_eq!(moved_line(&ca_move(&[], &[])), None);
+        assert_eq!(left_line(&ca_move(&["sam"], &[])), None);
+        assert_eq!(
+            left_line(&ca_move(&[], &["alex"])).as_deref(),
+            Some("alex has no certificate from the new CA yet.")
+        );
+        assert_eq!(
+            left_line(&ca_move(&["sam"], &["alex", "kim", "riley"])).as_deref(),
+            Some("alex, kim and riley have no certificate from the new CA yet.")
+        );
+    }
+
+    #[test]
+    fn the_dashboard_names_what_is_to_replace_and_what_could_not_be_read() {
+        assert_eq!(
+            keys_line(
+                &[
+                    KeyPart::Certificate {
+                        slot: Slot::ImageCa
+                    },
+                    KeyPart::ServerExchange,
+                    KeyPart::UserCertificates { count: 2 },
+                ],
+                &[
+                    KeyPart::Certificate { slot: Slot::Panel },
+                    KeyPart::UserCertificates { count: 1 },
+                ]
+            ),
+            "Post-quantum advisory: the certificate authority, the VPN server's key exchange \
+             and 2 VPN users' certificates. Could not be read: the admin panel's certificate \
+             and 1 VPN user's certificate."
+        );
+        assert_eq!(
+            keys_line(&[KeyPart::PanelExchange], &[]),
+            "Post-quantum advisory: the panel's key exchange."
+        );
+    }
+
+    #[test]
+    fn each_attention_line_names_its_problem_and_the_page_that_fixes_it() {
+        let now = 1_000_000_000;
+        let day = 86_400;
+        let line = |concern: Concern| {
+            let line = attention_line(&concern, now);
+            (line.text, line.href, line.link)
+        };
+        let owned = |text: &str, href, link| (text.to_owned(), href, link);
+        let keys = ("/certificates", "Keys and certificates");
+        assert_eq!(
+            line(Concern::Expiring {
+                slot: Slot::VpnServer,
+                not_after: now + 12 * day + 5
+            }),
+            owned(
+                "The VPN server's certificate expires in 12 days.",
+                keys.0,
+                keys.1
+            )
+        );
+        assert_eq!(
+            line(Concern::Expiring {
+                slot: Slot::Panel,
+                not_after: now - 3 * day
+            })
+            .0,
+            "The admin panel's certificate expired 3 days ago."
+        );
+        assert_eq!(
+            line(Concern::Expiring {
+                slot: Slot::Panel,
+                not_after: now + 60
+            })
+            .0,
+            "The admin panel's certificate expires in less than a day."
+        );
+        assert_eq!(
+            line(Concern::CrowdsecNoFirewall),
+            owned(
+                "CrowdSec needs the container's firewall, which this server does not run.",
+                "/bans/crowdsec",
+                "CrowdSec"
+            )
+        );
+        assert_eq!(
+            line(Concern::CrowdsecCannotRun {
+                problem: "the CA file is not under /config.".to_owned()
+            })
+            .0,
+            "CrowdSec cannot run: the CA file is not under /config."
+        );
+        assert_eq!(
+            line(Concern::CrowdsecPullFailed {
+                at: now - 120,
+                why: "the LAPI refused the key".to_owned()
+            })
+            .0,
+            "CrowdSec's pull 2 minutes ago failed: the LAPI refused the key."
+        );
+        assert_eq!(
+            line(Concern::PrimaryRefusing {
+                why: "no other member replied for 60 s".to_owned()
+            }),
+            owned(
+                "This server accepts no changes: no other member replied for 60 s.",
+                "/failover",
+                "Failover"
+            )
+        );
+        assert_eq!(
+            line(Concern::Member {
+                name: "vpn2".to_owned(),
+                problem: "connection refused".to_owned()
+            })
+            .0,
+            "Failover member vpn2: connection refused."
+        );
+        assert_eq!(
+            line(Concern::ChannelFailed {
+                kind: "ntfy".to_owned(),
+                label: "ntfy.sh/ops".to_owned(),
+                count: crate::alerts::Tally {
+                    alerts: 1,
+                    events: 0
+                }
+            }),
+            owned(
+                "Your ntfy channel ntfy.sh/ops could not send 1 alert.",
+                "/alerts",
+                "Alerts"
+            )
+        );
+        assert_eq!(
+            line(Concern::RestartWaiting {
+                settings: 2,
+                plain_host: false
+            }),
+            owned(
+                "2 saved settings wait for the next container start.",
+                "/settings",
+                "Settings"
+            )
+        );
+        assert_eq!(
+            line(Concern::RestartWaiting {
+                settings: 1,
+                plain_host: true
+            })
+            .0,
+            "1 saved setting waits for ocserv's restart."
+        );
+        assert_eq!(
+            line(Concern::Keyless { users: 3 }),
+            owned(
+                "3 VPN users without an authenticator key cannot sign in.",
+                "/users",
+                "VPN users"
+            )
+        );
+        assert_eq!(
+            line(Concern::Refused { sign_ins: 1 }).0,
+            "1 sign-in refused by the location checks waits for review."
+        );
+        assert_eq!(
+            line(Concern::NoSecondFactor { admins: 2 }),
+            owned("2 admins have no second factor.", "/admins", "Admins")
+        );
+        assert_eq!(
+            line(Concern::UserCertificatesExpiring { certificates: 1 }),
+            owned(
+                "1 VPN user's certificate expires within 30 days.",
+                keys.0,
+                keys.1
+            )
+        );
+    }
+
+    #[test]
+    fn the_server_card_is_amber_while_saved_settings_wait_for_a_restart() {
+        let server = Status::Online {
+            up_since: 0,
+            active_sessions: 1,
+            total_sessions: 2,
+            auth_failures: 0,
+            banned_addresses: 0,
+        };
+        let card = |waiting, restart| {
+            let stats = stats(&server, waiting, restart, 3600);
+            let card = &stats[0];
+            (card.note.clone(), card.tone, card.value_tone)
+        };
+        assert_eq!(
+            card(0, false),
+            ("For 1 hour".to_owned(), "stat-ic stat-ic-ok", "stat-v-ok")
+        );
+        assert_eq!(
+            card(2, false),
+            (
+                "2 saved settings wait for the next container start".to_owned(),
+                "stat-ic stat-ic-warn",
+                "stat-v-warn"
+            )
+        );
+        assert_eq!(
+            card(1, true).0,
+            "1 saved setting waits for ocserv's restart"
+        );
+    }
+
+    #[test]
+    fn the_server_s_key_exchange_says_what_would_make_it_post_quantum() {
+        let exchange = |groups: Vec<Graded>| KeyExchange {
+            panel: vec![
+                graded("X25519MLKEM768", Standing::PostQuantum),
+                graded("X25519", Standing::Advisory),
+                graded("P-256", Standing::Advisory),
+            ],
+            server: Ok(groups),
+            sessions: Ok(Vec::new()),
+        };
+        let rows = exchange_rows(
+            &exchange(vec![
+                graded("P-256", Standing::Advisory),
+                graded("P-384", Standing::Interim),
+            ]),
+            "TLS_PRIORITIES",
+        );
+        assert_eq!(
+            rows[0].rest,
+            [("X25519".to_owned(), " and "), ("P-256".to_owned(), "")]
+        );
+        assert_eq!(rows[0].advice, None);
+        assert_eq!(rows[1].rest, [("P-384".to_owned(), "")]);
+        assert_eq!(
+            rows[1].advice.as_deref(),
+            Some(
+                "No ML-KEM group: ocserv needs a GnuTLS with ML-KEM, and TLS_PRIORITIES that enable it."
+            )
+        );
+        let later = exchange_rows(
+            &exchange(vec![
+                graded("X25519", Standing::Advisory),
+                graded("X25519MLKEM768", Standing::PostQuantum),
+            ]),
+            "ocserv.conf's tls-priorities",
+        );
+        assert_eq!(
+            later[1].advice.as_deref(),
+            Some("Put its ML-KEM group first in ocserv.conf's tls-priorities.")
+        );
+        let first = exchange_rows(
+            &exchange(vec![graded("X25519MLKEM768", Standing::PostQuantum)]),
+            "TLS_PRIORITIES",
+        );
+        assert_eq!(first[1].advice, None);
     }
 
     #[test]
     fn a_choice_keeps_a_current_value_it_does_not_list() {
-        let listed = setting_choices(&[("all", "Every network")], "all");
+        let listed = setting_choices(&[("all", "Every network")], "all", true);
         assert_eq!((listed.len(), listed[0].selected), (1, true));
-        let unlisted = setting_choices(&[("0", "Default"), ("2", "Information")], "5");
+        let unlisted = setting_choices(&[("0", "Default"), ("2", "Information")], "5", true);
         assert_eq!(unlisted.len(), 3);
         assert!(unlisted[2].selected && unlisted[2].value == "5");
         assert!(!unlisted[0].selected && !unlisted[1].selected);
+        assert_eq!(unlisted[2].label, "5 (not one of the listed values)");
+    }
+
+    #[test]
+    fn an_empty_choice_reads_not_set_or_nothing_when_locked() {
+        let switch = [("true", "On"), ("false", "Off")];
+        let open = setting_choices(&switch, "", true);
+        assert_eq!(open.len(), 3);
+        assert!(open[2].selected && open[2].value.is_empty());
+        assert_eq!(open[2].label, "Not set");
+        let locked = setting_choices(&switch, "", false);
+        assert!(locked[2].selected && locked[2].label.is_empty());
+    }
+
+    #[test]
+    fn a_plain_host_s_section_notes_name_no_container() {
+        for spec in SPECS {
+            let note = section_note(spec.section, &ServerSource::Default, true);
+            assert!(!note.contains("container"), "{}: {note}", spec.section);
+        }
+        let kept = ServerSource::Override("ocserv.conf".to_owned());
+        assert_eq!(section_note("RADIUS", &kept, true), "Set by ocserv.conf");
+        assert_eq!(
+            section_note("Tunnel and firewall", &ServerSource::Default, true),
+            "Changes wait for ocserv's restart"
+        );
+        assert_eq!(
+            section_note("Tunnel and firewall", &ServerSource::Default, false),
+            "Changes wait for the next container start"
+        );
+    }
+
+    #[test]
+    fn a_plain_host_s_pool_hint_leaves_out_the_image_s_firewall() {
+        let none = BTreeMap::new();
+        let server = Overrides::default();
+        let pool_hints = |on_host| -> Vec<&'static str> {
+            Section::ALL
+                .into_iter()
+                .flat_map(|section| {
+                    extra_fields_of((Owner::Group, section), &none, None, None, &server, on_host)
+                })
+                .map(|field| field.hint)
+                .filter(|hint| hint.starts_with("A private network"))
+                .collect()
+        };
+        let image = pool_hints(false);
+        let host = pool_hints(true);
+        assert_eq!((image.len(), host.len()), (1, 1));
+        assert!(image[0].ends_with("The firewall uses it from the next container start."));
+        assert!(!host[0].contains("container"));
     }
 
     #[test]
@@ -10855,7 +15732,9 @@ mod tests {
         let every_tab = |owner: Owner, group: Option<&str>, set: Option<&Overrides>, server| {
             Section::ALL
                 .into_iter()
-                .flat_map(|section| extra_fields_of((owner, section), &none, group, set, server))
+                .flat_map(|section| {
+                    extra_fields_of((owner, section), &none, group, set, server, false)
+                })
                 .collect::<Vec<ExtraField>>()
         };
         let user = every_tab(Owner::User, Some("staff"), Some(&staff), &server);
@@ -10873,7 +15752,9 @@ mod tests {
         for owner in [Owner::User, Owner::Group] {
             let mut shown: Vec<String> = Section::ALL
                 .into_iter()
-                .flat_map(|section| extra_fields_of((owner, section), &none, None, None, &server))
+                .flat_map(|section| {
+                    extra_fields_of((owner, section), &none, None, None, &server, false)
+                })
                 .map(|field| field.name)
                 .collect();
             let count = shown.len();
@@ -10934,5 +15815,210 @@ mod tests {
             locked(61),
             "Too many failed sign-ins. Try again in 2 minutes."
         );
+    }
+
+    #[test]
+    fn the_sign_in_page_shows_a_button_for_each_identity_provider() {
+        let page = LoginPage {
+            title: "Sign in",
+            page: PageLinks {
+                css: String::new(),
+                js: String::new(),
+                logo: String::new(),
+            },
+            host: "vpn.example.com".to_owned(),
+            error: None,
+            done: Some("Linked. Sign in with the provider's button from now on."),
+            name: String::new(),
+            warning: icons::WARNING,
+            demo: None,
+            providers: vec![crate::protocol::ProviderButton {
+                id: "entra".to_owned(),
+                name: "Microsoft".to_owned(),
+                preset: crate::identities::Preset::Entra,
+            }],
+            directories: vec![crate::protocol::DirectoryButton {
+                id: "corp".to_owned(),
+                name: "Corp AD".to_owned(),
+            }],
+            directory: "corp".to_owned(),
+            owners_only: true,
+            access_continue: None,
+            access_unlinked: None,
+        };
+        let shown = page.render().unwrap();
+        assert!(shown.contains("href=\"/signin/provider/entra\""), "{shown}");
+        assert!(shown.contains("Sign in with Microsoft"), "{shown}");
+        assert!(
+            shown.contains("<option value=\"corp\" selected>Corp AD</option>"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Only owners sign in with this panel's password."),
+            "{shown}"
+        );
+        assert!(shown.contains("from now on"), "{shown}");
+        let without = LoginPage {
+            directories: Vec::new(),
+            directory: String::new(),
+            ..page
+        }
+        .render()
+        .unwrap();
+        assert!(
+            without.contains("Only owners sign in with a password."),
+            "{without}"
+        );
+        assert!(!without.contains("Password from"), "{without}");
+    }
+
+    #[test]
+    fn a_demo_s_sign_in_pages_name_its_credentials() {
+        let links = || PageLinks {
+            css: String::new(),
+            js: String::new(),
+            logo: String::new(),
+        };
+        let panel = |demo| LoginPage {
+            title: "Sign in",
+            page: links(),
+            host: "demo.example.com".to_owned(),
+            error: None,
+            done: None,
+            name: String::new(),
+            warning: icons::WARNING,
+            demo,
+            providers: Vec::new(),
+            directories: Vec::new(),
+            directory: String::new(),
+            owners_only: false,
+            access_continue: None,
+            access_unlinked: None,
+        };
+        let shown = panel(Some(("admin", "ocpanel-demo"))).render().unwrap();
+        assert!(
+            shown.contains("Sign in to this demo as admin with the password ocpanel-demo."),
+            "{shown}"
+        );
+        assert!(!panel(None).render().unwrap().contains("this demo"));
+        let portal = PortalLoginPage {
+            title: "Sign in",
+            page: links(),
+            host: "portal.demo.example.com".to_owned(),
+            error: None,
+            name: String::new(),
+            warning: icons::WARNING,
+            code_step: false,
+            passkeys: false,
+            passkey_icon: icons::FINGERPRINT,
+            demo: Some(("sam", "sam-password")),
+            providers: Vec::new(),
+            directories: Vec::new(),
+            directory: String::new(),
+            password_form: true,
+            done: None,
+            access_continue: None,
+            access_unlinked: None,
+        };
+        assert!(
+            portal
+                .render()
+                .unwrap()
+                .contains("Sign in to this demo as sam with the password sam-password.")
+        );
+    }
+
+    #[test]
+    fn a_portal_signing_in_through_providers_only_shows_no_password_form() {
+        let page = |password_form: bool| PortalLoginPage {
+            title: "Sign in",
+            page: PageLinks {
+                css: String::new(),
+                js: String::new(),
+                logo: String::new(),
+            },
+            host: "portal.example.com".to_owned(),
+            error: None,
+            name: String::new(),
+            warning: icons::WARNING,
+            code_step: false,
+            passkeys: true,
+            passkey_icon: icons::FINGERPRINT,
+            demo: None,
+            providers: vec![crate::protocol::ProviderButton {
+                id: "entra".to_owned(),
+                name: "Microsoft".to_owned(),
+                preset: crate::identities::Preset::Entra,
+            }],
+            directories: Vec::new(),
+            directory: String::new(),
+            password_form,
+            done: Some("Linked. Sign in with the provider's button from now on."),
+            access_continue: None,
+            access_unlinked: None,
+        };
+        let both = page(true).render().unwrap();
+        assert!(both.contains("href=\"/signin/provider/entra\""), "{both}");
+        assert!(both.contains("Sign in with Microsoft"), "{both}");
+        assert!(both.contains("action=\"/login\""), "{both}");
+        assert!(both.contains("data-passkey-sign-in"), "{both}");
+        assert!(both.contains("Linked. Sign in with the provider"), "{both}");
+        let only = page(false).render().unwrap();
+        assert!(only.contains("Sign in with Microsoft"), "{only}");
+        assert!(!only.contains("action=\"/login\""), "{only}");
+        assert!(!only.contains("data-passkey-sign-in"), "{only}");
+        assert!(
+            only.contains("This portal signs you in through your identity provider."),
+            "{only}"
+        );
+    }
+
+    #[test]
+    fn a_section_puts_pinned_apps_first_and_marks_what_the_search_matches() {
+        use crate::applook::{Kind, Look};
+        let app = |name: &str, description: &str, pinned: bool| {
+            app_tile(
+                Kind::Web,
+                "web",
+                format!("/apps/{name}/"),
+                crate::protocol::PortalApp {
+                    name: name.to_owned(),
+                    title: name.to_uppercase(),
+                    look: Look {
+                        description: description.to_owned(),
+                        ..Look::default()
+                    },
+                    place: String::new(),
+                    opened: None,
+                    pinned,
+                },
+            )
+        };
+        let tiles = vec![
+            app("nas", "Team files", false),
+            app("wiki", "Team notes", true),
+            app("grafana", "Charts", false),
+        ];
+        let words = ["team".to_owned(), "notes".to_owned()];
+        let section = arranged("Web apps", icons::APP_WINDOW, tiles, &words);
+        let order: Vec<&str> = section.tiles.iter().map(|tile| tile.key.as_str()).collect();
+        assert_eq!(order, ["web/wiki", "web/nas", "web/grafana"]);
+        let shown: Vec<bool> = section.tiles.iter().map(|tile| tile.shown).collect();
+        assert_eq!(shown, [true, false, false]);
+        assert!(section.shown);
+        let none = arranged(
+            "Web apps",
+            icons::APP_WINDOW,
+            vec![app("nas", "", false)],
+            &["zzz".to_owned()],
+        );
+        assert!(!none.shown);
+        let every = arranged(
+            "Web apps",
+            icons::APP_WINDOW,
+            vec![app("nas", "", false)],
+            &[],
+        );
+        assert!(every.tiles[0].shown);
     }
 }

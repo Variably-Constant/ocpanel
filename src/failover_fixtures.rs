@@ -1,10 +1,10 @@
 //! Certificates and keys for the failover tests and the development server
 //! alone: a cluster CA, the members alpha, beta and witness that it signed,
-//! and, for the tests, outsider, signed by another CA. Every member
-//! certificate names member.failover.invalid and serves both TLS ends, as
-//! the ones the panel issues do. They are made once per process when first
-//! asked for, so no private key is ever written to the repository. Release
-//! builds leave them out.
+//! and, for the tests, outsider, signed by another CA. Every key is
+//! ML-DSA-87, and every member certificate names member.failover.invalid and
+//! serves both TLS ends, as the ones the panel issues by default do. They
+//! are made once per process when first asked for, so no private key is
+//! ever written to the repository. Release builds leave them out.
 
 use std::sync::OnceLock;
 
@@ -32,7 +32,7 @@ struct Fixtures {
 
 /// A CA named `name` and its key.
 fn authority(name: &str) -> Result<(String, Issuer<'static, KeyPair>), rcgen::Error> {
-    let key = KeyPair::generate()?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)?;
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.distinguished_name.push(DnType::CommonName, name);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -47,13 +47,10 @@ fn authority(name: &str) -> Result<(String, Issuer<'static, KeyPair>), rcgen::Er
 
 /// The member `name`, signed by `issuer`, for both TLS ends.
 fn member(name: &str, issuer: &Issuer<'static, KeyPair>) -> Result<Identity, rcgen::Error> {
-    let key = KeyPair::generate()?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)?;
     let mut params = CertificateParams::new(vec!["member.failover.invalid".to_owned()])?;
     params.distinguished_name.push(DnType::CommonName, name);
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,

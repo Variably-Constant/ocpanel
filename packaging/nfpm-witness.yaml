@@ -1,0 +1,70 @@
+# nfpm's recipe for ocpanel-witness's .deb, .rpm and .apk, which
+# build-packages.sh runs beside ocpanel's once a packager and an
+# architecture: a failover cluster's witness for a host without ocserv. They
+# install the static binary as /usr/libexec/ocpanel-witness/ocpanel and the
+# witness's systemd unit or, in the .apk, its OpenRC service; no file is
+# ocpanel's, so both packages install side by side, and the witness then
+# stays off. The environment names the version, nfpm's architecture and the
+# signing keys, and build-packages.sh writes the binary's path in place of
+# ${BINARY}.
+name: ocpanel-witness
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: Variably Constant <admin@variablyconstant.com>
+description: The witness of an ocpanel failover cluster, for a host without ocserv
+vendor: Variably Constant
+homepage: https://github.com/Variably-Constant/ocpanel
+license: GPL-3.0-only
+
+overrides:
+  deb:
+    depends:
+      - gnutls-bin
+  rpm:
+    depends:
+      - gnutls-utils
+  apk:
+    depends:
+      - gnutls-utils
+
+contents:
+  - src: ${BINARY}
+    dst: /usr/libexec/ocpanel-witness/ocpanel
+    file_info:
+      mode: 0755
+  - src: packaging/ocpanel-witness.service
+    dst: /usr/lib/systemd/system/ocpanel-witness.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-witness.service
+    dst: /usr/lib/systemd/system/ocpanel-witness.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-witness.openrc
+    dst: /etc/init.d/ocpanel-witness
+    packager: apk
+    file_info:
+      mode: 0755
+
+scripts:
+  postinstall: packaging/witness-postinstall.sh
+  preremove: packaging/witness-preremove.sh
+
+apk:
+  scripts:
+    postupgrade: packaging/witness-postinstall.sh
+  # nfpm names the signature's key <key_name>.rsa.pub, the file apk trusts in
+  # /etc/apk/keys and abuild's packages name.
+  signature:
+    key_file: ${APK_SIGNING_KEY_FILE}
+    key_name: packages.ocpanel.app
+
+rpm:
+  signature:
+    key_file: ${OPENPGP_SIGNING_KEY_FILE}

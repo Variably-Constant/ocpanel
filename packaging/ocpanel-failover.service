@@ -1,0 +1,21 @@
+# ocpanel's failover start on a plain host, before ocserv: with
+# FAILOVER_ENABLED in /etc/ocpanel/ocpanel.env it joins the cluster
+# FAILOVER_PRIMARY names, once, and on a replica takes the primary's shared
+# files, so ocserv starts with them; without it, it does nothing. setup
+# enables it when FAILOVER_ENABLED is on.
+[Unit]
+Description=ocpanel's failover start, before ocserv
+Wants=network-online.target
+After=network-online.target
+Before=ocserv.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/ocpanel/ocpanel.env
+ExecStart=/usr/bin/ocpanel failover-start
+StateDirectory=ocpanel
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

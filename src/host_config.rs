@@ -35,7 +35,7 @@ enum Way {
     Kept,
     /// A feature a plain host does not have.
     Missing,
-    /// A setting of the panel's own, which ocserv.conf does not hold.
+    /// A setting of the panel's own, which ocserv.conf does not contain.
     Panel,
 }
 
@@ -149,6 +149,7 @@ const WAYS: &[(&str, Apply, Way)] = &[
     ),
     ("NAT", Apply::Start, Way::Missing),
     ("CISCO_COMPAT", Apply::Start, Way::Cisco),
+    ("FIPS_MODE", Apply::Start, Way::Missing),
     ("LOG_LEVEL", Apply::Start, Way::Plain("log-level")),
     ("RADIUS_SERVER", Apply::Start, Way::Kept),
     ("RADIUS_SECRET", Apply::Start, Way::Kept),
@@ -165,6 +166,10 @@ const WAYS: &[(&str, Apply, Way)] = &[
     ("OIDC_GROUPS_CLAIM", Apply::Start, Way::Kept),
     ("OIDC_CA_FILE", Apply::Start, Way::Kept),
     ("OIDC_UNREACHABLE", Apply::Start, Way::Kept),
+    ("DDNS_PROVIDER", Apply::Reload, Way::Panel),
+    ("DDNS_NAME", Apply::Reload, Way::Panel),
+    ("DDNS_TOKEN", Apply::Reload, Way::Panel),
+    ("DDNS_ZONE_ID", Apply::Reload, Way::Panel),
     ("METRICS_PORT", Apply::Reload, Way::Panel),
     ("METRICS_NETWORKS", Apply::Reload, Way::Panel),
     ("METRICS_PER_USER", Apply::Reload, Way::Panel),
@@ -180,7 +185,15 @@ const WAYS: &[(&str, Apply, Way)] = &[
     ("QUOTA_COUNTS", Apply::Reload, Way::Panel),
     ("QUOTA_WARN_PERCENT", Apply::Reload, Way::Panel),
     ("ONBOARDING_LINK_HOURS", Apply::Reload, Way::Panel),
+    ("GOOGLE_PULL_MINUTES", Apply::Reload, Way::Panel),
     ("ONBOARDING_EMAIL_KIT", Apply::Reload, Way::Panel),
+    ("PORTAL_CONNECTIONS_KEEP_ALIVE", Apply::Reload, Way::Panel),
+    ("OIDC_KEY_ROTATION_DAYS", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_VIEW", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_ICONS", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_LIST", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_DETAILS", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_PANELS", Apply::Reload, Way::Panel),
 ];
 
 /// The setting `name`'s row of WAYS.
@@ -373,7 +386,7 @@ const OCSERV_DEFAULTS: &[(&str, &str)] = &[
 
 /// The value the setting `name` has in `conf`, in the form the panel stores
 /// it: ocserv's own for a yes-or-no option without a line, and empty for
-/// any other option ocserv.conf leaves at its default or does not hold.
+/// any other option ocserv.conf leaves at its default or does not contain.
 fn value_in(name: &str, way: Way, conf: &ServerConfig) -> String {
     let routes = conf.values("route");
     let own = |option: &str| match OCSERV_DEFAULTS.iter().find(|(known, _)| *known == option) {
@@ -470,7 +483,13 @@ pub fn build(
                 None => (Source::Default, value_in(spec.name, way, &conf)),
             },
         };
-        record.push((spec.name.to_owned(), apply, line.0, line.1));
+        // Other accounts can read the record, so it says only that a secret
+        // is set, as the image's entrypoint writes it.
+        let value = match spec.kind == server_settings::Kind::Secret && !line.1.is_empty() {
+            true => "set".to_owned(),
+            false => line.1,
+        };
+        record.push((spec.name.to_owned(), apply, line.0, value));
     }
     Ok((text, record))
 }
@@ -930,10 +949,15 @@ mod tests {
         for script in [
             "install.sh",
             "ocpanel.openrc",
+            "ocpanel-failover.openrc",
+            "ocpanel-witness.openrc",
             "host-smoke.sh",
+            "host-failover-smoke.sh",
             "package-postinstall.sh",
             "package-preremove.sh",
             "package-postremove.sh",
+            "witness-postinstall.sh",
+            "witness-preremove.sh",
             "build-packages.sh",
             "build-repositories.sh",
             "apk-index.sh",

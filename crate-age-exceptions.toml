@@ -1,5 +1,7 @@
 # Releases locked before they are 14 days old because each fixes a security
-# advisory, or is a release the fix requires.
+# advisory, or is a release the fix requires, or is a release of one of the
+# owner's own crates, marked first_party, or is a release one of those
+# requires, marked required_by with that crate and version.
 # scripts/check-crate-age.py accepts exactly the versions listed; every other
 # release in Cargo.lock still needs 14 days.
 
@@ -17,9 +19,9 @@ reason = "url 2.5.9, the fix, requires it; both are released together from the r
 
 [[exception]]
 crate = "lettre"
-version = "0.11.24"
-advisory = "RUSTSEC-2026-0560"
-reason = "Fixes RUSTSEC-2026-0560 to 0565 in the SMTP transport email alerts use: a man-in-the-middle forging replies after STARTTLS, command injection through a bare CR or LF in a message, mail for a quoted local part going to another address, panics on a blank EHLO line or a display name with CR or LF, and a server exhausting memory with an endless reply."
+version = "0.11.26"
+advisory = "RUSTSEC-2026-0669"
+reason = "Fixes RUSTSEC-2026-0665 to 0669 in the crate email alerts use: SMTP command injection through a line break in a command argument such as the EHLO name, header injection through CR or LF in a custom header name, a text body's LF to CRLF conversion taking time that grows with the square of its lines, predictable MIME boundaries on wasm32, and path traversal in FileTransport::read. It keeps the fixes for RUSTSEC-2026-0560 to 0565 that 0.11.24 brought to the SMTP transport."
 
 [[exception]]
 crate = "crypto-glue"
@@ -37,7 +39,7 @@ reason = "Fixes wrong scalar multiplications on attacker-chosen points in the AV
 crate = "age"
 version = "0.13.0"
 advisory = "RUSTSEC-2026-0620"
-reason = "The first age release on x25519-dalek 3, whose curve25519-dalek 5.1.0 is the fix, and on i18n-embed-fl 0.10 and crypto-bigint 0.7.11; it replaces the panel's hand-patched copy of age 0.11.5, which carried those fixes itself. Locked at once by the owner's ruling that dropping a patched copy of crypto code is a security change."
+reason = "The first age release on x25519-dalek 3, whose curve25519-dalek 5.1.0 is the fix, and on i18n-embed-fl 0.10 and crypto-bigint 0.7.11; it replaces the panel's hand-patched copy of age 0.11.5, which had those fixes itself. Locked at once by the owner's ruling that dropping a patched copy of crypto code is a security change."
 
 [[exception]]
 crate = "age-core"
@@ -52,7 +54,73 @@ advisory = "RUSTSEC-2026-0620"
 reason = "age 0.13.0, the fix, requires it; 0.15.1 does not satisfy age's requirement."
 
 [[exception]]
+crate = "serde_json"
+version = "1.0.157"
+advisory = "RUSTSEC-2026-0649"
+reason = "Fixes RUSTSEC-2026-0649, a RawValue deserialized from a Map that can contain more than one JSON value, and RUSTSEC-2026-0650, crafted input that overflows the stack past the nesting limit; the panel parses JSON from browsers, through webauthn-rs among others."
+
+[[exception]]
 crate = "pin-project-lite"
 version = "0.2.19"
 advisory = "https://github.com/taiki-e/pin-project-lite/releases/tag/v0.2.19"
 reason = "Fixes unsound parsing that let code break Pin's drop guarantee and bypass its checks; every earlier release is yanked, so cargo deny refuses 0.2.17, and no advisory id is assigned yet."
+
+[[exception]]
+crate = "ecdsa"
+version = "0.17.1"
+advisory = "https://github.com/RustCrypto/signatures/releases/tag/ecdsa/v0.17.1"
+reason = "Fixes P-521 prehash conversion in signing, verification and public key recovery: under 0.17.0, deterministic signatures over two chosen prehashes of 66 bytes or more could reuse a nonce and reveal the key. 0.17.0 is yanked, so cargo deny refuses it, and no advisory id is assigned yet. The panel reaches it through webauthn-rs, russh and age."
+
+[[exception]]
+crate = "email-encoding"
+version = "0.4.4"
+advisory = "RUSTSEC-2026-0669"
+reason = "lettre 0.11.26, the fix, requires 0.4.4."
+
+[[exception]]
+crate = "p521"
+version = "0.14.1"
+advisory = "RUSTSEC-2026-0662"
+reason = "Fixes RUSTSEC-2026-0662: with ecdsa 0.17.0, deterministic signatures over two chosen prehashes of 66 bytes or more could reuse a nonce and reveal a P-521 key. 0.14.1 requires ecdsa 0.17.1, and 0.14.0 is yanked, so cargo deny refuses it. The panel reaches it through webauthn-rs, russh and age."
+
+[[exception]]
+crate = "flynnel"
+version = "0.7.1"
+first_party = true
+reason = "The owner's Flynnel: backups compress their 1 MiB gzip members side by side on its pool's background lane, first published in 0.7.0; trex-re 0.4.1 requires 0.7.1."
+
+[[exception]]
+crate = "libc"
+version = "0.2.192"
+required_by = "flynnel 0.7.1"
+reason = "Flynnel 0.7.1 requires libc 0.2.192 or newer on Unix; the release adds platform bindings and fixes no advisory."
+
+[[exception]]
+crate = "trex-re"
+version = "0.4.1"
+first_party = true
+reason = "The owner's TREX: the Audit log's Pattern box reads each entry as JSON through its json cut and matches it, first published in 0.4.0; 0.4.1 compiles for 32-bit targets such as armv7, which the release builds."
+
+[[exception]]
+crate = "subetha-cxc"
+version = "0.7.1"
+first_party = true
+reason = "The owner's SubEtha: Claim, the atomic claim word the helper takes its service with in place of a Mutex, and a notifier wait that a signal does not end, which 0.7.1 adds."
+
+[[exception]]
+crate = "subetha-core"
+version = "0.7.1"
+first_party = true
+reason = "The owner's SubEtha: the web workers share their listeners' settings and caches through its SwapCell, and subetha-cxc 0.7.1 requires it."
+
+[[exception]]
+crate = "subetha-sidecar"
+version = "0.7.1"
+first_party = true
+reason = "The owner's SubEtha: subetha-cxc 0.7.1 requires it."
+
+[[exception]]
+crate = "subetha-pointers"
+version = "0.7.1"
+first_party = true
+reason = "The owner's SubEtha: subetha-cxc 0.7.1 requires it."

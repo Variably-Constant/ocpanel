@@ -1,0 +1,74 @@
+# The private GnuTLS of ocpanel's Debian packages, shared by ocserv's and
+# openconnect's debian/rules, which include it from debian/ after setting
+# private, the prefix it installs into, and jobs, and after including
+# /usr/share/dpkg/buildflags.mk. build_private_gnutls builds the source
+# package's leancrypto and gnutls components into $(private) with the options
+# of the Alpine package's APKBUILD: leancrypto as a shared library without the
+# parts GnuTLS does not use, its assembly or its test programs, then GnuTLS
+# with leancrypto. When NETTLE_VERSION is set, as openconnect's build.sh sets
+# it for a release whose own nettle is older than GnuTLS needs, the source
+# package has a nettle component too, which builds into $(private) first and
+# which GnuTLS then finds there through pkg-config. clean_private_gnutls
+# removes what that leaves in the tree.
+
+# leancrypto sets _FORTIFY_SOURCE itself, at 3 where the compiler supports
+# it, and meson keeps only the last of identical -U flags, so the build
+# flags' fortify definition stays out of its CPPFLAGS.
+leancrypto_cppflags := $(filter-out -D_FORTIFY_SOURCE=%,$(CPPFLAGS))
+# glibc's fortified declarations make GnuTLS's own source print
+# -Wformat-truncation and -Wunused-result warnings, in its X.509 code,
+# gnutls-serv and its tests. Both are silenced for GnuTLS alone, and
+# format-security stays an error.
+gnutls_cflags := $(CFLAGS) -Wno-format-truncation -Wno-unused-result
+
+ifneq ($(NETTLE_VERSION),)
+# The shared libraries alone, without the manual, which needs makeinfo, or
+# the benchmark's link to OpenSSL.
+define build_private_nettle
+	cd nettle && ./configure --prefix=$(private) --libdir=$(private)/lib \
+		--disable-static --disable-documentation --disable-openssl
+	$(MAKE) -C nettle -j$(jobs)
+	$(MAKE) -C nettle install
+endef
+gnutls_pkg_config := PKG_CONFIG_PATH=$(private)/lib/pkgconfig
+endif
+
+define build_private_gnutls
+	$(build_private_nettle)
+	cd leancrypto && CPPFLAGS="$(leancrypto_cppflags)" meson setup build \
+		--prefix=$(private) --libdir=lib --buildtype=plain \
+		-Ddefault_library=shared -Ddisable-asm=true -Dapps=disabled -Dtests=disabled \
+		-Dascon=disabled -Dascon_keccak=disabled \
+		-Dbike_5=disabled -Dbike_3=disabled -Dbike_1=disabled \
+		-Dkyber_x25519=disabled -Ddilithium_ed25519=disabled \
+		-Dslh_dsa_ascon_128s=disabled -Dslh_dsa_ascon_128f=disabled \
+		-Dx509_parser=disabled -Dx509_generator=disabled \
+		-Dx509_csr_parser=disabled -Dx509_csr_generator=disabled \
+		-Dpkcs7_parser=disabled -Dpkcs7_generator=disabled \
+		-Dpkcs8_parser=disabled -Dpkcs8_generator=disabled \
+		-Dsha2-256=disabled \
+		-Daes_block=disabled -Daes_gcm=disabled -Daes_cbc=disabled -Daes_ctr=disabled \
+		-Daes_xts=disabled -Daes_kw=disabled \
+		-Dchacha20=disabled -Dchacha20poly1305=disabled -Dchacha20_drng=disabled \
+		-Ddrbg_ctr=disabled -Ddrbg_hash=disabled -Ddrbg_hmac=disabled -Dhash_crypt=disabled \
+		-Dhmac=disabled -Dhkdf=disabled \
+		-Dkdf_ctr=disabled -Dkdf_fb=disabled -Dkdf_dpi=disabled -Dpbkdf2=disabled \
+		-Dkmac_drng=disabled -Dcshake_drng=disabled -Dhotp=disabled -Dtotp=disabled
+	meson compile -C leancrypto/build -j $(jobs)
+	meson install -C leancrypto/build
+	cd gnutls && $(gnutls_pkg_config) CFLAGS="$(gnutls_cflags)" \
+		LEANCRYPTO_CFLAGS="-I$(private)/include" \
+		LEANCRYPTO_LIBS="-L$(private)/lib -lleancrypto" \
+		./configure --prefix=$(private) --sysconfdir=/etc --enable-ktls \
+		--disable-openssl-compatibility --disable-rpath --disable-static \
+		--disable-valgrind-tests --disable-doc --disable-cxx --disable-gcc-warnings \
+		--with-leancrypto --with-default-trust-store-file=/etc/ssl/certs/ca-certificates.crt
+	$(MAKE) -C gnutls -j$(jobs)
+	$(MAKE) -C gnutls install
+endef
+
+define clean_private_gnutls
+	rm -rf leancrypto/build
+	if [ -f gnutls/Makefile ]; then $(MAKE) -C gnutls distclean; fi
+	if [ -f nettle/Makefile ]; then $(MAKE) -C nettle distclean; fi
+endef

@@ -18,7 +18,7 @@ use crate::events::{EventLog, Logged};
 use crate::files;
 use crate::occtl::Session;
 
-/// The file in the data directory that carries the history from the
+/// The file in the data directory that keeps the history from the
 /// helper's stop to its next start.
 pub const SAVED_FILE: &str = "history.json";
 
@@ -47,6 +47,8 @@ pub struct History {
     /// Each session's counters (sent, received) at the previous sample.
     previous: HashMap<u64, (u64, u64)>,
     previous_time: Option<u64>,
+    /// How many samples have been added, kept or not.
+    taken: u64,
 }
 
 impl History {
@@ -61,6 +63,7 @@ impl History {
             samples: VecDeque::new(),
             previous: HashMap::new(),
             previous_time: None,
+            taken: 0,
         })
     }
 
@@ -69,14 +72,33 @@ impl History {
         self.interval
     }
 
+    /// How many samples the history keeps at most.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn samples(&self) -> Vec<Sample> {
         self.samples.iter().cloned().collect()
+    }
+
+    /// How many samples have been added, kept or not: the place of the
+    /// newest in the order they were added.
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// The newest `count` samples kept, oldest first.
+    pub fn newest(&self, count: usize) -> impl Iterator<Item = &Sample> {
+        self.samples
+            .iter()
+            .skip(self.samples.len().saturating_sub(count))
     }
 
     /// Fills the history with `samples` as if they had been taken, for the
     /// development server's charts.
     #[cfg(debug_assertions)]
     pub fn backfill(&mut self, samples: Vec<Sample>) {
+        self.taken += samples.len() as u64;
         self.samples.extend(samples);
         while self.samples.len() > self.capacity {
             self.samples.pop_front();
@@ -121,6 +143,7 @@ impl History {
             to_clients: elapsed.map(|seconds| sent_total / seconds),
             from_clients: elapsed.map(|seconds| received_total / seconds),
         });
+        self.taken += 1;
         while self.samples.len() > self.capacity {
             self.samples.pop_front();
         }
@@ -132,11 +155,12 @@ impl History {
     /// Takes in `samples` a stop saved, on a history nothing has been
     /// recorded in: those of the hours it keeps at `now`, and none later than
     /// `now`, in time order. The next sample sets a new baseline, since no
-    /// session's counters are carried over.
+    /// session's counters are kept.
     pub fn restore(&mut self, mut samples: Vec<Sample>, now: u64) {
         let oldest = now.saturating_sub(self.keep);
         samples.retain(|sample| (oldest..=now).contains(&sample.time));
         samples.sort_by_key(|sample| sample.time);
+        self.taken += samples.len() as u64;
         self.samples.extend(samples);
         while self.samples.len() > self.capacity {
             self.samples.pop_front();

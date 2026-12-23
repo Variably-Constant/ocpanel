@@ -24,4 +24,11 @@ The secret is ocserv.conf's own; the [admin panel](../use-the-admin-panel/) does
 
 ## Cisco clients
 
-Cisco Secure Client and AnyConnect probe the server address without the secret to detect captive portals. Turn off captive portal detection in the client's profile for it to connect to a camouflaged server.
+Cisco Secure Client and AnyConnect on a computer check the server address without the secret to detect captive portals, and stop when camouflage refuses it. `ocpanel anyconnect-profile` writes an AnyConnect profile that turns on Disable Captive Portal Detection and gives the address with the secret:
+
+```bash
+sudo env CAMOUFLAGE_SECRET=7c1e9a0b4f2d VPN_ADDRESS=vpn.example.com:4443 \
+    ocpanel anyconnect-profile /etc/ocserv/vpn.example.com.xml
+```
+
+With `user-profile = /etc/ocserv/vpn.example.com.xml` in ocserv.conf, ocserv sends it to each Cisco client that connects. A client gets it only then, so put the file in Cisco Secure Client's profile folder before the first connection: `%ProgramData%\Cisco\Cisco Secure Client\VPN\Profile` on Windows, `/opt/cisco/secureclient/vpn/profile` on macOS and Linux. The user portal's Connect page offers it to download.

@@ -115,11 +115,11 @@ impl RelyingParty {
     /// against the registration's state.
     pub fn finish_registration(
         &self,
-        answer: &str,
+        response: &str,
         state: &PasskeyRegistration,
     ) -> Result<Passkey, Refused> {
         let credential: RegisterPublicKeyCredential =
-            serde_json::from_str(answer).map_err(|error| {
+            serde_json::from_str(response).map_err(|error| {
                 Refused(format!("the browser's reply is not a new passkey: {error}"))
             })?;
         self.webauthn
@@ -167,10 +167,10 @@ impl RelyingParty {
     /// sign-in's state: which passkey signed, and its new counter.
     pub fn finish_sign_in(
         &self,
-        answer: &str,
+        response: &str,
         state: &PasskeyAuthentication,
     ) -> Result<AuthenticationResult, Refused> {
-        let credential: PublicKeyCredential = serde_json::from_str(answer).map_err(|error| {
+        let credential: PublicKeyCredential = serde_json::from_str(response).map_err(|error| {
             Refused(format!(
                 "the browser's reply is not a passkey signature: {error}"
             ))
@@ -323,7 +323,7 @@ pub mod tests {
         /// The IDs of the passkeys it registered, which it offers at a prompt
         /// that lists none, as a browser offers the discoverable passkeys it
         /// stores.
-        held: Vec<String>,
+        registered: Vec<String>,
     }
 
     impl Browser {
@@ -331,14 +331,14 @@ pub mod tests {
             Browser {
                 origin: Url::parse(origin).unwrap(),
                 key: SoftPasskey::new(true),
-                held: Vec::new(),
+                registered: Vec::new(),
             }
         }
 
         /// The browser's response to a registration prompt, as JSON.
         pub fn register(&mut self, options: &str) -> String {
             let options: CreationChallengeResponse = serde_json::from_str(options).unwrap();
-            self.answer_registration(options)
+            self.respond_to_registration(options)
         }
 
         /// The browser's response to a prompt for a discoverable passkey. The
@@ -354,27 +354,28 @@ pub mod tests {
             );
             selection.require_resident_key = false;
             selection.resident_key = None;
-            self.answer_registration(options)
+            self.respond_to_registration(options)
         }
 
-        fn answer_registration(&mut self, options: CreationChallengeResponse) -> String {
-            let answer = self
+        fn respond_to_registration(&mut self, options: CreationChallengeResponse) -> String {
+            let credential = self
                 .key
                 .do_registration(self.origin.clone(), options)
                 .unwrap();
-            let answer = serde_json::to_value(&answer).unwrap();
-            self.held.push(answer["rawId"].as_str().unwrap().to_owned());
-            answer.to_string()
+            let credential = serde_json::to_value(&credential).unwrap();
+            self.registered
+                .push(credential["rawId"].as_str().unwrap().to_owned());
+            credential.to_string()
         }
 
         /// The browser's response to a sign-in prompt, as JSON.
         pub fn sign(&mut self, options: &str) -> String {
             let options: RequestChallengeResponse = serde_json::from_str(options).unwrap();
-            let answer = self
+            let credential = self
                 .key
                 .do_authentication(self.origin.clone(), options)
                 .unwrap();
-            serde_json::to_string(&answer).unwrap()
+            serde_json::to_string(&credential).unwrap()
         }
 
         /// The browser's response to a sign-in prompt that lists no passkeys:
@@ -387,7 +388,7 @@ pub mod tests {
                 "the prompt lists passkeys"
             );
             *listed = self
-                .held
+                .registered
                 .iter()
                 .map(|id| serde_json::json!({ "type": "public-key", "id": id }))
                 .collect();
@@ -524,9 +525,9 @@ pub mod tests {
         let (with_one, _state) = party.begin_unlisted_sign_in(&[passkey]).unwrap();
         let (with_none, nothing) = party.begin_unlisted_sign_in(&[]).unwrap();
         assert_eq!(without_challenge(&with_one), without_challenge(&with_none));
-        let answer = browser.sign_unlisted(&with_none);
+        let response = browser.sign_unlisted(&with_none);
         assert!(
-            party.finish_sign_in(&answer, &nothing).is_err(),
+            party.finish_sign_in(&response, &nothing).is_err(),
             "a prompt for no passkeys accepted a reply"
         );
     }

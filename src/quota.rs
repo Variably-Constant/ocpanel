@@ -1235,6 +1235,7 @@ mod tests {
             received: Some(received),
             sent: Some(sent),
             udp: false,
+            tls_group: None,
             method: None,
         }
     }

@@ -1,0 +1,47 @@
+baseURL: https://ocpanel.app/
+locale: en
+title: ocpanel
+disableKinds: [taxonomy, term, rss]
+enableRobotsTXT: true
+
+# build.json names the commit the site was built from (HUGO_PARAMS_COMMIT),
+# which the deploy compares with what the live server serves.
+outputFormats:
+  buildinfo:
+    baseName: build
+    mediaType: application/json
+    isPlainText: true
+    notAlternative: true
+outputs:
+  home: [HTML, buildinfo]
+
+# The panel's assets folder is mounted as assets/panel, so the site takes its
+# fonts, logo and color tokens from the files the panel ships.
+module:
+  mounts:
+    - source: assets
+      target: assets
+    - source: ../assets
+      target: assets/panel
+
+markup:
+  goldmark:
+    renderer:
+      unsafe: false
+
+imaging:
+  resampleFilter: Lanczos
+  avif:
+    quality: 80
+  webp:
+    quality: 80
+
+params:
+  description: A web admin panel and user portal for an OpenConnect VPN server.
+  repository: https://github.com/Variably-Constant/ocpanel
+  releases: https://github.com/Variably-Constant/ocpanel/releases
+  docs: https://docs.ocpanel.app/
+  # The demo's address once demo.ocpanel.app is live; empty hides every
+  # link to it.
+  demo: ""
+  portalDemo: ""

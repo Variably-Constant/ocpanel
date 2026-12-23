@@ -5,7 +5,7 @@
 //! disconnect, and when an admin applies a policy.
 //!
 //! Each end of a rule that names addresses becomes a set of its own, filled
-//! with the networks it holds and the VPN addresses of the users and groups
+//! with the networks it contains and the VPN addresses of the users and groups
 //! it names, so a rule stays as it is while sessions come and go. Each rule
 //! counts its matches in a named counter, which outlives the rebuilds, so a
 //! rule's count starts over only when the rule goes or the firewall starts.
@@ -83,10 +83,10 @@ fn set_name(id: u64, source: bool, v4: bool) -> String {
 enum Side {
     /// Every address.
     Any,
-    /// Whatever a tunnel carries: as a destination, a packet routed into a
+    /// Whatever comes through a tunnel: as a destination, a packet routed into a
     /// tunnel.
     Tunnel,
-    /// The addresses of each family; empty where it holds none.
+    /// The addresses of each family; empty where it has none.
     Addresses { v4: Vec<String>, v6: Vec<String> },
 }
 
@@ -104,7 +104,7 @@ impl Side {
     }
 }
 
-/// The networks and session addresses `members` holds, IPv4 and IPv6, each
+/// The networks and session addresses `members` contains, IPv4 and IPv6, each
 /// once, sorted.
 fn addresses(members: &Members, sessions: &Sessions) -> (Vec<String>, Vec<String>) {
     let mut v4 = BTreeSet::new();
@@ -116,7 +116,7 @@ fn addresses(members: &Members, sessions: &Sessions) -> (Vec<String>, Vec<String
     for network in &members.networks {
         add(*network);
     }
-    let held = members
+    let session_addresses = members
         .users
         .iter()
         .filter_map(|user| sessions.users.get(user))
@@ -126,7 +126,7 @@ fn addresses(members: &Members, sessions: &Sessions) -> (Vec<String>, Vec<String
                 .iter()
                 .filter_map(|group| sessions.groups.get(group)),
         );
-    for addresses in held {
+    for addresses in session_addresses {
         for address in addresses {
             add(Network::host(*address));
         }
@@ -374,7 +374,7 @@ type IptablesEnd = (String, Option<(String, Vec<String>)>);
 /// reads them, for an input that declares the chain, and the ipset sets
 /// they read: an end that names addresses matches a set of them, which
 /// `ipset_script` loads and the sync refills as sessions come and go, so a
-/// rule stays one rule whatever its ends hold. Every rule carries a
+/// rule stays one rule whatever its ends contain. Every rule has a
 /// comment naming the policy rule, which the hit counts add up by.
 pub fn iptables_input(input: &Input, v4: bool) -> (String, IpsetSets) {
     let allow = match crate::firewall::plain_host() {

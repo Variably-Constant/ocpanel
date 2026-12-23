@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::console::Level;
 use crate::files;
 use crate::location::Device;
 use crate::occtl::Session;
@@ -110,7 +111,7 @@ pub enum What {
         /// The rule's id.
         rule: u64,
         allowed: bool,
-        /// The VPN user whose session held the source address; none when no
+        /// The VPN user whose session had the source address; none when no
         /// session did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
@@ -134,7 +135,7 @@ pub enum What {
         category: Option<String>,
         /// The rule's priority, 1 the most severe.
         priority: u8,
-        /// The VPN user whose session held either address; none when no
+        /// The VPN user whose session had either address; none when no
         /// session did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
@@ -148,6 +149,87 @@ pub enum What {
         /// "TCP", "UDP", "ICMP" and the like, as Suricata names it.
         protocol: String,
     },
+}
+
+/// A kind of live event, as an alert channel takes it: one for each kind of
+/// [`What`], named as the event's `kind` field names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Live {
+    Connected,
+    Disconnected,
+    SignInFailed,
+    Banned,
+    LocationRefused,
+    LocationFlagged,
+    LocationUnchecked,
+    FirewallMatch,
+    IntrusionAlert,
+}
+
+impl Live {
+    /// Every kind, in the order the Alerts page lists them.
+    pub const ALL: [Live; 9] = [
+        Live::Connected,
+        Live::Disconnected,
+        Live::SignInFailed,
+        Live::Banned,
+        Live::LocationRefused,
+        Live::LocationFlagged,
+        Live::LocationUnchecked,
+        Live::FirewallMatch,
+        Live::IntrusionAlert,
+    ];
+
+    /// The kind of `what`.
+    pub fn of(what: &What) -> Live {
+        match what {
+            What::Connected { .. } => Live::Connected,
+            What::Disconnected { .. } => Live::Disconnected,
+            What::SignInFailed { .. } => Live::SignInFailed,
+            What::Banned { .. } => Live::Banned,
+            What::LocationRefused { .. } => Live::LocationRefused,
+            What::LocationFlagged { .. } => Live::LocationFlagged,
+            What::LocationUnchecked { .. } => Live::LocationUnchecked,
+            What::FirewallMatch { .. } => Live::FirewallMatch,
+            What::IntrusionAlert { .. } => Live::IntrusionAlert,
+        }
+    }
+
+    /// The kind's name in forms and in the events a webhook receives.
+    pub fn key(self) -> &'static str {
+        match self {
+            Live::Connected => "connected",
+            Live::Disconnected => "disconnected",
+            Live::SignInFailed => "sign_in_failed",
+            Live::Banned => "banned",
+            Live::LocationRefused => "location_refused",
+            Live::LocationFlagged => "location_flagged",
+            Live::LocationUnchecked => "location_unchecked",
+            Live::FirewallMatch => "firewall_match",
+            Live::IntrusionAlert => "intrusion_alert",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Live> {
+        Live::ALL.into_iter().find(|kind| kind.key() == key)
+    }
+
+    /// The kind as the Alerts page names it, and as a message with one
+    /// event of the kind is titled.
+    pub fn label(self) -> &'static str {
+        match self {
+            Live::Connected => "VPN session started",
+            Live::Disconnected => "VPN session ended",
+            Live::SignInFailed => "VPN sign-in refused",
+            Live::Banned => "Address banned",
+            Live::LocationRefused => "Location check refused a sign-in",
+            Live::LocationFlagged => "Location check flagged a sign-in",
+            Live::LocationUnchecked => "Location check could not run",
+            Live::FirewallMatch => "Firewall rule matched",
+            Live::IntrusionAlert => "Intrusion alert",
+        }
+    }
 }
 
 impl What {
@@ -339,16 +421,19 @@ impl Spool {
     }
 }
 
-/// Copies ocserv's log from `input` to `output` line by line, exactly as
-/// written, and leaves each failed sign-in and ban it reports in `spool`,
-/// stamped with `now`. Ends at the end of the input. An output that cannot
-/// be written ends it with an error, since ocserv must not run without its
-/// log; an event that cannot be recorded is reported on the output.
+/// Writes each line of ocserv's log from `input` to `output` as `shape`
+/// makes it from the line's level, source and text: WARN for a failed
+/// sign-in or a ban, INFO for any other line, from ocserv. Leaves each failed
+/// sign-in and ban in `spool`, when there is one, stamped with `now`. Ends at
+/// the end of the input. An output that cannot be written ends it with an
+/// error, since ocserv must not run without its log; an event that cannot be
+/// recorded is reported on the output, as a WARN line from log-relay.
 pub fn relay(
     input: &mut impl BufRead,
     output: &mut impl Write,
-    spool: &Spool,
+    spool: Option<&Spool>,
     now: impl Fn() -> Result<u64, String>,
+    shape: impl Fn(Level, &str, &str) -> String,
 ) -> Result<(), String> {
     let mut line = Vec::new();
     loop {
@@ -359,19 +444,33 @@ pub fn relay(
         if read == 0 {
             return Ok(());
         }
-        output
-            .write_all(&line)
-            .and_then(|()| output.flush())
-            .map_err(|error| format!("the container log could not be written: {error}"))?;
-        if let Err(error) = record_log_line(&String::from_utf8_lossy(&line), spool, &now) {
-            output
-                .write_all(
-                    format!("ocpanel log-relay: an event was not recorded: {error}\n").as_bytes(),
-                )
-                .and_then(|()| output.flush())
-                .map_err(|error| format!("the container log could not be written: {error}"))?;
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches(['\n', '\r']);
+        let (level, recorded) = match What::from_log_line(text) {
+            Ok(Some(what)) => (
+                Level::Warn,
+                match spool {
+                    Some(spool) => now().and_then(|time| spool.write(&Event { time, what })),
+                    None => Ok(()),
+                },
+            ),
+            Ok(None) => (Level::Info, Ok(())),
+            Err(problem) => (Level::Info, Err(problem)),
+        };
+        write_line(output, &shape(level, "ocserv", text))?;
+        if let Err(problem) = recorded {
+            let message = format!("an event was not recorded: {problem}");
+            write_line(output, &shape(Level::Warn, "log-relay", &message))?;
         }
     }
+}
+
+/// Writes `text` and a line break to the container log at once.
+fn write_line(output: &mut impl Write, text: &str) -> Result<(), String> {
+    output
+        .write_all(format!("{text}\n").as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(|error| format!("the container log could not be written: {error}"))
 }
 
 /// Leaves the failed sign-in or ban a line of ocserv's log reports in
@@ -406,17 +505,17 @@ pub fn syslog_message(line: &str) -> Option<&str> {
 }
 
 /// Names the VPN user behind each firewall match and intrusion alert in
-/// `events` that has none: the user whose session in `sessions` held the
+/// `events` that has none: the user whose session in `sessions` had the
 /// match's source address, or either of the alert's addresses.
 pub fn name_users(events: &mut [Event], sessions: &[Session]) {
-    let holder = |address: &str| {
+    let user_of = |address: &str| {
         sessions
             .iter()
             .find(|session| {
                 [&session.vpn_ipv4, &session.vpn_ipv6]
                     .into_iter()
                     .flatten()
-                    .any(|held| same_address(held, address))
+                    .any(|own| same_address(own, address))
             })
             .map(|session| session.user.clone())
     };
@@ -424,17 +523,17 @@ pub fn name_users(events: &mut [Event], sessions: &[Session]) {
         if let What::FirewallMatch { user, from, .. } = &mut event.what
             && user.is_none()
         {
-            *user = holder(from);
+            *user = user_of(from);
         }
         if let What::IntrusionAlert { user, from, to, .. } = &mut event.what
             && user.is_none()
         {
-            *user = holder(from).or_else(|| holder(to));
+            *user = user_of(from).or_else(|| user_of(to));
         }
     }
 }
 
-/// Whether `events` holds a firewall match or an intrusion alert whose user
+/// Whether `events` contains a firewall match or an intrusion alert whose user
 /// is not named yet.
 pub fn names_wanted(events: &[Event]) -> bool {
     events.iter().any(|event| {
@@ -524,6 +623,53 @@ impl EventLog {
     /// Every event kept, oldest first.
     pub fn kept(&self) -> impl DoubleEndedIterator<Item = &Logged> {
         self.events.iter()
+    }
+
+    /// The number the newest event took; 0 before the first.
+    pub fn newest(&self) -> u64 {
+        self.next - 1
+    }
+
+    /// The number of the oldest event kept, or of the next to come when
+    /// none is kept.
+    pub fn oldest(&self) -> u64 {
+        match self.events.front() {
+            Some(logged) => logged.number,
+            None => self.next,
+        }
+    }
+}
+
+impl What {
+    /// The VPN users the event names.
+    pub fn users(&self) -> Vec<&str> {
+        match self {
+            What::Connected { user, .. }
+            | What::Disconnected { user, .. }
+            | What::SignInFailed { user, .. }
+            | What::LocationRefused { user, .. }
+            | What::LocationFlagged { user, .. }
+            | What::LocationUnchecked { user, .. } => vec![user.as_str()],
+            What::FirewallMatch { user, .. } | What::IntrusionAlert { user, .. } => {
+                user.as_deref().into_iter().collect()
+            }
+            What::Banned { .. } => Vec::new(),
+        }
+    }
+
+    /// The signature an intrusion alert is of.
+    pub fn signature(&self) -> Option<u64> {
+        match self {
+            What::IntrusionAlert { sid, .. } => Some(*sid),
+            What::Connected { .. }
+            | What::Disconnected { .. }
+            | What::SignInFailed { .. }
+            | What::Banned { .. }
+            | What::LocationRefused { .. }
+            | What::LocationFlagged { .. }
+            | What::LocationUnchecked { .. }
+            | What::FirewallMatch { .. } => None,
+        }
     }
 }
 
@@ -726,26 +872,42 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_copies_every_line_and_spools_the_events() {
+    fn the_relay_writes_every_line_with_its_level_and_spools_the_events() {
         let dir = TestDir::new();
         let spool = Spool::new(dir.path().to_path_buf());
         let log = "ocserv started\n\
-                   worker[jo]: 203.0.113.9 worker-auth.c:2251: failed authentication for 'jo'\n\
+                   worker[jo]: 203.0.113.9 worker-auth.c:2251: failed authentication for 'jo'\r\n\
                    main: added IP 'broken (with score\n\
                    main: added IP '203.0.113.9' (with score 80) to ban list, will be reset at: x\n\
                    a last line without an end";
         let mut output = Vec::new();
-        relay(&mut Cursor::new(log), &mut output, &spool, || {
-            Ok(1_795_669_200)
-        })
+        relay(
+            &mut Cursor::new(log),
+            &mut output,
+            Some(&spool),
+            || Ok(1_795_669_200),
+            |level, source, text| format!("{level:?} {source}: {text}"),
+        )
         .unwrap();
         let written = String::from_utf8(output).unwrap();
-        let (warnings, copied): (Vec<&str>, Vec<&str>) = written
-            .lines()
-            .partition(|line| line.starts_with("ocpanel log-relay:"));
-        assert_eq!(copied, log.lines().collect::<Vec<_>>());
-        assert_eq!(warnings.len(), 1, "{written}");
-        assert!(written.ends_with("a last line without an end"), "{written}");
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            [
+                "Info ocserv: ocserv started",
+                "Warn ocserv: worker[jo]: 203.0.113.9 worker-auth.c:2251: failed authentication \
+                 for 'jo'",
+                "Info ocserv: main: added IP 'broken (with score",
+                "Warn log-relay: an event was not recorded: a ban line is not in the form \
+                 ocserv writes: main: added IP 'broken (with score",
+                "Warn ocserv: main: added IP '203.0.113.9' (with score 80) to ban list, will be \
+                 reset at: x",
+                "Info ocserv: a last line without an end",
+            ]
+        );
+        assert!(
+            written.ends_with("a last line without an end\n"),
+            "{written}"
+        );
         let drained = spool.drain();
         assert!(drained.problems.is_empty(), "{:?}", drained.problems);
         let kinds: Vec<&What> = drained.events.iter().map(|event| &event.what).collect();
@@ -754,6 +916,27 @@ mod tests {
             [What::SignInFailed { .. }, What::Banned { score: 80, .. }]
         ));
         assert!(spool.drain().events.is_empty());
+    }
+
+    #[test]
+    fn without_a_spool_the_relay_shapes_every_line_and_records_nothing() {
+        let log = "ocserv started\n\
+                   worker[jo]: 203.0.113.9 worker-auth.c:2251: failed authentication for 'jo'\n";
+        let mut output = Vec::new();
+        relay(
+            &mut Cursor::new(log),
+            &mut output,
+            None,
+            || Err("no clock is read without a spool".to_owned()),
+            |level, source, text| format!("{level:?} {source}: {text}"),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Info ocserv: ocserv started\n\
+             Warn ocserv: worker[jo]: 203.0.113.9 worker-auth.c:2251: failed authentication \
+             for 'jo'\n"
+        );
     }
 
     #[test]
@@ -800,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_and_alerts_are_named_for_the_sessions_holding_their_addresses() {
+    fn matches_and_alerts_are_named_for_the_sessions_with_their_addresses() {
         let session = |user: &str, vpn_ipv4: &str, vpn_ipv6: &str| Session {
             id: 1,
             user: user.to_owned(),
@@ -815,6 +998,7 @@ mod tests {
             received: None,
             sent: None,
             udp: false,
+            tls_group: None,
             method: None,
         };
         let sessions = [
@@ -895,5 +1079,22 @@ mod tests {
             "/run/events"
         };
         assert_eq!(spool_dir(get(absolute)).unwrap(), PathBuf::from(absolute));
+    }
+
+    #[test]
+    fn a_live_kind_is_named_as_its_event_is() {
+        for kind in Live::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.key());
+            assert_eq!(Live::parse(kind.key()), Some(kind));
+        }
+        let what = What::Banned {
+            address: "203.0.113.9".to_owned(),
+            score: 80,
+        };
+        assert_eq!(
+            serde_json::to_value(&what).unwrap()["kind"],
+            Live::of(&what).key()
+        );
+        assert_eq!(Live::parse("nothing"), None);
     }
 }

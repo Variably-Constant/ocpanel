@@ -18,11 +18,13 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use zeroize::Zeroize;
 
 use crate::config::Host;
+use crate::events::Live;
 use crate::net::Network;
-use crate::{clock, files, store, units};
+use crate::{audit_actions, clock, files, store, units};
 
 /// The version of alerts.json this program reads and writes.
 const FORMAT_VERSION: u32 = 1;
@@ -35,7 +37,7 @@ pub const MAX_CHANNELS: usize = 10;
 pub const COMBINE_SECONDS: u64 = 60;
 
 /// Seconds after a message's first try at which its second and third tries
-/// start; a message whose third try fails is given up.
+/// start; a message whose third try fails is dropped.
 pub const RETRY_AFTER: [u64; 2] = [60, 600];
 
 /// How long one try may wait to connect, and how long it may take in all.
@@ -45,6 +47,25 @@ pub const TRY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest text of one message, in characters: Discord's limit, the
 /// smallest of the services alerts go to.
 pub const MAX_TEXT: usize = 2000;
+
+/// The longest text and title of one Pushover message, in characters:
+/// Pushover's own limits.
+pub const PUSHOVER_MAX_TEXT: usize = 1024;
+pub const PUSHOVER_MAX_TITLE: usize = 250;
+
+/// The Pushover priorities a channel may send at, with their names in
+/// Pushover's documentation: every one but Emergency, which repeats until
+/// someone acknowledges it.
+pub const PUSHOVER_PRIORITIES: [(i8, &str); 4] =
+    [(-2, "Lowest"), (-1, "Low"), (0, "Normal"), (1, "High")];
+
+/// The priority a new Pushover channel starts on: Normal.
+pub const PUSHOVER_DEFAULT_PRIORITY: i8 = 0;
+
+/// The highest Gotify priority, and the one a new Gotify channel starts on,
+/// which the Gotify Android app sounds and vibrates for.
+pub const GOTIFY_MAX_PRIORITY: u8 = 10;
+pub const GOTIFY_DEFAULT_PRIORITY: u8 = 8;
 
 /// The most alerts one message contains; those after them are only counted.
 const MAX_LINES: usize = 50;
@@ -136,7 +157,7 @@ impl Topic {
     }
 
     /// What a message with one alert of the topic is titled.
-    fn heading(self) -> &'static str {
+    pub fn heading(self) -> &'static str {
         match self {
             Topic::Blocks => "automatic block",
             Topic::SignIns => "sign-in from outside",
@@ -202,9 +223,45 @@ pub enum Target {
     },
     /// A Telegram chat, through the admin's own bot.
     Telegram { token: Secret, chat: String },
-    /// A URL alerts are posted to: Discord, Slack, Gotify, Home Assistant
-    /// and the like. Its path or query usually contains a token.
-    Webhook { url: Secret },
+    /// A URL alerts are posted to: Discord, Slack, Home Assistant and the
+    /// like. Its path or query usually contains a token. `token`
+    /// goes in an Authorization header as a bearer token, and `signing`
+    /// keys the signature header each message carries.
+    Webhook {
+        url: Secret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<Secret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signing: Option<Secret>,
+    },
+    /// A Microsoft Teams channel or chat, through the URL of a Workflows
+    /// webhook, whose query holds the signature that admits a post.
+    Teams { url: Secret },
+    /// An application on the admin's own Gotify server, by its token, at
+    /// `priority`, or at the application's default priority when none.
+    Gotify {
+        server: String,
+        token: Secret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<u8>,
+    },
+    /// A Pushover user or group key, through the admin's own Pushover
+    /// application's token, at `priority`, one of PUSHOVER_PRIORITIES.
+    Pushover {
+        user: Secret,
+        token: Secret,
+        priority: i8,
+    },
+    /// A Matrix room, through an account on the admin's homeserver whose
+    /// access token the channel sends with: `room` as the admin entered it,
+    /// an ID or an alias, and `room_id` the ID the homeserver answered when
+    /// the account last joined it.
+    Matrix {
+        server: String,
+        room: String,
+        token: Secret,
+        room_id: String,
+    },
     /// An email address, through the panel's mail server.
     Email { address: String },
 }
@@ -216,6 +273,10 @@ impl Target {
             Target::Ntfy { .. } => "ntfy",
             Target::Telegram { .. } => "Telegram",
             Target::Webhook { .. } => "webhook",
+            Target::Teams { .. } => "Microsoft Teams",
+            Target::Gotify { .. } => "Gotify",
+            Target::Pushover { .. } => "Pushover",
+            Target::Matrix { .. } => "Matrix",
             Target::Email { .. } => "email",
         }
     }
@@ -226,7 +287,25 @@ impl Target {
             Target::Ntfy { .. } => "an ntfy",
             Target::Telegram { .. } => "a Telegram",
             Target::Webhook { .. } => "a webhook",
+            Target::Teams { .. } => "a Microsoft Teams",
+            Target::Gotify { .. } => "a Gotify",
+            Target::Pushover { .. } => "a Pushover",
+            Target::Matrix { .. } => "a Matrix",
             Target::Email { .. } => "an email",
+        }
+    }
+
+    /// The longest text one of its messages may have, in characters.
+    pub fn max_text(&self) -> usize {
+        match self {
+            Target::Pushover { .. } => PUSHOVER_MAX_TEXT,
+            Target::Ntfy { .. }
+            | Target::Telegram { .. }
+            | Target::Webhook { .. }
+            | Target::Teams { .. }
+            | Target::Gotify { .. }
+            | Target::Matrix { .. }
+            | Target::Email { .. } => MAX_TEXT,
         }
     }
 
@@ -246,7 +325,47 @@ impl Target {
                 format!("{}, topic {}{token}", authority_of(server), topic.hint())
             }
             Target::Telegram { chat, .. } => format!("chat {chat}"),
-            Target::Webhook { url } => format!("{} {}", authority_of(url.expose()), url.hint()),
+            Target::Webhook {
+                url,
+                token,
+                signing,
+            } => {
+                let token = match token {
+                    Some(_token) => ", with a bearer token",
+                    None => "",
+                };
+                let signed = match signing {
+                    Some(_secret) => ", signed",
+                    None => "",
+                };
+                format!(
+                    "{} {}{token}{signed}",
+                    authority_of(url.expose()),
+                    url.hint()
+                )
+            }
+            Target::Teams { url } => format!("{} {}", authority_of(url.expose()), url.hint()),
+            Target::Gotify {
+                server,
+                token,
+                priority,
+            } => {
+                let priority = match priority {
+                    Some(priority) => format!("priority {priority}"),
+                    None => "the app's priority".to_owned(),
+                };
+                format!("{}, app {}, {priority}", authority_of(server), token.hint())
+            }
+            Target::Pushover { user, priority, .. } => {
+                format!(
+                    "user {}, {}",
+                    user.hint(),
+                    pushover_priority_name(*priority)
+                )
+            }
+            Target::Matrix { server, room, .. } => {
+                format!("{}, room {room}", authority_of(server))
+            }
             Target::Email { address } => address.clone(),
         }
     }
@@ -255,10 +374,26 @@ impl Target {
     /// only reaches private addresses.
     pub fn unencrypted(&self) -> bool {
         match self {
-            Target::Ntfy { server, .. } => server.starts_with("http://"),
-            Target::Webhook { url } => url.expose().starts_with("http://"),
-            Target::Telegram { .. } | Target::Email { .. } => false,
+            Target::Ntfy { server, .. }
+            | Target::Gotify { server, .. }
+            | Target::Matrix { server, .. } => server.starts_with("http://"),
+            Target::Webhook { url, .. } | Target::Teams { url } => {
+                url.expose().starts_with("http://")
+            }
+            Target::Telegram { .. } | Target::Pushover { .. } | Target::Email { .. } => false,
         }
+    }
+}
+
+/// A Pushover priority's name in Pushover's documentation, or the number
+/// for one no channel may have.
+pub fn pushover_priority_name(priority: i8) -> String {
+    match PUSHOVER_PRIORITIES
+        .iter()
+        .find(|(number, _name)| *number == priority)
+    {
+        Some((_number, name)) => format!("priority {name}"),
+        None => format!("priority {priority}"),
     }
 }
 
@@ -282,6 +417,59 @@ pub struct Channel {
     pub target: Target,
     /// Unix time it was added.
     pub added: u64,
+    /// The live events and audit lines the channel takes as they happen;
+    /// none until its admin first saves a choice, and until then it takes
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Events>,
+}
+
+/// The live events and audit lines one channel takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Events {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub live: BTreeSet<Live>,
+    /// Audit actions, which reach a channel only while its admin is an
+    /// owner, as only owners read the audit log.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub actions: BTreeSet<String>,
+}
+
+impl Events {
+    /// What a channel's dialog ticks until its admin chooses: VPN sessions
+    /// started and ended and VPN sign-ins refused, and for an owner VPN
+    /// users added and removed.
+    pub fn defaults(owner: bool) -> Events {
+        let live = BTreeSet::from([Live::Connected, Live::Disconnected, Live::SignInFailed]);
+        let actions = match owner {
+            true => BTreeSet::from([
+                audit_actions::USER_ADDED.to_owned(),
+                audit_actions::USER_REMOVED.to_owned(),
+            ]),
+            false => BTreeSet::new(),
+        };
+        Events { live, actions }
+    }
+
+    pub fn takes(&self, event: Taken<'_>) -> bool {
+        match event {
+            Taken::Live(kind) => self.live.contains(&kind),
+            Taken::Action(action) => self.actions.contains(action),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.live.len() + self.actions.len()
+    }
+}
+
+/// An event as a channel takes it: a live event of a kind, or an audit
+/// line of an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken<'a> {
+    Live(Live),
+    Action(&'a str),
 }
 
 /// What one admin chose: the topics that reach them, and where.
@@ -681,13 +869,197 @@ pub fn telegram(token: &str, chat: &str) -> Result<Target, String> {
     })
 }
 
-/// A channel to a webhook URL.
-pub fn webhook(url: &str) -> Result<Target, String> {
+/// A channel to a webhook URL, from what an admin entered: the URL, and a
+/// bearer token and a signing secret, each none when empty.
+pub fn webhook(url: &str, token: &str, signing: &str) -> Result<Target, String> {
     let url = url.trim();
     parse_url(url)?;
+    let secret = |text: &str, what: &str| -> Result<Option<Secret>, String> {
+        match text.trim() {
+            "" => Ok(None),
+            text if text.bytes().all(|byte| byte.is_ascii_graphic()) => {
+                Ok(Some(Secret::new(text.to_owned())))
+            }
+            _spaced => Err(format!(
+                "a webhook's {what} is letters, digits and symbols, without spaces"
+            )),
+        }
+    };
     Ok(Target::Webhook {
         url: Secret::new(url.to_owned()),
+        token: secret(token, "bearer token")?,
+        signing: secret(signing, "signing secret")?,
     })
+}
+
+/// A server URL a channel adds its API's paths to: as [`parse_url`] checks
+/// it, with no query and no slash at the end; `what` names the server.
+fn base_url(text: &str, what: &str) -> Result<String, String> {
+    let url = text.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return Err(format!("give the {what}'s URL"));
+    }
+    parse_url(url)?;
+    if url.contains('?') {
+        return Err(format!(
+            "give the {what}'s URL without a query, the part from ? on"
+        ));
+    }
+    Ok(url.to_owned())
+}
+
+/// A token an admin entered, which has no spaces; `what` names it.
+fn token_text(text: &str, what: &str) -> Result<Secret, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("give the {what}"));
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(format!(
+            "the {what} is letters, digits and symbols, without spaces"
+        ));
+    }
+    Ok(Secret::new(text.to_owned()))
+}
+
+/// A channel to Microsoft Teams, from the URL a Workflows webhook gives.
+pub fn teams(url: &str) -> Result<Target, String> {
+    let url = url.trim();
+    parse_url(url)?;
+    Ok(Target::Teams {
+        url: Secret::new(url.to_owned()),
+    })
+}
+
+/// A channel to a Gotify application, from the server's URL, the
+/// application's token and a priority from 0 to GOTIFY_MAX_PRIORITY, or
+/// the application's default when empty.
+pub fn gotify(server: &str, token: &str, priority: &str) -> Result<Target, String> {
+    let server = base_url(server, "Gotify server")?;
+    let token = token_text(token, "Gotify app token")?;
+    let refused = || {
+        format!(
+            "a Gotify priority is a whole number from 0 to {GOTIFY_MAX_PRIORITY}, or the app's \
+             default"
+        )
+    };
+    let priority = match priority.trim() {
+        "" => None,
+        text if !text.bytes().all(|byte| byte.is_ascii_digit()) => return Err(refused()),
+        text => match text.parse::<u8>() {
+            Ok(priority) if priority <= GOTIFY_MAX_PRIORITY => Some(priority),
+            Ok(_too_high) => return Err(refused()),
+            Err(error) => return Err(format!("{} ({error})", refused())),
+        },
+    };
+    Ok(Target::Gotify {
+        server,
+        token,
+        priority,
+    })
+}
+
+/// A channel to Pushover, from the user or group key, the application's
+/// API token, each 30 letters and digits as Pushover makes them, and the
+/// number of one of PUSHOVER_PRIORITIES.
+pub fn pushover(user: &str, token: &str, priority: &str) -> Result<Target, String> {
+    let key = |text: &str, what: &str| -> Result<Secret, String> {
+        let text = text.trim();
+        if text.len() != 30 || !text.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return Err(format!("a Pushover {what} is 30 letters and digits"));
+        }
+        Ok(Secret::new(text.to_owned()))
+    };
+    let user = key(user, "user or group key")?;
+    let token = key(token, "application's API token")?;
+    let priority = match PUSHOVER_PRIORITIES
+        .iter()
+        .find(|(number, _name)| number.to_string() == priority.trim())
+    {
+        Some((number, _name)) => *number,
+        None => return Err("a Pushover priority is Lowest, Low, Normal or High".to_owned()),
+    };
+    Ok(Target::Pushover {
+        user,
+        token,
+        priority,
+    })
+}
+
+/// Where a Matrix channel sends, checked, before its account joins the
+/// room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixRoom {
+    pub server: String,
+    /// The room's ID or alias, as the admin entered it.
+    pub room: String,
+    pub token: Secret,
+}
+
+impl MatrixRoom {
+    /// The channel, once the account joined the room and the homeserver
+    /// answered with `room_id`.
+    pub fn joined(self, room_id: &str) -> Result<Target, String> {
+        let shaped = room_id.strip_prefix('!').is_some_and(|id| !id.is_empty())
+            && !room_id
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control());
+        if !shaped {
+            return Err(format!(
+                "the homeserver answered '{room_id}' for the room, which is not a room ID"
+            ));
+        }
+        let MatrixRoom {
+            server,
+            room,
+            token,
+        } = self;
+        Ok(Target::Matrix {
+            server,
+            room,
+            token,
+            room_id: room_id.to_owned(),
+        })
+    }
+}
+
+/// A Matrix room to join, from the homeserver's URL, the room's ID, such as
+/// !abc:example.org, or its alias, such as #alerts:example.org, and the
+/// access token of the account that sends.
+pub fn matrix_room(server: &str, room: &str, token: &str) -> Result<MatrixRoom, String> {
+    let server = base_url(server, "homeserver")?;
+    let room = room.trim();
+    let shaped = match room.strip_prefix('#') {
+        Some(alias) => alias
+            .split_once(':')
+            .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty()),
+        None => room.strip_prefix('!').is_some_and(|id| !id.is_empty()),
+    };
+    if !shaped
+        || room
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(
+            "a Matrix room is its ID, such as !abc:example.org, or its alias, such as \
+             #alerts:example.org"
+                .to_owned(),
+        );
+    }
+    let token = token_text(token, "Matrix access token")?;
+    Ok(MatrixRoom {
+        server,
+        room: room.to_owned(),
+        token,
+    })
+}
+
+/// The text of `secret`, empty for none.
+fn exposed(secret: &Option<Secret>) -> &str {
+    match secret {
+        Some(secret) => secret.expose(),
+        None => "",
+    }
 }
 
 /// A channel to an email address.
@@ -706,15 +1078,36 @@ fn check_target(target: &Target) -> Result<(), String> {
             server,
             topic,
             token,
-        } => {
-            let token = match token {
-                Some(token) => token.expose(),
-                None => "",
-            };
-            ntfy(server, topic.expose(), token)?
-        }
+        } => ntfy(server, topic.expose(), exposed(token))?,
         Target::Telegram { token, chat } => telegram(token.expose(), chat)?,
-        Target::Webhook { url } => webhook(url.expose())?,
+        Target::Webhook {
+            url,
+            token,
+            signing,
+        } => webhook(url.expose(), exposed(token), exposed(signing))?,
+        Target::Teams { url } => teams(url.expose())?,
+        Target::Gotify {
+            server,
+            token,
+            priority,
+        } => {
+            let priority = match priority {
+                Some(priority) => priority.to_string(),
+                None => String::new(),
+            };
+            gotify(server, token.expose(), &priority)?
+        }
+        Target::Pushover {
+            user,
+            token,
+            priority,
+        } => pushover(user.expose(), token.expose(), &priority.to_string())?,
+        Target::Matrix {
+            server,
+            room,
+            token,
+            room_id,
+        } => matrix_room(server, room, token.expose())?.joined(room_id)?,
         Target::Email { address } => email(address)?,
     };
     if again != *target {
@@ -736,12 +1129,115 @@ struct AlertFile {
     mail: Option<MailServer>,
 }
 
-/// One alert waiting in a message, or a test message when it has no topic.
+/// What a line of a message is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum About {
+    Alert(Topic),
+    /// A live event or an audit line a channel takes: the event's kind or
+    /// the line's action, and what a message with it alone is titled.
+    Event {
+        kind: String,
+        heading: String,
+    },
+    /// A test message an admin asked for.
+    Test,
+}
+
+/// One line waiting in a message: an alert, an event or a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub time: u64,
-    pub topic: Option<Topic>,
+    pub about: About,
     pub text: String,
+    /// The event's fields, which a webhook gets beside the text.
+    pub data: Option<Map<String, Value>>,
+}
+
+impl Line {
+    /// The line as a webhook gets it in `events`: its type, its time in RFC
+    /// 3339, its text and the event's fields.
+    pub fn json(&self) -> Value {
+        let (kind, data) = match &self.about {
+            About::Alert(topic) => ("alert", json!({ "topic": topic.key() })),
+            About::Event { kind, .. } => (
+                kind.as_str(),
+                match &self.data {
+                    Some(data) => Value::Object(data.clone()),
+                    None => Value::Null,
+                },
+            ),
+            About::Test => ("test", Value::Null),
+        };
+        json!({
+            "type": kind,
+            "time": clock::rfc3339(self.time),
+            "message": self.text,
+            "data": data,
+        })
+    }
+}
+
+/// How many alerts and events a message holds or waits for; a test
+/// message counts as an alert.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub alerts: usize,
+    pub events: usize,
+}
+
+impl Tally {
+    fn count(&mut self, about: &About) {
+        match about {
+            About::Event { .. } => self.events += 1,
+            About::Alert(_) | About::Test => self.alerts += 1,
+        }
+    }
+
+    fn of(lines: &[Line]) -> Tally {
+        let mut tally = Tally::default();
+        for line in lines {
+            tally.count(&line.about);
+        }
+        tally
+    }
+
+    fn plus(self, other: Tally) -> Tally {
+        Tally {
+            alerts: self.alerts + other.alerts,
+            events: self.events + other.events,
+        }
+    }
+
+    pub fn total(self) -> usize {
+        self.alerts + self.events
+    }
+
+    /// The tally in words: "1 alert", "3 events", "2 alerts and 1 event".
+    pub fn words(self) -> String {
+        self.phrase("")
+    }
+
+    /// What a message leaves out, in words: "1 more alert and 2 more
+    /// events".
+    fn more(self) -> String {
+        self.phrase("more ")
+    }
+
+    fn phrase(self, more: &str) -> String {
+        let part = |count: usize, one: &str, many: &str| match count {
+            1 => format!("1 {more}{one}"),
+            count => format!("{count} {more}{many}"),
+        };
+        match (self.alerts, self.events) {
+            (alerts, 0) => part(alerts, "alert", "alerts"),
+            (0, events) => part(events, "event", "events"),
+            (alerts, events) => format!(
+                "{} and {}",
+                part(alerts, "alert", "alerts"),
+                part(events, "event", "events")
+            ),
+        }
+    }
 }
 
 /// How one try of a message went.
@@ -750,24 +1246,39 @@ pub enum Tried {
     Sent,
     /// Why it failed, with no secret in it.
     Failed(String),
+    /// Why the service refused it with a status that fails again unchanged,
+    /// a 4xx other than 408, 425 and 429, with no secret in it. The message
+    /// is not tried again.
+    Refused(String),
+    /// The service asked for the message again after `after` seconds, as a
+    /// 429 does; `why` is what it said, with no secret in it. Such a try is
+    /// not one of the three.
+    Limited {
+        after: u64,
+        why: String,
+    },
 }
 
 /// A message being tried.
 #[derive(Debug)]
 struct Attempt {
     lines: Vec<Line>,
-    /// Alerts past MAX_LINES, counted but not held.
-    overflow: usize,
+    /// What came past MAX_LINES, counted but not kept.
+    overflow: Tally,
+    /// The tries that failed or sent it.
     tries: u8,
     first: u64,
     due: u64,
     /// Whether the sender has it now.
     out: bool,
+    /// What the service said when it last asked the message to wait, until
+    /// a try it does not answer that way.
+    limited: Option<String>,
 }
 
 impl Attempt {
-    fn alerts(&self) -> usize {
-        self.lines.len() + self.overflow
+    fn tally(&self) -> Tally {
+        Tally::of(&self.lines).plus(self.overflow)
     }
 }
 
@@ -776,7 +1287,7 @@ impl Attempt {
 struct Queue {
     trying: Option<Attempt>,
     waiting: Vec<Line>,
-    overflow: usize,
+    overflow: Tally,
     /// No new message starts before this time: a minute after the last.
     open_at: u64,
     last: Option<Last>,
@@ -787,11 +1298,11 @@ impl Queue {
         if self.waiting.len() < MAX_LINES {
             self.waiting.push(line);
         } else {
-            self.overflow += 1;
+            self.overflow.count(&line.about);
         }
     }
 
-    /// Moves the alerts waiting into the message being tried, as far as it
+    /// Moves the lines waiting into the message being tried, as far as it
     /// has room for them.
     fn absorb(&mut self) {
         let Some(attempt) = &mut self.trying else {
@@ -801,12 +1312,21 @@ impl Queue {
             if attempt.lines.len() < MAX_LINES {
                 attempt.lines.push(line);
             } else {
-                attempt.overflow += 1;
+                attempt.overflow.count(&line.about);
             }
         }
-        attempt.overflow += self.overflow;
-        self.overflow = 0;
+        attempt.overflow = attempt.overflow.plus(self.overflow);
+        self.overflow = Tally::default();
     }
+}
+
+/// What a reading of the country rules' counter came to: the summary of
+/// the day before, when a new day began with drops to report, and why the
+/// counter could not be read, when it could not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folded {
+    pub summary: Option<String>,
+    pub problem: Option<String>,
 }
 
 /// How a channel's last message went.
@@ -814,25 +1334,38 @@ impl Queue {
 pub enum Last {
     Sent {
         time: u64,
-        alerts: usize,
+        count: Tally,
     },
     Failed {
         time: u64,
-        alerts: usize,
+        count: Tally,
+        /// The tries it had: one when the service refused it outright.
+        tries: u8,
         error: String,
     },
+}
+
+/// A number of tries in words: "1 try", "3 tries".
+pub fn tries_words(tries: u8) -> String {
+    match tries {
+        1 => "1 try".to_owned(),
+        tries => format!("{tries} tries"),
+    }
 }
 
 /// What the Alerts page says of a channel.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
-    /// Alerts waiting for a message, or in the one being tried.
-    pub pending: usize,
+    /// What waits for a message, or is in the one being tried.
+    pub pending: Tally,
     /// When the next try starts; none while one is under way or nothing
     /// waits.
     pub due: Option<u64>,
     /// The try under way or next, once a message is out or has failed.
     pub trying: Option<u8>,
+    /// What the service said when it asked the message being tried to
+    /// wait.
+    pub limited: Option<String>,
     pub last: Option<Last>,
 }
 
@@ -846,19 +1379,26 @@ pub struct Delivery {
     pub mail: Option<MailServer>,
     pub subject: String,
     pub text: String,
-    pub alerts: usize,
+    /// Each line of the message as [`Line::json`] gives it, for a webhook.
+    pub events: Vec<Value>,
+    pub count: Tally,
+    /// How many of `count` came past MAX_LINES and are not in `events`.
+    pub omitted: usize,
     pub try_number: u8,
+    /// Names the message among all the channels' messages: its channel and
+    /// the time of its first try, the same at every try.
+    pub key: String,
 }
 
-/// A message that is done, sent or given up, for the audit log.
+/// A message that is done, sent or dropped, for the audit log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub admin: String,
     pub kind: &'static str,
     pub label: String,
-    pub alerts: usize,
+    pub count: Tally,
     pub tries: u8,
-    /// Why the last try failed, when the message was given up.
+    /// Why the last try failed, when the message was dropped.
     pub error: Option<String>,
 }
 
@@ -1008,6 +1548,7 @@ impl Alerts {
         &mut self,
         admin: &str,
         target: Target,
+        events: Events,
         now: u64,
     ) -> Result<Result<u32, String>, String> {
         let id = self.file.next_id;
@@ -1031,10 +1572,74 @@ impl Alerts {
             id,
             target,
             added: now,
+            events: Some(events),
         });
         self.file.next_id = next;
         self.save()?;
         Ok(Ok(id))
+    }
+
+    /// Replaces the events `admin`'s channel `id` takes; the channel, when
+    /// they have it.
+    pub fn set_events(
+        &mut self,
+        admin: &str,
+        id: u32,
+        events: Events,
+    ) -> Result<Option<&Channel>, String> {
+        let Some(channel) = self
+            .file
+            .admins
+            .get_mut(admin)
+            .and_then(|choice| choice.channels.iter_mut().find(|channel| channel.id == id))
+        else {
+            return Ok(None);
+        };
+        channel.events = Some(events);
+        self.save()?;
+        Ok(self.channel(admin, id))
+    }
+
+    /// Records `room_id` as the room `admin`'s Matrix channel `id` joined,
+    /// saving the channel when the ID moved, as an alias that points at
+    /// another room makes it; the channel's label, when they have it.
+    pub fn rejoined(
+        &mut self,
+        admin: &str,
+        id: u32,
+        room_id: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(channel) = self
+            .file
+            .admins
+            .get_mut(admin)
+            .and_then(|choice| choice.channels.iter_mut().find(|channel| channel.id == id))
+        else {
+            return Ok(None);
+        };
+        let moved = match &mut channel.target {
+            Target::Matrix { room_id: known, .. } if known != room_id => {
+                *known = room_id.to_owned();
+                true
+            }
+            _unmoved => false,
+        };
+        let label = channel.target.label();
+        if moved {
+            self.save()?;
+        }
+        Ok(Some(label))
+    }
+
+    /// The audit actions some channel takes, owner's or not.
+    pub fn wanted_actions(&self) -> BTreeSet<String> {
+        self.file
+            .admins
+            .values()
+            .flat_map(|choice| &choice.channels)
+            .filter_map(|channel| channel.events.as_ref())
+            .flat_map(|events| events.actions.iter().cloned())
+            .collect()
     }
 
     /// Removes `admin`'s channel `id` and what waits for it; the channel,
@@ -1106,10 +1711,45 @@ impl Alerts {
             for channel in &choice.channels {
                 self.queues.entry(channel.id).or_default().push(Line {
                     time: now,
-                    topic: Some(topic),
+                    about: About::Alert(topic),
                     text: text.to_owned(),
+                    data: None,
                 });
                 queued += 1;
+            }
+        }
+        if queued > 0 {
+            self.wake();
+        }
+        queued
+    }
+
+    /// Queues `line`, a live event or an audit line that is `event`, for
+    /// each channel that takes it of every admin `reaches` lets hear of it,
+    /// and wakes the sender; how many channels it went to.
+    pub fn raise_event(
+        &mut self,
+        event: Taken<'_>,
+        line: &Line,
+        reaches: &dyn Fn(&str) -> bool,
+    ) -> usize {
+        let mut queued = 0;
+        for (admin, choice) in &self.file.admins {
+            if !reaches(admin) {
+                continue;
+            }
+            for channel in &choice.channels {
+                if channel
+                    .events
+                    .as_ref()
+                    .is_some_and(|events| events.takes(event))
+                {
+                    self.queues
+                        .entry(channel.id)
+                        .or_default()
+                        .push(line.clone());
+                    queued += 1;
+                }
             }
         }
         if queued > 0 {
@@ -1135,18 +1775,24 @@ impl Alerts {
         );
         self.queues.entry(id).or_default().push(Line {
             time: now,
-            topic: None,
+            about: About::Test,
             text,
+            data: None,
         });
         self.wake();
         true
+    }
+
+    /// What wakes the sender, for others with lines for it.
+    pub fn waker(&self) -> Option<Sender<()>> {
+        self.wake.clone()
     }
 
     fn wake(&self) {
         if let Some(wake) = &self.wake
             && let Err(error) = wake.send(())
         {
-            eprintln!("ocpanel helper: the alert sender could not be woken: {error}");
+            crate::console::log_warn!("helper", "the alert sender could not be woken: {error}");
         }
     }
 
@@ -1176,13 +1822,12 @@ impl Alerts {
                     first: now,
                     due: now,
                     out: false,
+                    limited: None,
                 });
             }
-            if queue
-                .trying
-                .as_ref()
-                .is_some_and(|attempt| attempt.tries > 0 && !attempt.out)
-            {
+            if queue.trying.as_ref().is_some_and(|attempt| {
+                (attempt.tries > 0 || attempt.limited.is_some()) && !attempt.out
+            }) {
                 queue.absorb();
             }
             let Some(attempt) = &mut queue.trying else {
@@ -1195,27 +1840,43 @@ impl Alerts {
                 continue;
             };
             attempt.out = true;
-            let (subject, text) = compose(&self.server, &attempt.lines, attempt.overflow);
+            let (subject, text) = compose(
+                &self.server,
+                &attempt.lines,
+                attempt.overflow,
+                target.max_text(),
+            );
             due.push(Delivery {
                 channel: *id,
                 admin: admin.clone(),
                 target: target.clone(),
                 mail: match target {
                     Target::Email { .. } => mail.clone(),
-                    Target::Ntfy { .. } | Target::Telegram { .. } | Target::Webhook { .. } => None,
+                    Target::Ntfy { .. }
+                    | Target::Telegram { .. }
+                    | Target::Webhook { .. }
+                    | Target::Teams { .. }
+                    | Target::Gotify { .. }
+                    | Target::Pushover { .. }
+                    | Target::Matrix { .. } => None,
                 },
                 subject,
                 text,
-                alerts: attempt.alerts(),
+                events: attempt.lines.iter().map(Line::json).collect(),
+                count: attempt.tally(),
+                omitted: attempt.overflow.total(),
                 try_number: attempt.tries + 1,
+                key: format!("{id}-{}", attempt.first),
             });
         }
         due
     }
 
     /// Records how the try of channel `channel`'s message went. A message
-    /// that was sent, or whose last try failed, is done, and what to audit
-    /// of it comes back; a failed try before the last is tried again later.
+    /// that was sent, that the service refused, or whose last try failed, is
+    /// done, and what to audit of it comes back; a failed try before the
+    /// last is tried again later, and a message the service asked to wait is
+    /// tried again when it asked, that try not counted.
     pub fn finish(&mut self, now: u64, channel: u32, tried: Tried) -> Option<Report> {
         let (admin, target) = self.file.admins.iter().find_map(|(admin, choice)| {
             choice
@@ -1227,26 +1888,43 @@ impl Alerts {
         let queue = self.queues.get_mut(&channel)?;
         let attempt = queue.trying.as_mut()?;
         attempt.out = false;
-        attempt.tries += 1;
-        let tries = attempt.tries;
-        let alerts = attempt.alerts();
         let error = match tried {
-            Tried::Sent => None,
-            Tried::Failed(error) => match RETRY_AFTER.get(usize::from(tries) - 1) {
-                Some(after) => {
-                    attempt.due = attempt.first + after;
-                    return None;
+            Tried::Limited { after, why } => {
+                attempt.due = now.saturating_add(after);
+                attempt.limited = Some(why);
+                return None;
+            }
+            Tried::Sent => {
+                attempt.tries += 1;
+                None
+            }
+            Tried::Failed(error) => {
+                attempt.tries += 1;
+                attempt.limited = None;
+                match RETRY_AFTER.get(usize::from(attempt.tries) - 1) {
+                    Some(after) => {
+                        attempt.due = attempt.first + after;
+                        return None;
+                    }
+                    None => Some(error),
                 }
-                None => Some(error),
-            },
+            }
+            Tried::Refused(error) => {
+                attempt.tries += 1;
+                attempt.limited = None;
+                Some(error)
+            }
         };
+        let tries = attempt.tries;
+        let count = attempt.tally();
         queue.trying = None;
         queue.open_at = now + COMBINE_SECONDS;
         queue.last = Some(match &error {
-            None => Last::Sent { time: now, alerts },
+            None => Last::Sent { time: now, count },
             Some(error) => Last::Failed {
                 time: now,
-                alerts,
+                count,
+                tries,
                 error: error.clone(),
             },
         });
@@ -1254,7 +1932,7 @@ impl Alerts {
             admin,
             kind: target.kind(),
             label: target.label(),
-            alerts,
+            count,
             tries,
             error,
         })
@@ -1278,18 +1956,20 @@ impl Alerts {
         let Some(queue) = self.queues.get(&id) else {
             return Status::default();
         };
-        let waiting = queue.waiting.len() + queue.overflow;
+        let waiting = Tally::of(&queue.waiting).plus(queue.overflow);
         match &queue.trying {
             Some(attempt) => Status {
-                pending: attempt.alerts() + waiting,
+                pending: attempt.tally().plus(waiting),
                 due: (!attempt.out).then_some(attempt.due),
                 trying: (attempt.out || attempt.tries > 0).then_some(attempt.tries + 1),
+                limited: attempt.limited.clone(),
                 last: queue.last.clone(),
             },
             None => Status {
                 pending: waiting,
-                due: (waiting > 0).then_some(queue.open_at),
+                due: (waiting.total() > 0).then_some(queue.open_at),
                 trying: None,
+                limited: None,
                 last: queue.last.clone(),
             },
         }
@@ -1303,14 +1983,14 @@ impl Alerts {
     /// Adds what the country rules' counter counted since it was last read
     /// to the day's drops; on the first reading of a new UTC day, raises the
     /// summary of the day before for those `reaches` lets hear of it. A
-    /// counter that could not be read adds nothing, and why comes back as
-    /// the error once the day's drops are saved.
+    /// counter that could not be read adds nothing, and why comes back in
+    /// what this returns once the day's drops are saved.
     pub fn fold(
         &mut self,
         now: u64,
         counter: Counter,
         reaches: &dyn Fn(&str) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<Folded, String> {
         self.next_fold = (now / HOUR + 1) * HOUR;
         let mut problem = None;
         match counter {
@@ -1331,10 +2011,12 @@ impl Alerts {
             }
         }
         let today = now / DAY;
+        let mut summary = None;
         if self.drops.day != today {
             if self.drops.packets > 0 {
                 let text = drop_summary(&self.drops);
                 self.raise(now, Topic::CountryDrops, &text, reaches, &|_admin| false);
+                summary = Some(text);
             }
             self.drops = Drops {
                 day: today,
@@ -1345,10 +2027,7 @@ impl Alerts {
         let json = serde_json::to_vec(&self.drops)
             .map_err(|error| format!("{}: {error}", self.drops_path.display()))?;
         files::write_private(&self.drops_path, &json)?;
-        match problem {
-            Some(problem) => Err(problem),
-            None => Ok(()),
-        }
+        Ok(Folded { summary, problem })
     }
 
     /// `admin`'s channel `id`, when they have it.
@@ -1389,6 +2068,16 @@ fn check_file(file: &AlertFile) -> Result<(), String> {
             }
             check_target(&channel.target)
                 .map_err(|error| format!("{admin}'s channel {}: {error}", channel.id))?;
+            let actions = channel.events.iter().flat_map(|events| &events.actions);
+            for action in actions {
+                if !audit_actions::takeable(action) {
+                    return Err(format!(
+                        "{admin}'s channel {} takes {action}, which is not an audit action a \
+                         channel can take",
+                        channel.id
+                    ));
+                }
+            }
         }
     }
     if let Some(server) = &file.mail {
@@ -1423,22 +2112,30 @@ pub(crate) fn clock_time(time: u64) -> String {
     }
 }
 
-/// A message's subject and text: its alerts, each starting with its UTC
-/// time and set apart by a blank line, as many as fit in MAX_TEXT, and how
-/// many more there were.
-pub fn compose(server: &str, lines: &[Line], overflow: usize) -> (String, String) {
-    let total = lines.len() + overflow;
-    let subject = match (lines, overflow) {
-        ([line], 0) => match line.topic {
-            Some(topic) => format!("{server}: {}", topic.heading()),
-            None => format!("{server}: test message"),
+/// A message's subject and text: its lines, each starting with its UTC time
+/// and set apart by a blank line, as many whole lines as fit in `max`
+/// characters, and how many more there were, `overflow` among them.
+pub fn compose(server: &str, lines: &[Line], overflow: Tally, max: usize) -> (String, String) {
+    let subject = match (lines, overflow.total()) {
+        ([line], 0) => match &line.about {
+            About::Alert(topic) => format!("{server}: {}", topic.heading()),
+            About::Event { heading, .. } => format!("{server}: {heading}"),
+            About::Test => format!("{server}: test message"),
         },
-        _ => format!("{server}: {total} alerts"),
+        _ => format!("{server}: {}", Tally::of(lines).plus(overflow).words()),
     };
-    let room = |shown: usize| match total - shown {
-        0 => MAX_TEXT,
-        unshown => MAX_TEXT - format!("\n\nand {unshown} more alerts").len(),
+    // What the message leaves out when it shows its first n lines, by n.
+    let mut unshown = vec![overflow; lines.len() + 1];
+    for (index, line) in lines.iter().enumerate().rev() {
+        let mut tally = unshown[index + 1];
+        tally.count(&line.about);
+        unshown[index] = tally;
+    }
+    let tail = |shown: usize| match unshown[shown].total() {
+        0 => String::new(),
+        _more => format!("\n\nand {}", unshown[shown].more()),
     };
+    let room = |shown: usize| max.saturating_sub(tail(shown).chars().count());
     let mut text = String::new();
     let mut length = 0;
     let mut shown = 0;
@@ -1448,7 +2145,7 @@ pub fn compose(server: &str, lines: &[Line], overflow: usize) -> (String, String
         let entry_length = entry.chars().count();
         if length + separator + entry_length > room(shown + 1) {
             if shown == 0 {
-                let cut: String = entry.chars().take(room(1) - 1).collect();
+                let cut: String = entry.chars().take(room(1).saturating_sub(1)).collect();
                 text.push_str(&cut);
                 text.push('…');
                 shown = 1;
@@ -1462,16 +2159,12 @@ pub fn compose(server: &str, lines: &[Line], overflow: usize) -> (String, String
         length += separator + entry_length;
         shown += 1;
     }
-    match total - shown {
-        0 => {}
-        1 => text.push_str("\n\nand 1 more alert"),
-        unshown => text.push_str(&format!("\n\nand {unshown} more alerts")),
-    }
+    text.push_str(&tail(shown));
     (subject, text)
 }
 
-/// What sets one alert of a message apart from the next: a blank line.
-const BETWEEN: &str = "\n\n";
+/// What sets one line of a message apart from the next: a blank line.
+pub const BETWEEN: &str = "\n\n";
 
 #[cfg(test)]
 mod tests {
@@ -1497,9 +2190,11 @@ mod tests {
     }
 
     fn hook(n: u32) -> Target {
-        webhook(&format!(
-            "https://hooks.example.com/alerts/{n}-abcdefghijkl"
-        ))
+        webhook(
+            &format!("https://hooks.example.com/alerts/{n}-abcdefghijkl"),
+            "",
+            "",
+        )
         .unwrap()
     }
 
@@ -1522,9 +2217,15 @@ mod tests {
         alerts
             .set_topics("alex", BTreeSet::from([Topic::Blocks, Topic::SignIns]))
             .unwrap();
-        let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
+        let id = alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         let topic = ntfy("", "panel-alerts-4f9c2b7a", "tk_abcdefghijklmnop").unwrap();
-        alerts.add("alex", topic, NOW).unwrap().unwrap();
+        alerts
+            .add("alex", topic, Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         let reloaded = open(&dir);
         let choice = reloaded.choice("alex").unwrap();
         assert_eq!(
@@ -1570,7 +2271,10 @@ mod tests {
         let mut alerts = open(&dir);
         let key = "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
         let bot = telegram(&format!("123456789:{key}"), "-1001234567890").unwrap();
-        alerts.add("alex", bot, NOW).unwrap().unwrap();
+        alerts
+            .add("alex", bot, Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         let text = fs::read_to_string(dir.path().join("alerts.json")).unwrap();
         assert!(text.contains(key), "{text}");
         let shown = format!("{:?}", alerts.choice("alex").unwrap());
@@ -1591,12 +2295,24 @@ mod tests {
         let dir = TestDir::new();
         let mut alerts = open(&dir);
         for n in 0..10 {
-            alerts.add("alex", hook(n), NOW).unwrap().unwrap();
+            alerts
+                .add("alex", hook(n), Events::default(), NOW)
+                .unwrap()
+                .unwrap();
         }
-        let refused = alerts.add("alex", hook(10), NOW).unwrap().unwrap_err();
+        let refused = alerts
+            .add("alex", hook(10), Events::default(), NOW)
+            .unwrap()
+            .unwrap_err();
         assert!(refused.contains("10 channels"), "{refused}");
-        alerts.add("sam", hook(0), NOW).unwrap().unwrap();
-        let again = alerts.add("sam", hook(0), NOW).unwrap().unwrap_err();
+        alerts
+            .add("sam", hook(0), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
+        let again = alerts
+            .add("sam", hook(0), Events::default(), NOW)
+            .unwrap()
+            .unwrap_err();
         assert!(again.contains("already"), "{again}");
     }
 
@@ -1647,7 +2363,11 @@ mod tests {
         }
         let url = parse_url("http://192.168.1.10:8123/api").unwrap();
         assert_eq!((url.secure, url.port), (false, 8123));
-        assert!(webhook("http://192.168.1.10/x").unwrap().unencrypted());
+        assert!(
+            webhook("http://192.168.1.10/x", "", "")
+                .unwrap()
+                .unencrypted()
+        );
         assert!(!hook(1).unencrypted());
     }
 
@@ -1655,11 +2375,118 @@ mod tests {
     fn labels_show_no_secret_in_full() {
         let bot = telegram("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", "-100123").unwrap();
         assert_eq!(bot.label(), "chat -100123");
-        let discord =
-            webhook("https://discord.com/api/webhooks/1234/abcdefghijklmnopXYZ9").unwrap();
+        let discord = webhook(
+            "https://discord.com/api/webhooks/1234/abcdefghijklmnopXYZ9",
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(discord.label(), "discord.com …XYZ9");
+        let signed = webhook(
+            "https://hooks.example.com/x/abcdefghijklmnop",
+            "tok_abcdefghijkl",
+            "whsec_abcdefghijkl",
+        )
+        .unwrap();
+        assert_eq!(
+            signed.label(),
+            "hooks.example.com …mnop, with a bearer token, signed"
+        );
+        assert!(webhook("https://hooks.example.com/x", "two words", "").is_err());
         let short = ntfy("http://192.168.1.4", "short", "").unwrap();
         assert_eq!(short.label(), "192.168.1.4, topic …");
+    }
+
+    #[test]
+    fn teams_gotify_pushover_and_matrix_channels_are_checked_and_kept() {
+        let flow = "https://prod-12.westus.logic.azure.com:443/workflows/abc/triggers/manual/paths/\
+                    invoke?api-version=2016-06-01&sig=Zq9Ylk3mB7Tx0Rf";
+        let teams_channel = teams(flow).unwrap();
+        assert_eq!(
+            teams_channel.label(),
+            "prod-12.westus.logic.azure.com:443 …x0Rf"
+        );
+        assert!(teams("prod-12.westus.logic.azure.com/workflows").is_err());
+
+        let app = gotify("https://gotify.example.com/", "AbCdEfGhIjK1234", "8").unwrap();
+        assert_eq!(app.label(), "gotify.example.com, app …1234, priority 8");
+        let default = gotify("http://192.168.1.9:8080", "AbCdEfGhIjK1234", "").unwrap();
+        assert_eq!(
+            default.label(),
+            "192.168.1.9:8080, app …1234, the app's priority"
+        );
+        assert!(default.unencrypted() && !app.unencrypted());
+        for (server, token, priority) in [
+            ("https://gotify.example.com", "AbCdEfGhIjK1234", "11"),
+            ("https://gotify.example.com", "AbCdEfGhIjK1234", "-1"),
+            ("https://gotify.example.com", "two words", "5"),
+            ("https://gotify.example.com", "", "5"),
+            ("https://gotify.example.com?x=1", "AbCdEfGhIjK1234", "5"),
+            ("", "AbCdEfGhIjK1234", "5"),
+        ] {
+            assert!(
+                gotify(server, token, priority).is_err(),
+                "accepted {server} {token} {priority}"
+            );
+        }
+
+        let user = "uQiRzpo4DXghDmr9QzzfQu27cmVRsG";
+        let token = "azGDORePK8gMaC0QOYAMyEEuzJnyUi";
+        let push = pushover(user, token, "0").unwrap();
+        assert_eq!(push.label(), "user …VRsG, priority Normal");
+        assert!(!push.unencrypted());
+        assert!(pushover(user, token, "2").is_err());
+        assert!(pushover(user, token, "").is_err());
+        assert!(pushover(&user[1..], token, "0").is_err());
+        assert!(pushover(user, &format!("{}-", &token[1..]), "0").is_err());
+
+        let room = matrix_room(
+            "https://matrix.example.org",
+            "#alerts:example.org",
+            "syt_abc_def",
+        )
+        .unwrap();
+        let joined = room.clone().joined("!Kq2Vx9:example.org").unwrap();
+        assert_eq!(
+            joined.label(),
+            "matrix.example.org, room #alerts:example.org"
+        );
+        assert!(room.clone().joined("#alerts:example.org").is_err());
+        assert!(room.joined("! spaced").is_err());
+        assert!(matrix_room("https://matrix.example.org", "!opaqueid", "syt_abc").is_ok());
+        for bad in [
+            "alerts",
+            "#alerts",
+            "#:example.org",
+            "!",
+            "#a b:example.org",
+        ] {
+            assert!(
+                matrix_room("https://matrix.example.org", bad, "syt_abc").is_err(),
+                "accepted {bad}"
+            );
+        }
+        assert!(matrix_room("https://matrix.example.org", "!abc", "").is_err());
+
+        let dir = TestDir::new();
+        let mut alerts = open(&dir);
+        for target in [teams_channel, app, default, push, joined] {
+            alerts
+                .add("alex", target, Events::default(), NOW)
+                .unwrap()
+                .unwrap();
+        }
+        let kinds: Vec<&str> = open(&dir)
+            .choice("alex")
+            .unwrap()
+            .channels
+            .iter()
+            .map(|channel| channel.target.kind())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["Microsoft Teams", "Gotify", "Gotify", "Pushover", "Matrix"]
+        );
     }
 
     #[test]
@@ -1721,7 +2548,10 @@ mod tests {
         alerts
             .set_topics("alex", BTreeSet::from([Topic::Blocks]))
             .unwrap();
-        let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
+        let id = alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             alerts.raise(NOW, Topic::Blocks, "first", &everyone, &nobody),
             1
@@ -1739,13 +2569,13 @@ mod tests {
         assert_eq!(alerts.next_due(), Some(NOW + 61));
         let second = alerts.take_due(NOW + 61);
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].alerts, 3);
+        assert_eq!(second[0].count.total(), 3);
         assert_eq!(second[0].subject, "vpn.example.com: 3 alerts");
         assert!(second[0].text.contains("more 2"), "{}", second[0].text);
         let report = alerts.finish(NOW + 62, id, Tried::Sent);
         assert_eq!(
-            report.map(|report| (report.alerts, report.tries, report.error)),
-            Some((3, 1, None))
+            report.map(|report| (report.count.words(), report.tries, report.error)),
+            Some(("3 alerts".to_owned(), 1, None))
         );
     }
 
@@ -1756,7 +2586,10 @@ mod tests {
         alerts
             .set_topics("alex", BTreeSet::from([Topic::SignIns]))
             .unwrap();
-        let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
+        let id = alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         alerts.raise(NOW, Topic::SignIns, "alex signed in", &everyone, &nobody);
         alerts.take_due(NOW);
         assert_eq!(alerts.finish(NOW + 30, id, failed("timed out")), None);
@@ -1765,7 +2598,7 @@ mod tests {
         alerts.raise(NOW + 45, Topic::SignIns, "and again", &everyone, &nobody);
         let second = alerts.take_due(NOW + 60);
         assert_eq!(
-            (second.len(), second[0].try_number, second[0].alerts),
+            (second.len(), second[0].try_number, second[0].count.total()),
             (1, 2, 2)
         );
         assert_eq!(alerts.finish(NOW + 90, id, failed("timed out")), None);
@@ -1779,9 +2612,45 @@ mod tests {
         );
         assert!(matches!(
             alerts.status(id).last,
-            Some(Last::Failed { alerts: 2, .. })
+            Some(Last::Failed {
+                count: Tally {
+                    alerts: 2,
+                    events: 0
+                },
+                tries: 3,
+                ..
+            })
         ));
         assert_eq!(alerts.next_due(), None);
+    }
+
+    #[test]
+    fn a_refused_message_is_not_tried_again() {
+        let dir = TestDir::new();
+        let mut alerts = open(&dir);
+        alerts
+            .set_topics("alex", BTreeSet::from([Topic::SignIns]))
+            .unwrap();
+        let id = alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
+        alerts.raise(NOW, Topic::SignIns, "alex signed in", &everyone, &nobody);
+        assert_eq!(alerts.take_due(NOW).len(), 1);
+        let refusal = "the webhook replied with status 404: Unknown Webhook";
+        let report = alerts.finish(NOW + 1, id, Tried::Refused(refusal.to_owned()));
+        assert_eq!(
+            report.map(|report| (report.tries, report.error)),
+            Some((1, Some(refusal.to_owned())))
+        );
+        assert!(matches!(
+            alerts.status(id).last,
+            Some(Last::Failed { tries: 1, .. })
+        ));
+        assert_eq!(alerts.next_due(), None);
+        assert!(alerts.take_due(NOW + 600).is_empty());
+        assert_eq!(tries_words(1), "1 try");
+        assert_eq!(tries_words(3), "3 tries");
     }
 
     #[test]
@@ -1791,8 +2660,14 @@ mod tests {
         alerts
             .set_topics("alex", BTreeSet::from([Topic::SignIns]))
             .unwrap();
-        alerts.add("alex", hook(1), NOW).unwrap().unwrap();
-        alerts.add("sam", hook(2), NOW).unwrap().unwrap();
+        alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
+        alerts
+            .add("sam", hook(2), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             alerts.raise(NOW, Topic::Blocks, "blocked", &everyone, &nobody),
             0
@@ -1812,8 +2687,14 @@ mod tests {
     fn data_allowance_alerts_reach_owners_with_a_channel_until_they_decide() {
         let dir = TestDir::new();
         let mut alerts = open(&dir);
-        alerts.add("alex", hook(1), NOW).unwrap().unwrap();
-        alerts.add("sam", hook(2), NOW).unwrap().unwrap();
+        alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
+        alerts
+            .add("sam", hook(2), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         let alex_owns = |admin: &str| admin == "alex";
         let text = "riley has used all of 20 GB a month";
         assert_eq!(
@@ -1847,7 +2728,10 @@ mod tests {
     fn a_test_goes_only_to_the_admins_own_channel() {
         let dir = TestDir::new();
         let mut alerts = open(&dir);
-        let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
+        let id = alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         assert!(!alerts.test("sam", id, NOW));
         assert!(alerts.test("alex", id, NOW));
         let due = alerts.take_due(NOW);
@@ -1862,12 +2746,18 @@ mod tests {
         alerts
             .set_topics("alex", BTreeSet::from([Topic::Blocks]))
             .unwrap();
-        let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
+        let id = alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         alerts.raise(NOW, Topic::Blocks, "blocked", &everyone, &nobody);
         assert!(alerts.remove("sam", id).unwrap().is_none());
         assert!(alerts.remove("alex", id).unwrap().is_some());
         assert!(alerts.take_due(NOW).is_empty());
-        let kept = alerts.add("alex", hook(2), NOW).unwrap().unwrap();
+        let kept = alerts
+            .add("alex", hook(2), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         alerts.raise(NOW, Topic::Blocks, "blocked", &everyone, &nobody);
         alerts.forget("alex").unwrap();
         assert!(alerts.take_due(NOW).is_empty());
@@ -1889,7 +2779,10 @@ mod tests {
         };
         alerts.set_mail(Some(server.clone())).unwrap();
         let address = email("alex@example.com").unwrap();
-        let id = alerts.add("alex", address, NOW).unwrap().unwrap();
+        let id = alerts
+            .add("alex", address, Events::default(), NOW)
+            .unwrap()
+            .unwrap();
         alerts.test("alex", id, NOW);
         assert_eq!(alerts.take_due(NOW)[0].mail, Some(server));
         assert_eq!(
@@ -1939,14 +2832,19 @@ mod tests {
     fn alerts_in_one_message_are_set_apart_by_a_blank_line() {
         let line = |text: &str| Line {
             time: NOW,
-            topic: Some(Topic::Locations),
+            about: About::Alert(Topic::Locations),
             text: text.to_owned(),
+            data: None,
         };
         let lines = [
             line("Refused: alex\n192.0.2.9 · Score 100\n• A country not used before (RU)"),
             line("Flagged: sam\n198.51.100.7 · Score 50"),
         ];
-        let (subject, text) = compose("vpn.example.com", &lines, 1);
+        let one = Tally {
+            alerts: 1,
+            events: 0,
+        };
+        let (subject, text) = compose("vpn.example.com", &lines, one, MAX_TEXT);
         assert_eq!(subject, "vpn.example.com: 3 alerts");
         let clock = clock_time(NOW);
         assert_eq!(
@@ -1963,22 +2861,62 @@ mod tests {
         let lines: Vec<Line> = (0..40)
             .map(|n| Line {
                 time: NOW,
-                topic: Some(Topic::Blocks),
+                about: About::Alert(Topic::Blocks),
                 text: format!("{n}: {}", "x".repeat(90)),
+                data: None,
             })
             .collect();
-        let (subject, text) = compose("vpn.example.com", &lines, 7);
+        let seven = Tally {
+            alerts: 7,
+            events: 0,
+        };
+        let (subject, text) = compose("vpn.example.com", &lines, seven, MAX_TEXT);
         assert_eq!(subject, "vpn.example.com: 47 alerts");
         assert!(text.chars().count() <= MAX_TEXT, "{}", text.chars().count());
         assert!(text.ends_with("more alerts"), "{text}");
         let long = [Line {
             time: NOW,
-            topic: None,
+            about: About::Test,
             text: "y".repeat(5000),
+            data: None,
         }];
-        let (_subject, text) = compose("vpn.example.com", &long, 0);
+        let (_subject, text) = compose("vpn.example.com", &long, Tally::default(), MAX_TEXT);
         assert_eq!(text.chars().count(), MAX_TEXT);
         assert!(text.ends_with('…'));
+    }
+
+    #[test]
+    fn a_pushover_message_keeps_whole_lines_within_its_limit() {
+        let lines: Vec<Line> = (0..40)
+            .map(|n| Line {
+                time: NOW,
+                about: About::Alert(Topic::Blocks),
+                text: format!("{n}: {}", "x".repeat(90)),
+                data: None,
+            })
+            .collect();
+        let target = pushover(&"u".repeat(30), &"a".repeat(30), "0").unwrap();
+        let (_subject, text) = compose(
+            "vpn.example.com",
+            &lines,
+            Tally::default(),
+            target.max_text(),
+        );
+        assert!(
+            text.chars().count() <= PUSHOVER_MAX_TEXT,
+            "{}",
+            text.chars().count()
+        );
+        let shown: Vec<&str> = text.split(BETWEEN).collect();
+        let (tail, kept) = shown.split_last().unwrap();
+        assert_eq!(*tail, format!("and {} more alerts", 40 - kept.len()));
+        for (n, line) in kept.iter().enumerate() {
+            assert!(
+                line.ends_with(&format!("{n}: {}", "x".repeat(90))),
+                "{line}"
+            );
+        }
+        assert_eq!(hook(1).max_text(), MAX_TEXT);
     }
 
     #[test]
@@ -1989,7 +2927,10 @@ mod tests {
         alerts
             .set_topics("alex", BTreeSet::from([Topic::CountryDrops]))
             .unwrap();
-        alerts.add("alex", hook(1), day).unwrap().unwrap();
+        alerts
+            .add("alex", hook(1), Events::default(), day)
+            .unwrap()
+            .unwrap();
         assert_eq!(alerts.next_fold(), day + HOUR);
         let read = |packets, bytes| Counter::Read { packets, bytes };
         alerts
@@ -1999,10 +2940,17 @@ mod tests {
             .fold(day + 2 * HOUR, Counter::Absent, &everyone)
             .unwrap();
         let unreadable = Counter::Unreadable("nft is missing".to_owned());
-        let error = alerts
+        let folded = alerts
             .fold(day + 2 * HOUR + 60, unreadable, &everyone)
-            .unwrap_err();
-        assert!(error.contains("nft is missing"), "{error}");
+            .unwrap();
+        assert!(
+            folded
+                .problem
+                .as_deref()
+                .is_some_and(|problem| problem.contains("nft is missing")),
+            "{folded:?}"
+        );
+        assert_eq!(folded.summary, None);
         assert_eq!(alerts.next_fold(), day + 3 * HOUR);
         alerts
             .fold(day + 3 * HOUR, read(34, 1_000), &everyone)
@@ -2011,7 +2959,14 @@ mod tests {
         assert_eq!(alerts.drops_since_start(), (1234, 65_000));
         let mut alerts = open_at(&dir, day + 4 * HOUR);
         assert_eq!(alerts.drops_since_start(), (0, 0));
-        alerts.fold(day + DAY + 5, read(6, 500), &everyone).unwrap();
+        let folded = alerts.fold(day + DAY + 5, read(6, 500), &everyone).unwrap();
+        assert!(
+            folded
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("dropped 1,240 packets (65 kB) on")),
+            "{folded:?}"
+        );
         assert_eq!(alerts.drops_since_start(), (6, 500));
         let due = alerts.take_due(day + DAY + 5);
         assert_eq!(due.len(), 1);
@@ -2032,5 +2987,215 @@ mod tests {
             alerts.take_due(day + 3 * DAY).is_empty(),
             "a day without drops was summed up"
         );
+    }
+
+    fn event_line(kind: &str, heading: &str, text: &str) -> Line {
+        Line {
+            time: NOW,
+            about: About::Event {
+                kind: kind.to_owned(),
+                heading: heading.to_owned(),
+            },
+            text: text.to_owned(),
+            data: Some(Map::from_iter([("event".to_owned(), json!(kind))])),
+        }
+    }
+
+    #[test]
+    fn a_new_choice_ticks_five_events_for_an_owner() {
+        assert_eq!(Events::defaults(true).count(), 5);
+        let viewer = Events::defaults(false);
+        assert_eq!(viewer.count(), 3);
+        assert!(viewer.actions.is_empty());
+    }
+
+    #[test]
+    fn events_reach_only_the_channels_that_take_them() {
+        let dir = TestDir::new();
+        let mut alerts = open(&dir);
+        let sessions = Events {
+            live: BTreeSet::from([Live::Connected]),
+            actions: BTreeSet::new(),
+        };
+        let users = Events {
+            live: BTreeSet::new(),
+            actions: BTreeSet::from(["vpn.user.add".to_owned()]),
+        };
+        let alex = alerts.add("alex", hook(1), sessions, NOW).unwrap().unwrap();
+        let sam = alerts.add("sam", hook(2), users, NOW).unwrap().unwrap();
+        let kai = alerts
+            .add("kai", hook(3), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
+        let started = event_line("connected", "VPN session started", "Session started: riley");
+        assert_eq!(
+            alerts.raise_event(Taken::Live(Live::Connected), &started, &everyone),
+            1
+        );
+        assert_eq!(
+            alerts.raise_event(Taken::Live(Live::Disconnected), &started, &everyone),
+            0
+        );
+        let added = event_line("vpn.user.add", "vpn.user.add", "vpn.user.add: alex");
+        assert_eq!(
+            alerts.raise_event(Taken::Action("vpn.user.add"), &added, &nobody),
+            0
+        );
+        let sam_owns = |admin: &str| admin == "sam";
+        assert_eq!(
+            alerts.raise_event(Taken::Action("vpn.user.add"), &added, &sam_owns),
+            1
+        );
+        let due = alerts.take_due(NOW);
+        assert_eq!(due.len(), 2);
+        let to_alex = due
+            .iter()
+            .find(|delivery| delivery.channel == alex)
+            .unwrap();
+        assert_eq!(to_alex.subject, "vpn.example.com: VPN session started");
+        assert_eq!(
+            to_alex.count,
+            Tally {
+                alerts: 0,
+                events: 1
+            }
+        );
+        assert_eq!(to_alex.events[0]["data"]["event"], "connected");
+        assert!(due.iter().all(|delivery| delivery.channel != kai));
+        assert_eq!(
+            alerts.wanted_actions(),
+            BTreeSet::from(["vpn.user.add".to_owned()])
+        );
+        let reopened = open(&dir);
+        let saved = reopened.channel("sam", sam).unwrap().events.clone();
+        assert_eq!(
+            saved.map(|events| events.actions),
+            Some(BTreeSet::from(["vpn.user.add".to_owned()]))
+        );
+        assert!(
+            alerts
+                .set_events("alex", sam, Events::default())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            alerts
+                .set_events("sam", sam, Events::default())
+                .unwrap()
+                .is_some()
+        );
+        assert!(alerts.wanted_actions().is_empty());
+    }
+
+    #[test]
+    fn a_rate_limited_message_waits_as_asked_without_using_a_try() {
+        let dir = TestDir::new();
+        let mut alerts = open(&dir);
+        alerts
+            .set_topics("alex", BTreeSet::from([Topic::Blocks]))
+            .unwrap();
+        let id = alerts
+            .add("alex", hook(1), Events::default(), NOW)
+            .unwrap()
+            .unwrap();
+        alerts.raise(NOW, Topic::Blocks, "first", &everyone, &nobody);
+        assert_eq!(alerts.take_due(NOW).len(), 1);
+        let limited = Tried::Limited {
+            after: 300,
+            why: "the webhook replied with status 429".to_owned(),
+        };
+        assert_eq!(alerts.finish(NOW + 1, id, limited), None);
+        let status = alerts.status(id);
+        assert_eq!(
+            status.limited.as_deref(),
+            Some("the webhook replied with status 429")
+        );
+        assert_eq!((status.due, status.trying), (Some(NOW + 301), None));
+        alerts.raise(NOW + 100, Topic::Blocks, "second", &everyone, &nobody);
+        assert!(alerts.take_due(NOW + 300).is_empty());
+        let again = alerts.take_due(NOW + 301);
+        assert_eq!((again[0].try_number, again[0].count.total()), (1, 2));
+        assert_eq!(alerts.finish(NOW + 302, id, failed("status 500")), None);
+        assert_eq!(alerts.status(id).limited, None);
+        assert_eq!(alerts.take_due(NOW + 303)[0].try_number, 2);
+        assert_eq!(alerts.finish(NOW + 304, id, failed("status 500")), None);
+        assert!(alerts.take_due(NOW + 599).is_empty());
+        assert_eq!(alerts.take_due(NOW + 600)[0].try_number, 3);
+        let report = alerts.finish(NOW + 601, id, failed("status 500")).unwrap();
+        assert_eq!((report.tries, report.count.total()), (3, 2));
+    }
+
+    #[test]
+    fn a_message_counts_its_alerts_and_events_apart() {
+        let lines = [
+            Line {
+                time: NOW,
+                about: About::Alert(Topic::Blocks),
+                text: "blocked".to_owned(),
+                data: None,
+            },
+            event_line("connected", "VPN session started", "Session started: riley"),
+        ];
+        let more = Tally {
+            alerts: 0,
+            events: 2,
+        };
+        let (subject, text) = compose("vpn.example.com", &lines, more, MAX_TEXT);
+        assert_eq!(subject, "vpn.example.com: 1 alert and 3 events");
+        assert!(text.ends_with("\n\nand 2 more events"), "{text}");
+        let (subject, _text) = compose("vpn.example.com", &lines[1..], Tally::default(), MAX_TEXT);
+        assert_eq!(subject, "vpn.example.com: VPN session started");
+        let both = Tally {
+            alerts: 2,
+            events: 1,
+        };
+        assert_eq!(both.words(), "2 alerts and 1 event");
+    }
+
+    #[test]
+    fn a_line_is_json_for_a_webhook() {
+        let event = event_line("connected", "VPN session started", "Session started: riley").json();
+        assert_eq!(event["type"], "connected");
+        assert_eq!(event["message"], "Session started: riley");
+        assert_eq!(event["data"]["event"], "connected");
+        assert_eq!(event["time"], clock::rfc3339(NOW));
+        let alert = Line {
+            time: NOW,
+            about: About::Alert(Topic::Quotas),
+            text: "x".to_owned(),
+            data: None,
+        }
+        .json();
+        assert_eq!(alert["type"], "alert");
+        assert_eq!(alert["data"]["topic"], "quotas");
+    }
+
+    #[test]
+    fn a_channel_taking_an_action_no_channel_can_take_is_refused() {
+        let dir = TestDir::new();
+        let path = dir.path().join("alerts.json");
+        let open_file = || {
+            Alerts::open(
+                &path,
+                &dir.path().join("country-drops.json"),
+                None,
+                "vpn.example.com".to_owned(),
+                None,
+                NOW,
+            )
+        };
+        for action in ["vpn.user.nothing", "alert.send"] {
+            let text = format!(
+                r#"{{"version":1,"next_id":2,"admins":{{"alex":{{"topics":[],"channels":[{{"id":1,"added":0,"target":{{"kind":"email","address":"a@example.com"}},"events":{{"actions":["{action}"]}}}}]}}}},"mail":null}}"#
+            );
+            fs::write(&path, text).unwrap();
+            assert!(open_file().is_err(), "accepted {action}");
+        }
+        let fine = r#"{"version":1,"next_id":2,"admins":{"alex":{"topics":[],"channels":[{"id":1,"added":0,"target":{"kind":"email","address":"a@example.com"},"events":{"live":["connected"],"actions":["vpn.user.add"]}}]}},"mail":null}"#;
+        fs::write(&path, fine).unwrap();
+        let opened = open_file().unwrap();
+        let events = opened.channel("alex", 1).unwrap().events.clone().unwrap();
+        assert!(events.takes(Taken::Live(Live::Connected)));
+        assert!(events.takes(Taken::Action("vpn.user.add")));
     }
 }

@@ -3,7 +3,7 @@ title: Connect Sites Through The VPN
 weight: 4
 ---
 
-A site is a network behind a router that connects to the VPN as one of its users: a branch office, a home lab, a cloud network. The server routes the site's networks through that router's session, and the firewall policy's rules decide who reaches them: every VPN client, a user, a group, or another site. While VPN clients are kept from each other, nothing passes from one tunnel to another without a rule above that, and a site's networks reach past the VPN only when you turn that on.
+A site is a network behind a router that connects to the VPN as one of its users: a branch office, a home lab, a cloud network. The server routes the site's networks through that router's session, and the firewall policy's rules determine who reaches them: every VPN client, a user, a group, or another site. While VPN clients are kept from each other, nothing passes from one tunnel to another without a rule above that, and a site's networks reach past the VPN only when you turn that on.
 
 ## 1. Give the site a user and list its networks
 
@@ -78,5 +78,5 @@ The routes go at the end of each file, under a comment saying the panel rewrites
 
 ## When the rules cannot work
 
-- The firewall checks that every packet from a tunnel comes from an address that tunnel owns, so a client cannot send as another client or as a site. On a kernel that cannot make this check, ocpanel warns at start and a rule that allows only some sources opens nothing; the Firewall page says so too.
+- The firewall checks that every packet from a tunnel comes from an address that tunnel owns, so a client cannot send as another client or as a site. On a kernel that cannot make this check, ocpanel warns at start, the Firewall page says the kernel cannot check where tunnel traffic comes from, and a rule that allows only some sources opens nothing.
 - With the rule keeping VPN clients from each other turned off or removed, the starting rule letting every VPN client reach anywhere lets every tunnel reach every other and every site. Narrow that rule, or add deny rules above it, to keep them apart.

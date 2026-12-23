@@ -13,8 +13,9 @@ A release that fixes a security advisory or another vital flaw may be locked
 at any age when it is listed in crate-age-exceptions.toml beside the lock
 file, as an [[exception]] table with the crate, its exact version, the
 advisory id (RUSTSEC, CVE or GHSA), or while none is assigned the https
-address of the fix's release notes, and a reason. A malformed entry stops
-the check.
+address of the fix's release notes, and a reason. So may a release of one of
+the owner's own crates, listed with first_party = true in place of the
+advisory. A malformed entry stops the check.
 
 Exit status: 0 when every checked release is old enough, 1 when one is too
 young, 2 when the check could not be completed.
@@ -38,16 +39,18 @@ USER_AGENT = "crate-age-check"
 REQUEST_INTERVAL_SECONDS = 1.0
 ATTEMPTS = 4
 EXCEPTIONS_FILE = "crate-age-exceptions.toml"
-EXCEPTION_FIELDS = ("crate", "version", "advisory", "reason")
+EXCEPTION_FIELDS = ("crate", "version", "reason")
 ADVISORY_ID = re.compile(
     r"RUSTSEC-\d{4}-\d{4}|CVE-\d{4}-\d{4,}|GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}"
 )
 
 
-def security_fixes(lock_path):
-    """Returns {(name, version): advisory} for the releases listed in the
-    exceptions file beside the lock file, or {} when there is no such file.
-    Raises RuntimeError for a malformed entry."""
+def exceptions(lock_path):
+    """Returns {(name, version): why} for the releases listed in the
+    exceptions file beside the lock file, each the fix for an advisory, a
+    first-party release, or a release that a first-party release listed there
+    requires (required_by, as "crate version"), or {} when there is no such
+    file. Raises RuntimeError for a malformed entry."""
     path = os.path.join(os.path.dirname(os.path.abspath(lock_path)), EXCEPTIONS_FILE)
     if not os.path.exists(path):
         return {}
@@ -56,7 +59,8 @@ def security_fixes(lock_path):
             listed = tomllib.load(exceptions_file).get("exception", [])
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise RuntimeError(f"{path}: {error}") from error
-    fixes = {}
+    allowed = {}
+    required = []
     for number, entry in enumerate(listed, start=1):
         missing = [
             field
@@ -65,14 +69,47 @@ def security_fixes(lock_path):
         ]
         if missing:
             raise RuntimeError(f"{path}: exception {number} has no {', '.join(missing)}")
-        named = entry["advisory"]
+        release = (entry["crate"], entry["version"])
+        first_party = entry.get("first_party", False)
+        if not isinstance(first_party, bool):
+            raise RuntimeError(f"{path}: exception {number}: first_party is not true or false")
+        if "required_by" in entry:
+            required_by = entry["required_by"]
+            if not isinstance(required_by, str) or len(required_by.split()) != 2:
+                raise RuntimeError(
+                    f"{path}: exception {number}: required_by is not a crate and a version"
+                )
+            if first_party or "advisory" in entry:
+                raise RuntimeError(
+                    f"{path}: exception {number} names required_by beside first_party or an "
+                    "advisory"
+                )
+            required.append((number, release, required_by))
+            continue
+        if first_party:
+            if "advisory" in entry:
+                raise RuntimeError(
+                    f"{path}: exception {number} is first-party and names an advisory too"
+                )
+            allowed[release] = "a first-party release"
+            continue
+        named = entry.get("advisory")
+        if not isinstance(named, str) or not named.strip():
+            raise RuntimeError(f"{path}: exception {number} has no advisory and is not first-party")
         if not ADVISORY_ID.fullmatch(named) and not named.startswith("https://"):
             raise RuntimeError(
                 f"{path}: exception {number}: '{named}' is not a RUSTSEC, CVE or GHSA "
                 "advisory id, or the https address of the fix's release notes"
             )
-        fixes[(entry["crate"], entry["version"])] = entry["advisory"]
-    return fixes
+        allowed[release] = f"the fix for {named}"
+    for number, release, required_by in required:
+        if allowed.get(tuple(required_by.split())) != "a first-party release":
+            raise RuntimeError(
+                f"{path}: exception {number}: required_by names {required_by}, which is not a "
+                "first-party release listed here"
+            )
+        allowed[release] = f"a release the first-party {required_by} requires"
+    return allowed
 
 
 def locked_releases(path):
@@ -125,7 +162,7 @@ def published(created_at):
 
 
 def compatibility_key(version):
-    """The part of a version that caret requirements hold fixed: the major
+    """The part of a version that caret requirements keep fixed: the major
     version from 1.0 on, the minor version below it, the patch below 0.1."""
     core = version.split("+")[0].split("-")[0]
     major, minor, patch = (int(part) for part in core.split("."))
@@ -162,13 +199,13 @@ def main(argv):
     if len(argv) == 3:
         releases -= locked_releases(argv[2])
     try:
-        fixes = security_fixes(argv[1])
+        allowed = exceptions(argv[1])
     except RuntimeError as error:
         print(f"check incomplete: {error}", file=sys.stderr, flush=True)
         return 2
-    for name, version in sorted(releases & fixes.keys()):
-        print(f"accepted at any age as the fix for {fixes[(name, version)]}: {name} {version}", flush=True)
-    releases -= fixes.keys()
+    for name, version in sorted(releases & allowed.keys()):
+        print(f"accepted at any age as {allowed[(name, version)]}: {name} {version}", flush=True)
+    releases -= allowed.keys()
     now = datetime.datetime.now(datetime.timezone.utc)
     cutoff = now - datetime.timedelta(days=min_days)
     print(f"checking {len(releases)} crates.io releases against a minimum age of {min_days} days", flush=True)

@@ -7,10 +7,13 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration, Uuid};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::alerts::{self, Alerts, Counter, Topic, Tried};
+use crate::alerts::{self, Alerts, Counter, Target, Topic, Tried};
+use crate::attention::{self, Audience, Concern};
 use crate::audit::{Audit, Outcome};
 use crate::blocklist::{self, Block, Blocklist};
 use crate::clientcerts::{Authority, Cipher, Issued, Method, Records, Revocation, Subject};
@@ -26,25 +29,32 @@ use crate::kit::{self, Authenticator};
 use crate::location::{self, Kind as AccountKind, OpenSession, Sighting, Verdict};
 use crate::neighbors::Neighbor;
 use crate::net::{self, Network};
+use crate::notifications::{self, Notifications};
 use crate::occtl::{Control, Session as VpnSession, Status as VpnStatus};
+use crate::oidcclients::OidcClients;
+use crate::oidcgrants::Grants;
+use crate::oidckeys::SigningKeys;
+use crate::oidcsubjects::Subjects;
 use crate::otpfile::CodeCheck;
 use crate::outbox::{Event as Forwarded, PasskeyUse};
 use crate::overrides::{self, Directories, Form as OverridesForm, Overrides, Owner, Section};
 use crate::passkey::{self, RelyingParty, Unavailable};
 use crate::passphrase;
 use crate::password::Hasher;
+use crate::pki::{self, Graded};
 use crate::policy::PolicyFile;
 use crate::portal::{PortalScope, PortalSession, PortalSessions, UserLockout};
 use crate::profiles::Profiles;
 use crate::protocol::{
-    AdminChange, AdminSummary, AlertsView, AllowanceUse, AppliedLimit, CertificateEntry,
-    ChannelEntry, ChannelView, ClientCertificate, CountryView, DeviceView, Group, IssueHow,
-    IssuedCertificate, KeyFileDownload, LimitForm, LimitView, Located, LocationVerdict,
-    LocationView, MAX_MESSAGE, MailEntry, MailView, OneTimePassword, PasskeyView, Place,
-    PortalRequest, PortalResponse, RefusedSignIn, Request, Response, SettingsEffect, SignInOffer,
-    Site, SitesView, UsageView, UserChange, VpnSignIn,
+    AdminChange, AdminSummary, AlertsView, AllowanceUse, AppliedLimit, BulkChange, CaMove,
+    CertificateEntry, ChannelEntry, ChannelView, ClientCertificate, CountryView, DeviceView,
+    EventsEntry, Group, IssueHow, IssuedCertificate, KeyExchange, KeyFileDownload, KeyFileOffer,
+    LimitForm, LimitView, Located, LocationVerdict, LocationView, MAX_MESSAGE, MailEntry, MailView,
+    OneTimePassword, PasskeyView, Place, PortalRequest, PortalResponse, RefusedSignIn, Request,
+    Response, SettingsEffect, SignInOffer, Site, SitesView, Slot, UsageView, UserChange, VpnSignIn,
 };
 use crate::quota::{self, Bytes, Keeper, Limit, Quotas, When};
+use crate::rdpdesktops::{DesktopCertificates, RdpDesktops};
 use crate::secret;
 use crate::server_settings::{
     self, Files as SettingsFiles, Renderer, Setting, Source, StateLine, spec_of,
@@ -54,28 +64,59 @@ use crate::session_lists;
 use crate::sessions::{Limiter, Pending, Scope, Session, Sessions};
 use crate::site_routes;
 use crate::sites::{End, Member, Plan, Sites};
+use crate::sshhosts::{KnownHosts, SshHosts};
 use crate::store::{self, Admin, Role, Store, StoredPasskey};
 use crate::totp;
+use crate::vncdesktops::{DesktopKeys, VncDesktops};
 use crate::vpnusers::{self, PasswordCheck, UserFile};
+use crate::webapps::WebApps;
 
+mod access;
+mod alert_events;
+mod api;
+mod api_tokens;
+mod app_looks;
 mod backups;
+mod cloudflare_access;
+mod directories;
+mod dynamic_dns;
 mod firewall_policy;
+mod google_pull;
+mod identity;
 mod intrusions;
+mod log_streaming;
+mod matrix_join;
+mod oidc;
+mod portal_identity;
 mod portal_passkeys;
+mod prepared;
 mod prometheus;
+mod publish;
+mod rdp_desktops;
 mod roles;
+mod scim_endpoint;
 mod searching;
 mod setup;
+mod sign_in;
 mod slow;
+mod ssh_hosts;
+mod vnc_desktops;
+mod web_apps;
 
+pub use app_looks::IMAGE_PIECE;
 pub use backups::{BACKUP_PIECE, Backups};
+pub use identity::{CALLBACK_PATH, INVITATION_PATH};
+pub use matrix_join::JoinMatrix;
+pub use prepared::Prepared;
+#[cfg(any(unix, test))]
+pub use prepared::Ran;
 pub use roles::Failover;
 #[cfg(any(unix, debug_assertions))]
 pub use roles::Membership;
 #[cfg(unix)]
 pub use roles::{Heard, prepare_audit};
 pub use setup::Onboarding;
-pub use slow::answer;
+pub use slow::respond;
 
 /// The longest password accepted, in characters.
 pub const MAX_PASSWORD_LEN: usize = 1024;
@@ -95,6 +136,14 @@ const AUDIT_PAGE_BYTES: usize = (MAX_MESSAGE >> 1) as usize;
 
 /// The refusal for an admin who is not an owner on the Admins page.
 const MANAGE_ADMINS: &str = "only owners can manage admins";
+
+/// The refusal for a password or passkey sign-in to the portal while it
+/// takes sign-ins only through an identity provider.
+const PROVIDER_ONLY: &str = "This portal signs you in only through your identity provider.";
+
+/// The refusal for a step to ML-DSA whose form did not accept its warning.
+const ML_DSA_NOT_ACCEPTED: &str =
+    "accept the warning first: some browsers and VPN clients cannot use ML-DSA";
 
 /// The refusal for an admin who is not an owner on the Settings page.
 const CHANGE_SETTINGS: &str = "only owners can change the server's settings";
@@ -128,11 +177,24 @@ const IMAGE_DEFAULTS: &[(&str, &str)] = &[
     ("QUOTA_COUNTS", "both"),
     ("QUOTA_WARN_PERCENT", "80"),
     ("ONBOARDING_LINK_HOURS", "72"),
+    ("GOOGLE_PULL_MINUTES", "15"),
     ("ONBOARDING_EMAIL_KIT", "false"),
-    ("IDS_ENABLED", "false"),
+    ("PORTAL_CONNECTIONS_KEEP_ALIVE", "false"),
+    ("OIDC_KEY_ROTATION_DAYS", "90"),
+    ("PORTAL_APPS_VIEW", "icons"),
+    ("PORTAL_APPS_ICONS", "true"),
+    ("PORTAL_APPS_LIST", "true"),
+    ("PORTAL_APPS_DETAILS", "true"),
+    ("PORTAL_APPS_PANELS", "true"),
+    ("IDS_ENABLED", "true"),
     ("IDS_ALERT_PRIORITY", "1"),
     ("IDS_SKIP_FAMILIES", ""),
     ("IDS_GROUP_MINUTES", "10"),
+    ("FIPS_MODE", "false"),
+    ("DDNS_PROVIDER", ""),
+    ("DDNS_NAME", ""),
+    ("DDNS_TOKEN", ""),
+    ("DDNS_ZONE_ID", ""),
 ];
 
 /// The settings that need RADIUS_SERVER, and those that need OIDC_ISSUER;
@@ -163,6 +225,9 @@ type SettingsOutcome = Result<(String, SettingsEffect), String>;
 /// or why it was refused.
 type AdminOutcome = Result<(String, Option<Zeroizing<String>>), String>;
 
+/// Reads a setting by its name: its value, or none when it has none.
+type Get<'a> = &'a dyn Fn(&str) -> Result<Option<String>, String>;
+
 /// The rules the service applies, taken from the panel's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
@@ -175,7 +240,8 @@ pub struct Policy {
     pub lockout: u64,
     /// The shortest admin password accepted, in characters.
     pub min_password_length: usize,
-    /// How old a sign-in may be, in seconds, for replacing a second factor.
+    /// How old a sign-in may be, in seconds, for replacing a second factor
+    /// or making an API token.
     pub reauth: u64,
 }
 
@@ -210,6 +276,41 @@ struct PasskeyEnrollment {
 struct PasskeyChallenge {
     state: PasskeyAuthentication,
     created: u64,
+}
+
+/// Where an admin's password was checked, as the audit log and the sign-in
+/// alert name it: by the panel, or by an LDAP directory.
+pub(super) struct Accepted {
+    /// The audit action of the sign-in's outcome.
+    action: &'static str,
+    /// The audit action of a right password that leaves a second factor due.
+    pending_action: &'static str,
+    /// The password, as the audit entries name it.
+    what: String,
+    /// The alert's words for how the admin signed in.
+    with: String,
+}
+
+impl Accepted {
+    /// The panel's own password.
+    fn password() -> Accepted {
+        Accepted {
+            action: "login",
+            pending_action: "login.password",
+            what: "password".to_owned(),
+            with: "with a password".to_owned(),
+        }
+    }
+
+    /// The password of the LDAP directory named `name`.
+    pub(super) fn directory(name: &str) -> Accepted {
+        Accepted {
+            action: "login.directory",
+            pending_action: "login.directory",
+            what: format!("{name} directory password"),
+            with: format!("with a {name} directory password"),
+        }
+    }
 }
 
 /// A wrong secret given while signing in or changing a password; each
@@ -267,9 +368,9 @@ pub struct Vpn {
     /// a save that can change it, such as the metrics settings on a plain
     /// host; none where no separate web process runs.
     pub launch_wake: Option<std::sync::mpsc::Sender<()>>,
-    /// The certificates the Certificates page shows besides the VPN
-    /// server's, each with what uses it.
-    pub certificate_files: Vec<(String, PathBuf)>,
+    /// The certificates the Keys and certificates page shows besides the VPN
+    /// server's and the failover cluster's.
+    pub certificate_files: Vec<CertificateFile>,
     /// The VPN users' client certificates the panel issued, the client CA
     /// that signs and revokes them, and the days a new one is valid.
     pub client_certificates: Records,
@@ -307,6 +408,10 @@ pub struct Vpn {
     /// and what reads the country rules' drop counter without zeroing it.
     pub metrics_tokens: crate::metrics::Tokens,
     pub read_drops: fn() -> Counter,
+    /// What joins a Matrix channel's account to its room and answers the
+    /// room's ID: `alert_send::join_matrix`, or a stand-in that reaches no
+    /// homeserver.
+    pub join_matrix: JoinMatrix,
     /// What reads the neighbor table of the server's network namespace,
     /// for the Firewall page's Devices tab.
     pub read_neighbors: fn() -> Result<Vec<Neighbor>, String>,
@@ -329,6 +434,103 @@ pub struct Vpn {
     /// Suricata's intrusion detection: where its rules and the muted
     /// signatures are kept, and the windows counting its alerts' repeats.
     pub intrusions: Intrusions,
+    /// The web apps the user portal opens, and who may open each.
+    pub web_apps: WebApps,
+    /// The SSH hosts the user portal opens terminals to, and who may open
+    /// each.
+    pub ssh_hosts: SshHosts,
+    /// The SSH host keys each VPN user accepted.
+    pub known_hosts: KnownHosts,
+    /// The VNC desktops the user portal opens, and who may open each.
+    pub vnc_desktops: VncDesktops,
+    /// The VNC desktop keys each VPN user accepted.
+    pub desktop_keys: DesktopKeys,
+    /// The RDP desktops the user portal opens, and who may open each.
+    pub rdp_desktops: RdpDesktops,
+    /// The RDP desktop certificates each VPN user accepted.
+    pub desktop_certificates: DesktopCertificates,
+    /// The icons and preview images admins uploaded for the apps.
+    pub app_images: crate::applook::Images,
+    /// The keys the portal signs its OpenID Connect tokens with.
+    pub oidc_keys: SigningKeys,
+    /// The apps the portal signs users in to, and who may sign in to each.
+    pub oidc_clients: OidcClients,
+    /// Each VPN user's subject identifier for those apps.
+    pub oidc_subjects: Subjects,
+    /// The notifications the bell shows each admin.
+    pub notifications: Notifications,
+    /// The view each admin chose for the panel's Apps page.
+    pub admin_views: crate::adminviews::AdminViews,
+    /// The outside identity providers admins and portal users sign in
+    /// through, and who may still use the password form.
+    pub identity_providers: crate::identities::Providers,
+    /// The panel's fixed address, which identity providers send admins back
+    /// to: PANEL_PUBLIC_URL, else from the panel's host and port.
+    pub panel_origin: String,
+    /// PANEL_PUBLIC_URL, which a link invitation uses when it is set.
+    pub panel_public_url: Option<String>,
+    /// The panel's host as an https URL names it: the address of a request
+    /// must name it to stand in for PANEL_PUBLIC_URL.
+    pub panel_host: String,
+    /// The dynamic DNS updater: the DDNS_ variables the environment sets,
+    /// what wakes its thread, and its last pass.
+    pub ddns: crate::ddns::Updater,
+    /// The directories that push users and groups over SCIM, and what they
+    /// pushed.
+    pub scim: crate::scimdirs::Directories,
+    /// Wakes the Google Workspace pull's thread; none where none runs.
+    pub pull_wake: Option<std::sync::mpsc::Sender<()>>,
+    /// The log streaming destinations.
+    pub log_destinations: crate::siemdests::Destinations,
+    /// Wakes the log streaming thread; none where none runs.
+    pub stream_wake: Option<std::sync::mpsc::Sender<()>>,
+    /// The REST API's tokens.
+    pub api_tokens: crate::apitokens::Tokens,
+}
+
+/// A certificate file the Keys and certificates page lists: what it is for,
+/// where it is, and who made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateFile {
+    pub slot: Slot,
+    pub path: PathBuf,
+    pub maker: Maker,
+}
+
+/// Who made a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Maker {
+    /// The admin, through a setting, ocserv.conf or a file put in place by
+    /// hand.
+    Admin,
+    /// ocpanel or the image.
+    Ours,
+    /// The image when the marker file at this path records the
+    /// certificate's SHA-256 digest, as it does for each certificate it
+    /// issues; the admin otherwise.
+    Marked(PathBuf),
+}
+
+impl Maker {
+    /// Whether the admin brought the certificate `pem`, which this maker
+    /// describes.
+    fn brought(&self, pem: &str) -> Result<bool, String> {
+        let marker = match self {
+            Maker::Admin => return Ok(true),
+            Maker::Ours => return Ok(false),
+            Maker::Marked(marker) => marker,
+        };
+        let text = match fs::read_to_string(marker) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(format!("{}: {error}", marker.display())),
+        };
+        let recorded = format!(
+            "cert_sha256={}",
+            HEXLOWER.encode(&Sha256::digest(pem.as_bytes()))
+        );
+        Ok(!text.lines().any(|line| line.trim() == recorded))
+    }
 }
 
 /// Suricata's intrusion detection as the helper keeps it.
@@ -374,7 +576,7 @@ pub struct Locations {
 pub enum VpnCheck {
     /// The verdict was delivered; `unsaved` says why what the sign-in showed
     /// could not be saved, which leaves the verdict as it is.
-    Answered { unsaved: Option<String> },
+    Delivered { unsaved: Option<String> },
     /// The reply could not be delivered, as when the session script gave
     /// up waiting and let the client in, so the check recorded nothing: the
     /// script records that the check could not run.
@@ -389,7 +591,7 @@ impl Service {
     }
 
     /// Takes in the history a stop saved, before any sample or event of this
-    /// start, keeping what the windows hold at `now`, and returns how many
+    /// start, keeping what the windows contain at `now`, and returns how many
     /// samples and events it kept.
     pub fn restore_history(&mut self, restored: Restored, now: u64) -> (usize, usize) {
         self.history.restore(restored.samples, now);
@@ -503,7 +705,7 @@ pub struct Service {
     renderer: Box<dyn Renderer>,
     restart: Option<Box<dyn crate::host_config::Restart>>,
     launch_wake: Option<std::sync::mpsc::Sender<()>>,
-    certificate_files: Vec<(String, PathBuf)>,
+    certificate_files: Vec<CertificateFile>,
     client_certificates: Records,
     authority: Box<dyn Authority>,
     client_cert_days: u64,
@@ -532,6 +734,7 @@ pub struct Service {
     failover: Option<Failover>,
     metrics_tokens: crate::metrics::Tokens,
     read_drops: fn() -> Counter,
+    join_matrix: JoinMatrix,
     read_neighbors: fn() -> Result<Vec<Neighbor>, String>,
     scan_engine: crate::scan::Engine,
     scan_settings: PathBuf,
@@ -543,9 +746,75 @@ pub struct Service {
     profiles: Profiles,
     onboarding: Onboarding,
     intrusions: Intrusions,
+    web_apps: WebApps,
+    ssh_hosts: SshHosts,
+    known_hosts: KnownHosts,
+    /// The portal's terminals that started and have not ended.
+    terminals: ssh_hosts::Terminals,
+    vnc_desktops: VncDesktops,
+    desktop_keys: DesktopKeys,
+    /// The portal's VNC viewers that started and have not ended.
+    viewers: vnc_desktops::Viewers,
+    rdp_desktops: RdpDesktops,
+    desktop_certificates: DesktopCertificates,
+    app_images: crate::applook::Images,
+    /// The app images admins are uploading, a piece at a time.
+    app_uploads: app_looks::Uploads,
+    oidc_keys: SigningKeys,
+    oidc_clients: OidcClients,
+    oidc_subjects: Subjects,
+    /// The codes and tokens issued to the apps, kept in memory.
+    oidc_grants: Grants,
+    /// The portal's RDP viewers that started and have not ended.
+    rdp_viewers: rdp_desktops::RdpViewers,
     /// The refused VPN sign-ins cleared from the VPN users page, by event
     /// number; kept only as long as the event log keeps them.
     cleared_refusals: BTreeSet<u64>,
+    notifications: Notifications,
+    admin_views: crate::adminviews::AdminViews,
+    /// The key exchange groups GnuTLS last listed for ocserv's TLS
+    /// priorities, with those priorities.
+    tls_groups: Option<(String, Vec<String>)>,
+    /// The outside identity providers and the password-form setting.
+    identity_providers: crate::identities::Providers,
+    /// The panel's fixed address, for the address providers send admins back
+    /// to.
+    panel_origin: String,
+    /// PANEL_PUBLIC_URL, which a link invitation uses when it is set.
+    panel_public_url: Option<String>,
+    /// The panel's host, which a request's own address must name.
+    panel_host: String,
+    /// Sign-ins sent to an identity provider and waiting for its reply.
+    provider_pending: crate::signin::PendingSignIns,
+    /// Each provider's discovery document and keys, by provider ID.
+    provider_cache: HashMap<String, crate::oidcexchange::Cached>,
+    /// Cloudflare Access in front of the panel or the portal, and the keys it
+    /// signs tokens with. The keys are read when a token first needs them,
+    /// or when a token is signed with a key ocpanel does not have.
+    access: cloudflare_access::Front,
+    /// Owners' link invitations, by the digest of their token: the admin
+    /// each names and the Unix time it stops working.
+    link_invitations: HashMap<[u8; 32], (String, u64)>,
+    /// Link invitations for VPN users, as `link_invitations` keeps owners'
+    /// for admins.
+    vpn_link_invitations: HashMap<[u8; 32], (String, u64)>,
+    /// The dynamic DNS updater and its last pass.
+    ddns: crate::ddns::Updater,
+    /// The SCIM directories and what they pushed.
+    scim: crate::scimdirs::Directories,
+    /// The Google Workspace pull's last passes and what wakes its thread.
+    pulls: google_pull::Pulls,
+    /// The log streaming destinations, how sending to each stands, and what
+    /// wakes the streaming thread.
+    streaming: log_streaming::Streaming,
+    /// The REST API's tokens.
+    api_tokens: crate::apitokens::Tokens,
+    /// The password work done for the request being answered; empty between
+    /// answers.
+    prepared: Prepared,
+    /// The files the web process reads its sessions and polled views from,
+    /// where the helper publishes them.
+    published: Option<publish::Published>,
 }
 
 impl Service {
@@ -589,6 +858,7 @@ impl Service {
             failover,
             metrics_tokens,
             read_drops,
+            join_matrix,
             read_neighbors,
             scan_engine,
             scan_settings,
@@ -598,13 +868,40 @@ impl Service {
             profiles,
             onboarding,
             intrusions,
+            web_apps,
+            ssh_hosts,
+            known_hosts,
+            vnc_desktops,
+            desktop_keys,
+            rdp_desktops,
+            desktop_certificates,
+            app_images,
+            oidc_keys,
+            oidc_clients,
+            oidc_subjects,
+            notifications,
+            admin_views,
+            identity_providers,
+            panel_origin,
+            panel_public_url,
+            panel_host,
+            ddns,
+            scim,
+            pull_wake,
+            log_destinations,
+            stream_wake,
+            api_tokens,
         } = vpn;
+        let stream_host = panel_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
         let (idle, max) = sessions.limits();
         let portal_sessions = PortalSessions::new(idle, max);
         let limiter = Limiter::new(policy.max_failures, policy.lockout);
         let portal_lockout = UserLockout::new(policy.max_failures, policy.lockout);
         let portal_limiter = Limiter::new(policy.max_failures, policy.lockout);
-        Service {
+        let mut service = Service {
             policy,
             store,
             audit,
@@ -653,6 +950,7 @@ impl Service {
             failover,
             metrics_tokens,
             read_drops,
+            join_matrix,
             read_neighbors,
             scan_engine,
             scan_settings,
@@ -662,9 +960,47 @@ impl Service {
             profiles,
             onboarding,
             intrusions,
+            web_apps,
+            ssh_hosts,
+            known_hosts,
+            terminals: ssh_hosts::Terminals::default(),
+            vnc_desktops,
+            desktop_keys,
+            viewers: vnc_desktops::Viewers::default(),
+            rdp_desktops,
+            desktop_certificates,
+            app_images,
+            app_uploads: app_looks::Uploads::default(),
+            rdp_viewers: rdp_desktops::RdpViewers::default(),
+            oidc_keys,
+            oidc_clients,
+            oidc_subjects,
+            oidc_grants: Grants::default(),
             cleared_refusals: BTreeSet::new(),
             scan: None,
-        }
+            notifications,
+            admin_views,
+            tls_groups: None,
+            identity_providers,
+            panel_origin,
+            panel_public_url,
+            panel_host,
+            provider_pending: crate::signin::PendingSignIns::default(),
+            provider_cache: HashMap::new(),
+            access: cloudflare_access::Front::default(),
+            link_invitations: HashMap::new(),
+            vpn_link_invitations: HashMap::new(),
+            ddns,
+            scim,
+            pulls: google_pull::Pulls::new(pull_wake),
+            streaming: log_streaming::Streaming::new(log_destinations, stream_host, stream_wake),
+            api_tokens,
+            prepared: Prepared::default(),
+            published: None,
+        };
+        service.feed_audit();
+        service.want_audit_events();
+        service
     }
 
     /// Adds `events` from the spool to the live events, noting why each
@@ -741,6 +1077,10 @@ impl Service {
                     _,
                 ) => None,
             };
+            if let Err(error) = self.stream_event(&event) {
+                errors.push(format!("log streaming: {error}"));
+            }
+            self.raise_live_event(&event, reason.as_deref());
             self.events.add(event, reason);
         }
         self.events.prune(now);
@@ -844,6 +1184,44 @@ impl Service {
             }
             Some(_) | None => Ok(stored.get(name).cloned()),
         })
+    }
+
+    /// What `read` makes of the panel's settings in force: each stored
+    /// value, else the one the server runs with, else its default.
+    fn setting<T>(&self, read: fn(Get<'_>) -> Result<T, String>) -> Result<T, String> {
+        let state = server_settings::read_state(&self.settings.state)?;
+        let stored = server_settings::read_stored(&self.settings.stored)?;
+        read(&|name| match &state {
+            Some(state) if state.iter().any(|line| line.0 == name) => {
+                effective(name, &stored, state).map(Some)
+            }
+            Some(_) | None => Ok(stored.get(name).cloned()),
+        })
+    }
+
+    /// The live portal session for `token` as an open terminal or desktop
+    /// checks it: its idle timer restarted when the user gave it input since
+    /// the last check, `active`, or when PORTAL_CONNECTIONS_KEEP_ALIVE is
+    /// on; left running otherwise.
+    fn connection_session(
+        &mut self,
+        token: &str,
+        active: bool,
+        now: u64,
+    ) -> Result<Option<PortalSession>, String> {
+        if active || self.setting(crate::portal::connections_keep_alive)? {
+            return Ok(self.portal_sessions.touch(token, now));
+        }
+        Ok(self.portal_sessions.peek(token, now))
+    }
+
+    /// The reply to an open terminal or desktop the portal session `token`
+    /// may not keep: expired when the session ended, denied while it lives.
+    fn connection_refused(&mut self, token: &str, now: u64) -> PortalResponse {
+        match self.portal_sessions.peek(token, now) {
+            Some(_) => PortalResponse::Denied,
+            None => PortalResponse::Expired,
+        }
     }
 
     /// Counts `sessions`' traffic at `now` against the data allowances,
@@ -962,6 +1340,14 @@ impl Service {
             let owner = |name: &str| owns(store, name);
             self.alerts
                 .raise(now, Topic::Quotas, text, &|_admin| true, &owner);
+            notify(
+                &self.store,
+                &mut self.notifications,
+                now,
+                Topic::Quotas,
+                text,
+                &|_admin| true,
+            )?;
         }
         if self.quotas.dirty && now >= self.quotas.written + quota::REPORT_SECONDS {
             self.save_usage(now)?;
@@ -969,12 +1355,29 @@ impl Service {
         Ok(())
     }
 
-    /// Replies to one request. A failure inside the helper is sent as
-    /// `Error` with what failed. A change to what a cluster shares, on a
-    /// server that may not take one now, is refused: with the reason for an
-    /// admin, and for a VPN user on the portal in words that ask them to
-    /// come back, since the reason names the cluster's servers.
+    /// Replies to one request, holding the service throughout and doing any
+    /// password work the request lacks while it does: the path the tests
+    /// take, where the helper does that work released.
+    #[cfg(test)]
     pub fn handle(&mut self, request: Request, now: u64) -> Response {
+        let mut prepared = Prepared::default();
+        loop {
+            let attempt = request.clone();
+            match self.with_prepared(prepared, |service| service.answer(attempt, now)) {
+                Ran::Done(response) => return response,
+                Ran::Lacking(lacking) => prepared = lacking.prepare_here(),
+            }
+        }
+    }
+
+    /// Replies to one request, once, with the password work done for it so
+    /// far: a request that lacks some stops with an error, which is set
+    /// aside. A failure inside the helper is sent as `Error` with what
+    /// failed. A change to what a cluster shares, on a server that may not
+    /// take one now, is refused: with the reason for an admin, and for a VPN
+    /// user on the portal in words that ask them to come back, since the
+    /// reason names the cluster's servers.
+    pub(super) fn answer(&mut self, request: Request, now: u64) -> Response {
         if request.changes()
             && let Some(reason) = self.refusing_changes(now)
         {
@@ -995,7 +1398,7 @@ impl Service {
             }),
             #[cfg(unix)]
             Request::Launch => Ok(Response::Invalid {
-                message: "the helper answers a launch request itself".to_owned(),
+                message: "the helper handles a launch request itself".to_owned(),
             }),
             Request::Login {
                 name,
@@ -1063,6 +1466,20 @@ impl Service {
                 credential,
             } => self.passkey_sign_in(&pending, &credential, now),
             Request::ServerStatus { session } => self.server_status(&session, now),
+            Request::Attention { session } => self.attention(&session, now),
+            Request::Notifications { session, after } => {
+                self.list_notifications(&session, after, now)
+            }
+            Request::SeeNotifications {
+                session,
+                csrf,
+                through,
+            } => self.see_notifications(&session, &csrf, through, now),
+            Request::ArchiveNotifications {
+                session,
+                csrf,
+                numbers,
+            } => self.archive_notifications(&session, &csrf, &numbers, now),
             Request::ListSessions { session } => self.list_sessions(&session, now),
             Request::EndSession { session, csrf, id } => {
                 self.end_vpn_session(&session, &csrf, id, now)
@@ -1122,14 +1539,35 @@ impl Service {
                 change.wipe();
                 result
             }
+            Request::ChangeVpnUsers {
+                session,
+                csrf,
+                names,
+                change,
+            } => self.change_vpn_users(&session, &csrf, &names, &change, now),
             Request::ListBans { session } => self.list_bans(&session, now),
-            Request::ListAudit { session, before } => self.list_audit(&session, before, now),
+            Request::ListAudit {
+                session,
+                before,
+                filter,
+                survey,
+            } => self.list_audit(&session, before, AUDIT_PAGE, &filter, survey, now),
             Request::Account { session } => self.account(&session, now),
             Request::EndOtherSessions { session, csrf } => {
                 self.end_other_sessions(&session, &csrf, now)
             }
             Request::Certificates { session } => self.certificates(&session, now),
             Request::ClientCertificates { session } => self.client_certificates(&session, now),
+            Request::ReplaceClientCa {
+                session,
+                csrf,
+                accept,
+            } => self.change_client_ca(&session, &csrf, true, accept, now),
+            Request::RetireClientCa {
+                session,
+                csrf,
+                accept,
+            } => self.change_client_ca(&session, &csrf, false, accept, now),
             Request::IssueClientCertificate {
                 session,
                 csrf,
@@ -1178,13 +1616,13 @@ impl Service {
                 hours,
                 refusal,
             } => {
-                let answer = self.block(&session, &csrf, &network, hours, now);
-                if matches!(answer, Ok(Response::Done))
+                let reply = self.block(&session, &csrf, &network, hours, now);
+                if matches!(reply, Ok(Response::Done))
                     && let Some(number) = refusal
                 {
                     self.cleared_refusals.insert(number);
                 }
-                answer
+                reply
             }
             Request::Unblock {
                 session,
@@ -1235,20 +1673,14 @@ impl Service {
                 csrf,
                 topics,
             } => self.set_alert_topics(&session, &csrf, &topics, now),
-            Request::AddAlertChannel {
+            Request::SetChannelEvents {
                 session,
                 csrf,
-                mut channel,
-            } => {
-                let result = self.add_alert_channel(&session, &csrf, &channel, now);
-                channel.wipe();
-                result
-            }
+                id,
+                events,
+            } => self.set_channel_events(&session, &csrf, id, &events, now),
             Request::RemoveAlertChannel { session, csrf, id } => {
                 self.remove_alert_channel(&session, &csrf, id, now)
-            }
-            Request::TestAlertChannel { session, csrf, id } => {
-                self.test_alert_channel(&session, &csrf, id, now)
             }
             Request::SetMailServer {
                 session,
@@ -1336,6 +1768,31 @@ impl Service {
                 digest,
             } => self.cancel_join_token(&session, &csrf, &digest, now),
             Request::Promote { session, csrf } => self.promote(&session, &csrf, now),
+            Request::ReplaceFailoverCa { session, csrf } => {
+                self.replace_cluster_ca(&session, &csrf, now)
+            }
+            Request::PrepareServerKey {
+                session,
+                csrf,
+                accept,
+            } => self.change_server_key(&session, &csrf, true, accept, now),
+            Request::ReplaceImageCa {
+                session,
+                csrf,
+                kind,
+                accept,
+            } => self.replace_image_ca(&session, &csrf, kind, accept, now),
+            Request::RetireImageCa {
+                session,
+                csrf,
+                accept,
+            } => self.retire_image_ca(&session, &csrf, accept, now),
+            Request::NewPanelKey { session, csrf } => self.new_panel_key_for(&session, &csrf, now),
+            Request::SwitchServerKey {
+                session,
+                csrf,
+                accept,
+            } => self.change_server_key(&session, &csrf, false, accept, now),
             Request::RemoveMember {
                 session,
                 csrf,
@@ -1356,7 +1813,146 @@ impl Service {
             Request::RemoveMetricsToken { session, csrf, id } => {
                 self.remove_metrics_token(&session, &csrf, id, now)
             }
+            Request::WebApps { session } => self.web_apps_view(&session, now),
+            Request::SetAppsView {
+                session,
+                csrf,
+                view,
+            } => self.set_apps_view(&session, &csrf, &view, now),
+            Request::PutWebApp {
+                session,
+                csrf,
+                was,
+                name,
+                form,
+            } => self.put_web_app(&session, &csrf, was.as_deref(), &name, &form, now),
+            Request::RemoveWebApp {
+                session,
+                csrf,
+                name,
+            } => self.remove_web_app(&session, &csrf, &name, now),
+            Request::PutSshHost {
+                session,
+                csrf,
+                was,
+                name,
+                form,
+            } => self.put_ssh_host(&session, &csrf, was.as_deref(), &name, &form, now),
+            Request::RemoveSshHost {
+                session,
+                csrf,
+                name,
+            } => self.remove_ssh_host(&session, &csrf, &name, now),
+            Request::PutVncDesktop {
+                session,
+                csrf,
+                was,
+                name,
+                form,
+            } => self.put_vnc_desktop(&session, &csrf, was.as_deref(), &name, &form, now),
+            Request::RemoveVncDesktop {
+                session,
+                csrf,
+                name,
+            } => self.remove_vnc_desktop(&session, &csrf, &name, now),
+            Request::PutRdpDesktop {
+                session,
+                csrf,
+                was,
+                name,
+                form,
+            } => self.put_rdp_desktop(&session, &csrf, was.as_deref(), &name, &form, now),
+            Request::RemoveRdpDesktop {
+                session,
+                csrf,
+                name,
+            } => self.remove_rdp_desktop(&session, &csrf, &name, now),
+            Request::BeginAppImage {
+                session,
+                csrf,
+                role,
+                size,
+            } => self.begin_app_image(&session, &csrf, &role, size, now),
+            Request::AppImagePart { session, id, bytes } => {
+                self.app_image_part(&session, &id, &bytes, now)
+            }
+            Request::KeepAppImage { session, csrf, id } => {
+                self.keep_app_image(&session, &csrf, &id, now)
+            }
+            Request::AppImage {
+                session,
+                file,
+                offset,
+            } => self.app_image(&session, &file, offset, now),
+            Request::PutOidcClient {
+                session,
+                csrf,
+                was,
+                name,
+                form,
+            } => self.put_oidc_client(&session, &csrf, was.as_deref(), &name, &form, now),
+            Request::NewOidcSecret {
+                session,
+                csrf,
+                name,
+            } => self.new_oidc_secret(&session, &csrf, &name, now),
+            Request::RemoveOidcClient {
+                session,
+                csrf,
+                name,
+            } => self.remove_oidc_client(&session, &csrf, &name, now),
+            Request::RotateOidcKey { session, csrf } => self.rotate_oidc_key(&session, &csrf, now),
+            Request::WebAppsAccess { session, resolved } => {
+                self.web_apps_access(&session, &resolved, now)
+            }
+            Request::FixWebAppAccess {
+                session,
+                csrf,
+                app,
+                who,
+                choice,
+                resolved,
+            } => self.fix_web_app_access(
+                &session,
+                &csrf,
+                access::Chosen {
+                    app: &app,
+                    who: &who,
+                    choice: &choice,
+                    resolved: &resolved,
+                },
+                now,
+            ),
             Request::Intrusions { session } => self.intrusions_view(&session, now),
+            Request::DynamicDns { session } => self.dynamic_dns_view(&session, now),
+            Request::ScimToken { token } => Ok(self.scim_token_valid(&token)),
+            Request::ScimDirectories { session } => self.scim_directories(&session, now),
+            Request::AddScimDirectory {
+                session,
+                csrf,
+                name,
+            } => self.add_scim_directory(&session, &csrf, &name, now),
+            Request::NewScimToken { session, csrf, id } => {
+                self.new_scim_token(&session, &csrf, id, now)
+            }
+            Request::RemoveScimDirectory {
+                session,
+                csrf,
+                id,
+                users,
+            } => self.remove_scim_directory(&session, &csrf, id, users, now),
+            Request::AllowScimAdoption {
+                session,
+                csrf,
+                directory,
+                user,
+            } => self.allow_scim_adoption(&session, &csrf, directory, &user, now),
+            Request::AddGooglePull {
+                session,
+                csrf,
+                provider,
+            } => self.add_google_pull(&session, &csrf, &provider, now),
+            Request::PullNow { session, csrf, id } => self.pull_now(&session, &csrf, id, now),
             Request::MuteSignature { session, csrf, sid } => {
                 self.mute_signature(&session, &csrf, sid, now)
             }
@@ -1367,7 +1963,128 @@ impl Service {
             request @ (Request::MakeBackup { .. }
             | Request::CheckRestore { .. }
             | Request::EmailSetupLink { .. }
-            | Request::EmailKit { .. }) => Ok(self.slow_inline(request, now)),
+            | Request::EmailKit { .. }
+            | Request::EmailKeyFileLinks { .. }
+            | Request::ProviderSignInBegin { .. }
+            | Request::ProviderSignInFinish { .. }
+            | Request::TestIdentityProvider { .. }
+            | Request::DirectorySignIn { .. }
+            | Request::TestDirectory { .. }
+            | Request::AccessCheck { .. }
+            | Request::Scim { .. }
+            | Request::SetScimDirectory { .. }
+            | Request::DecideScimAdoption { .. }
+            | Request::TestLogDestination { .. }
+            | Request::AddAlertChannel { .. }
+            | Request::TestAlertChannel { .. }) => Ok(self.slow_inline(request, now)),
+            Request::LogStreaming { session } => self.log_streaming(&session, now),
+            Request::AddLogDestination {
+                session,
+                csrf,
+                form,
+                history,
+            } => self.add_log_destination(&session, &csrf, &form, history, now),
+            Request::ChangeLogDestination {
+                session,
+                csrf,
+                id,
+                form,
+            } => self.change_log_destination(&session, &csrf, id, &form, now),
+            Request::RemoveLogDestination { session, csrf, id } => {
+                self.remove_log_destination(&session, &csrf, id, now)
+            }
+            Request::ApiTokens { session } => self.api_tokens_view(&session, now),
+            Request::AddApiToken {
+                session,
+                csrf,
+                name,
+                role,
+                expires,
+            } => self.add_api_token(&session, &csrf, &name, role, expires, now),
+            Request::RemoveApiToken { session, csrf, id } => {
+                self.remove_api_token(&session, &csrf, id, now)
+            }
+            Request::Api {
+                mut token,
+                from,
+                method,
+                path,
+                params,
+                mut body,
+            } => {
+                let call = api::ApiCall {
+                    token: &token,
+                    from: &from,
+                    method: &method,
+                    path: &path,
+                    params: &params,
+                    body: &body,
+                };
+                let response = self.api_request(&call, now);
+                token.zeroize();
+                body.zeroize();
+                Ok(response)
+            }
+            Request::AccessSignIn {
+                token,
+                purpose,
+                from,
+            } => self.access_sign_in(&token, purpose, &from, now),
+            Request::SignInProviders => Ok(self.sign_in_providers()),
+            Request::IdentityProviders { session } => self.identity_providers_view(&session, now),
+            Request::PutIdentityProvider {
+                session,
+                csrf,
+                provider,
+                adding,
+            } => self.put_identity_provider(&session, &csrf, *provider, adding, now),
+            Request::RemoveIdentityProvider { session, csrf, id } => {
+                self.remove_identity_provider(&session, &csrf, &id, now)
+            }
+            Request::PutDirectory {
+                session,
+                csrf,
+                directory,
+                adding,
+            } => self.put_directory(&session, &csrf, *directory, adding, now),
+            Request::RemoveDirectory { session, csrf, id } => {
+                self.remove_directory(&session, &csrf, &id, now)
+            }
+            Request::SetPasswordForm {
+                session,
+                csrf,
+                form,
+            } => self.set_password_form(&session, &csrf, form, now),
+            Request::UnlinkIdentity {
+                session,
+                csrf,
+                admin,
+                issuer,
+                subject,
+            } => self.unlink_identity(&session, &csrf, &admin, (&issuer, &subject), now),
+            Request::MakeLinkInvitation {
+                session,
+                csrf,
+                admin,
+                origin,
+            } => self.make_link_invitation(&session, &csrf, &admin, &origin, now),
+            Request::UnlinkVpnIdentity {
+                session,
+                csrf,
+                user,
+                issuer,
+                subject,
+            } => self.unlink_vpn_identity(&session, &csrf, &user, (&issuer, &subject), now),
+            Request::MakeVpnLinkInvitation {
+                session,
+                csrf,
+                user,
+            } => self.make_vpn_link_invitation(&session, &csrf, &user, now),
+            Request::SetPortalPasswordForm {
+                session,
+                csrf,
+                form,
+            } => self.set_portal_password_form(&session, &csrf, form, now),
             Request::ReadBackup {
                 session,
                 id,
@@ -1396,68 +2113,19 @@ impl Service {
         }
     }
 
-    fn login(
+    /// What a sign-in comes to once `admin`'s password was right, checked
+    /// as `accepted` says: the location checks, then outside the trusted
+    /// networks the second factor, or for an account open to set one up a
+    /// session that may only do that; inside them, a session.
+    pub(super) fn password_accepted(
         &mut self,
-        name: &str,
-        password: &str,
-        from: &str,
+        admin: &Admin,
+        address: IpAddr,
+        accepted: &Accepted,
         now: u64,
     ) -> Result<Response, String> {
-        let address = from
-            .parse::<IpAddr>()
-            .map_err(|error| format!("'{from}' is not an IP address: {error}"))?
-            .to_canonical();
         let from = address.to_string();
-        if let Some(retry_after) = self.limiter.blocked(address, now) {
-            self.audit.record(
-                now,
-                name,
-                &from,
-                "login",
-                Outcome::Denied,
-                &format!("address blocked for {retry_after} more seconds after repeated failures"),
-            )?;
-            return Ok(Response::Locked { retry_after });
-        }
-        if let Some(problem) = store::name_problem(name) {
-            let reason = format!("not an admin name: {problem}");
-            return self.refuse_unknown(name, password, &from, address, &reason, now);
-        }
-        let found = self.store.get(&store::canonical_name(name)?).cloned();
-        let Some(admin) = found else {
-            return self.refuse_unknown(
-                name,
-                password,
-                &from,
-                address,
-                "no admin of that name",
-                now,
-            );
-        };
-        if let Some(until) = admin.locked_until
-            && now < until
-        {
-            let retry_after = until - now;
-            self.audit.record(
-                now,
-                &admin.name,
-                &from,
-                "login",
-                Outcome::Denied,
-                &format!("account locked for {retry_after} more seconds"),
-            )?;
-            return Ok(Response::Locked { retry_after });
-        }
-        if !self.hasher.verify(password, &admin.password_hash)? {
-            let locked = self.mistake(&admin.name, &from, address, Mistake::Password, now)?;
-            return Ok(match locked {
-                true => Response::Locked {
-                    retry_after: self.policy.lockout,
-                },
-                false => Response::Denied,
-            });
-        }
-        self.limiter.success(address);
+        let what = &accepted.what;
         if let Some(refusal) = self.check_admin_place(&admin.name, address, now)? {
             return Ok(refusal);
         }
@@ -1471,10 +2139,10 @@ impl Service {
                     now,
                     &admin.name,
                     &from,
-                    "login",
+                    accepted.action,
                     Outcome::Denied,
                     &format!(
-                        "password accepted, but the account's only second factor is passkeys, \
+                        "{what} accepted, but the account's only second factor is passkeys, \
                          which cannot be used here: {reason}"
                     ),
                 )?;
@@ -1485,9 +2153,9 @@ impl Service {
                 now,
                 &admin.name,
                 &from,
-                "login.password",
+                accepted.pending_action,
                 Outcome::Allowed,
-                "password accepted; a second factor is due outside the trusted networks",
+                &format!("{what} accepted; a second factor is due outside the trusted networks"),
             )?;
             return Ok(Response::SecondFactorRequired { pending });
         }
@@ -1496,17 +2164,19 @@ impl Service {
                 now,
                 &admin.name,
                 &from,
-                "login",
+                accepted.action,
                 Outcome::Denied,
-                "password accepted, but a second factor is required outside the trusted networks and the account has none",
+                &format!(
+                    "{what} accepted, but a second factor is required outside the trusted networks and the account has none"
+                ),
             )?;
             return Ok(Response::SecondFactorNotEnrolled);
         }
         let (scope, detail) = match lan {
-            true => (Scope::Full, "password only, from a trusted network"),
+            true => (Scope::Full, format!("{what} only, from a trusted network")),
             false => (
                 Scope::Enrollment,
-                "password accepted; the session may only set up a second factor",
+                format!("{what} accepted; the session may only set up a second factor"),
             ),
         };
         let entry = self.admin_mut(&admin.name)?;
@@ -1526,45 +2196,31 @@ impl Service {
         if matches!(scope, Scope::Full) {
             self.learn_admin_place(&admin.name, address, now)?;
         }
-        self.audit
-            .record(now, &admin.name, &from, "login", Outcome::Allowed, detail)?;
+        self.audit.record(
+            now,
+            &admin.name,
+            &from,
+            accepted.action,
+            Outcome::Allowed,
+            &detail,
+        )?;
         if !lan {
             self.alert_sign_in(
                 &admin.name,
                 address,
-                "with a password, to set up an authenticator app",
+                &format!("{}, to set up an authenticator app", accepted.with),
                 now,
             );
         }
         Ok(Response::SignedIn {
             session: issued.token,
             csrf: issued.csrf,
-            admin: admin.name,
+            admin: admin.name.clone(),
             role: admin.role,
             scope,
             must_change_password: admin.must_change_password,
             expires: issued.expires,
         })
-    }
-
-    /// Spends the cost of a password check on the decoy hash, so that an
-    /// unknown name takes as long as a known one, then refuses.
-    fn refuse_unknown(
-        &mut self,
-        name: &str,
-        password: &str,
-        from: &str,
-        address: IpAddr,
-        reason: &str,
-        now: u64,
-    ) -> Result<Response, String> {
-        if self.hasher.verify_decoy(password)? {
-            return Err("the decoy password hash matched a password".to_owned());
-        }
-        self.limiter.failure(address, now);
-        self.audit
-            .record(now, name, from, "login", Outcome::Denied, reason)?;
-        Ok(Response::Denied)
     }
 
     /// Counts a mistake against the admin and the address, locks the account
@@ -1652,6 +2308,8 @@ impl Service {
         };
         let admin = self.admin_of(&session)?;
         let expires = self.sessions.expires(&session);
+        let unread = self.notifications.unread(&admin.name, now);
+        let newest = self.notifications.newest(&admin.name, now);
         Ok(Response::Admin {
             name: admin.name,
             role: admin.role,
@@ -1661,6 +2319,8 @@ impl Service {
             expires,
             passkeys: self.passkeys.is_ok(),
             read_only: self.refusing_changes(now),
+            unread,
+            newest,
         })
     }
 
@@ -1678,7 +2338,7 @@ impl Service {
         };
         let from = session.from.to_string();
         let admin = self.admin_of(&session)?;
-        if !self.hasher.verify(current, &admin.password_hash)? {
+        if !self.admin_password_right(current, &admin.password_hash)? {
             let locked = self.mistake(
                 &admin.name,
                 &from,
@@ -1694,7 +2354,7 @@ impl Service {
         if let Err(message) = check_new_password(new, current, self.policy.min_password_length) {
             return Ok(Response::Invalid { message });
         }
-        let hash = self.hasher.hash(new)?;
+        let hash = self.admin_password_hash(new)?;
         let entry = self.admin_mut(&admin.name)?;
         entry.password_hash = hash;
         entry.must_change_password = false;
@@ -2351,6 +3011,209 @@ impl Service {
         })
     }
 
+    /// What needs the session admin's attention, for a session with full
+    /// access: the problems the dashboard lists that are for them, and how
+    /// many saved settings wait for a restart.
+    fn attention(&mut self, token: &str, now: u64) -> Result<Response, String> {
+        let Some(session) = self.full_session(token, now) else {
+            return Ok(Response::Denied);
+        };
+        let admin = self.admin_of(&session)?;
+        let owner = matches!(admin.role, Role::Owner);
+        let (found, waiting) = self.concerns(now)?;
+        Ok(Response::Attention {
+            concerns: found
+                .into_iter()
+                .filter(|(_concern, audience)| audience.reaches(&admin.name, owner))
+                .map(|(concern, _audience)| concern)
+                .collect(),
+            waiting,
+            restart: self.restart.is_some(),
+        })
+    }
+
+    /// Notifies the admins of each Needs attention problem that the last
+    /// check did not find, at `now`.
+    pub fn notice_attention(&mut self, now: u64) -> Result<(), String> {
+        let (found, _waiting) = self.concerns(now)?;
+        let admins: Vec<(String, bool)> = self
+            .store
+            .list()
+            .iter()
+            .map(|admin| (admin.name.clone(), matches!(admin.role, Role::Owner)))
+            .collect();
+        let found = found
+            .into_iter()
+            .map(|(concern, audience)| {
+                let key = match &audience {
+                    Audience::Admin(name) => format!("{name}:{}", concern.key()),
+                    Audience::Everyone | Audience::Owners => concern.key(),
+                };
+                let to = admins
+                    .iter()
+                    .filter(|(name, owner)| audience.reaches(name, *owner))
+                    .map(|(name, _owner)| name.clone())
+                    .collect();
+                (key, concern, to)
+            })
+            .collect();
+        self.notifications.attention(now, found)
+    }
+
+    /// The session admin's notifications numbered after `after`, or all of
+    /// them, newest first, and how many they have neither seen nor
+    /// archived; for a session with full access.
+    fn list_notifications(
+        &mut self,
+        token: &str,
+        after: Option<u64>,
+        now: u64,
+    ) -> Result<Response, String> {
+        let Some(session) = self.full_session(token, now) else {
+            return Ok(Response::Denied);
+        };
+        Ok(Response::Notifications {
+            notifications: self.notifications.of(&session.admin, now, after),
+            unread: self.notifications.unread(&session.admin, now),
+        })
+    }
+
+    /// Records that the session admin has seen their notifications through
+    /// number `through`, for a session with full access.
+    fn see_notifications(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        through: u64,
+        now: u64,
+    ) -> Result<Response, String> {
+        let session = match self.checked_session(token, csrf, "notifications.see", now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !matches!(session.scope, Scope::Full) {
+            return Ok(Response::Denied);
+        }
+        self.notifications.see(&session.admin, through)?;
+        Ok(Response::Done)
+    }
+
+    /// Archives the session admin's notifications numbered in `numbers`,
+    /// for a session with full access.
+    fn archive_notifications(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        numbers: &[u64],
+        now: u64,
+    ) -> Result<Response, String> {
+        let session = match self.checked_session(token, csrf, "notifications.archive", now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !matches!(session.scope, Scope::Full) {
+            return Ok(Response::Denied);
+        }
+        self.notifications.archive(&session.admin, numbers)?;
+        Ok(Response::Done)
+    }
+
+    /// The problems the dashboard's Needs attention card lists, the most
+    /// pressing first, each with who it is for; and how many saved settings
+    /// wait for a restart.
+    fn concerns(&mut self, now: u64) -> Result<(Vec<(Concern, Audience)>, usize), String> {
+        let everyone = |concern| (concern, Audience::Everyone);
+        let config = ServerConfig::read(&self.ocserv_config)?;
+        let (certificates, _next_ca) = self.certificate_entries(&config)?;
+        let clients: Vec<ClientCertificate> = self
+            .client_certificates
+            .newest_first()
+            .map(certificate_summary)
+            .collect();
+        let mut concerns: Vec<(Concern, Audience)> = attention::expiring(&certificates, now)
+            .into_iter()
+            .map(everyone)
+            .collect();
+        concerns.extend(attention::crowdsec(&self.crowdsec.view(now)).map(everyone));
+        if let Some(failover) = &self.failover
+            && let Some(member) = &failover.member
+        {
+            let cluster = self.cluster_view(member, &failover.timings, now)?;
+            concerns.extend(
+                attention::failover(&cluster)
+                    .into_iter()
+                    .map(|concern| (concern, Audience::Owners)),
+            );
+        }
+        concerns.extend(self.ddns_concerns());
+        concerns.extend(self.pull_concerns());
+        concerns.extend(
+            self.streaming_concerns()
+                .into_iter()
+                .map(|concern| (concern, Audience::Owners)),
+        );
+        for admin in self.store.list() {
+            if let Some(choice) = self.alerts.choice(&admin.name) {
+                concerns.extend(choice.channels.iter().filter_map(|channel| {
+                    attention::channel(
+                        channel.target.kind(),
+                        &channel.target.label(),
+                        &self.alerts.status(channel.id),
+                    )
+                    .map(|concern| (concern, Audience::Admin(admin.name.clone())))
+                }));
+            }
+        }
+        let restart = self.restart.is_some();
+        if restart {
+            self.record_after_restart()?;
+        }
+        let waiting = match self.settings_record()? {
+            Some(settings) => settings.iter().filter(|setting| setting.pending()).count(),
+            None => 0,
+        };
+        if waiting > 0 {
+            concerns.push((
+                Concern::RestartWaiting {
+                    settings: waiting,
+                    plain_host: restart,
+                },
+                Audience::Owners,
+            ));
+        }
+        if config.otp_file().is_some() {
+            let users = self.users.list()?.iter().filter(|user| !user.otp).count();
+            if users > 0 {
+                concerns.push(everyone(Concern::Keyless { users }));
+            }
+        }
+        let sign_ins = self.refused_sign_ins()?.len();
+        if sign_ins > 0 {
+            concerns.push(everyone(Concern::Refused { sign_ins }));
+        }
+        let admins = self
+            .store
+            .list()
+            .iter()
+            .filter(|admin| !admin.has_second_factor())
+            .count();
+        if admins > 0 {
+            concerns.push((Concern::NoSecondFactor { admins }, Audience::Owners));
+        }
+        let takeovers = self.scim.pending().len();
+        if takeovers > 0 {
+            concerns.push((
+                Concern::ScimTakeoversWaiting { users: takeovers },
+                Audience::Owners,
+            ));
+        }
+        concerns.extend(attention::user_certificates(&clients, now).map(everyone));
+        let (panel, server) = self.exchange_groups(&config);
+        concerns
+            .extend(attention::keys(&certificates, &panel, &server, &clients, now).map(everyone));
+        Ok((concerns, waiting))
+    }
+
     /// `sessions` with how each signed in, from the latest connect event the
     /// live events keep for its ID.
     fn with_methods(&self, mut sessions: Vec<VpnSession>) -> Vec<VpnSession> {
@@ -2662,15 +3525,66 @@ impl Service {
             .map(|user| (user.name.clone(), user.groups.clone()))
             .collect();
         let usage = self.usage_views(&members, now)?;
+        let uncovered = members
+            .iter()
+            .filter(|(name, groups)| !self.firewall_policy.applied().allows_from(name, groups))
+            .map(|(name, _groups)| name.clone())
+            .collect();
         let radius = config.radius_sign_in();
         let emails = users
             .iter()
             .map(|user| (user.name.clone(), self.profiles.emails(&user.name)))
             .filter(|(_name, emails)| !emails.is_empty())
             .collect();
+        let identities = users
+            .iter()
+            .map(|user| {
+                (
+                    user.name.clone(),
+                    self.profiles.identities(&user.name).to_vec(),
+                )
+            })
+            .filter(|(_name, identities)| !identities.is_empty())
+            .collect();
+        let groups_from = users
+            .iter()
+            .filter_map(|user| {
+                self.profiles
+                    .groups_from(&user.name)
+                    .map(|provider| (user.name.clone(), provider.to_owned()))
+            })
+            .collect();
+        let providers = self
+            .identity_providers
+            .list()
+            .iter()
+            .map(|provider| crate::protocol::ProviderButton {
+                id: provider.id.clone(),
+                name: provider.name.clone(),
+                preset: provider.preset,
+            })
+            .collect();
+        let directories = self
+            .identity_providers
+            .directories()
+            .iter()
+            .map(|directory| crate::protocol::DirectoryButton {
+                id: directory.id.clone(),
+                name: directory.name.clone(),
+            })
+            .collect();
         Ok(Response::VpnUsers {
+            identities,
+            groups_from,
+            providers,
+            directories,
+            scim_sources: self.scim.sources(),
+            invitations: self.onboarding.portal.is_some()
+                && (self.identity_providers.any_for_portal()
+                    || self.access_fronts(crate::protocol::AccessPlace::Portal)),
             usage,
             users,
+            uncovered,
             codes: config.otp_file().is_some(),
             radius,
             refused,
@@ -2715,7 +3629,7 @@ impl Service {
             return Ok(Response::Denied);
         }
         let own = kind == AccountKind::Admin && name == session.admin;
-        if !own && matches!(self.admin_of(&session)?.role, Role::Viewer) {
+        if !own && matches!(self.role_of(&session)?, Role::Viewer) {
             self.audit.record(
                 now,
                 &session.admin,
@@ -2922,6 +3836,88 @@ impl Service {
                 result
             }
             PortalRequest::Account { session } => self.portal_account(&session, now),
+            PortalRequest::App {
+                session,
+                name,
+                addresses,
+            } => self.portal_app(&session, &name, &addresses, now),
+            PortalRequest::Ssh {
+                session,
+                name,
+                addresses,
+                active,
+            } => self.portal_ssh(&session, &name, &addresses, active, now),
+            PortalRequest::SshTrust { session, name, key } => {
+                self.portal_ssh_trust(&session, &name, &key, now)
+            }
+            PortalRequest::SshStarted {
+                session,
+                name,
+                ssh_user,
+                address,
+            } => self.portal_ssh_started(&session, &name, &ssh_user, address, now),
+            PortalRequest::SshEnded { terminal, reason } => {
+                self.portal_ssh_ended(terminal, &reason, now)
+            }
+            PortalRequest::Vnc {
+                session,
+                name,
+                addresses,
+                active,
+            } => self.portal_vnc(&session, &name, &addresses, active, now),
+            PortalRequest::VncTrust { session, name, key } => {
+                self.portal_vnc_trust(&session, &name, &key, now)
+            }
+            PortalRequest::VncStarted {
+                session,
+                name,
+                address,
+            } => self.portal_vnc_started(&session, &name, address, now),
+            PortalRequest::VncEnded { viewer, reason } => {
+                self.portal_vnc_ended(viewer, &reason, now)
+            }
+            PortalRequest::Rdp {
+                session,
+                name,
+                addresses,
+                active,
+            } => self.portal_rdp(&session, &name, &addresses, active, now),
+            PortalRequest::RdpTrust {
+                session,
+                name,
+                certificate,
+            } => self.portal_rdp_trust(&session, &name, &certificate, now),
+            PortalRequest::RdpStarted {
+                session,
+                name,
+                address,
+            } => self.portal_rdp_started(&session, &name, address, now),
+            PortalRequest::RdpEnded { viewer, reason } => {
+                self.portal_rdp_ended(viewer, &reason, now)
+            }
+            PortalRequest::OidcAuthorize {
+                session,
+                parameters,
+                since,
+            } => self.portal_oidc_authorize(session.as_deref(), &parameters, since, now),
+            PortalRequest::OidcToken { basic, form } => self.portal_oidc_token(basic, &form, now),
+            PortalRequest::OidcUserInfo { access_token } => {
+                self.portal_oidc_userinfo(&access_token, now)
+            }
+            PortalRequest::OidcPublic => self.portal_oidc_public(now),
+            PortalRequest::OidcLogout {
+                session,
+                parameters,
+                confirmed,
+            } => {
+                self.portal_oidc_logout(session.as_deref(), &parameters, confirmed.as_deref(), now)
+            }
+            PortalRequest::OidcLogouts => self.portal_oidc_logouts(now),
+            PortalRequest::OidcLogoutUndelivered {
+                client,
+                tries,
+                reason,
+            } => self.portal_oidc_logout_undelivered(&client, tries, &reason, now),
             PortalRequest::ChangePassword {
                 session,
                 csrf,
@@ -2946,11 +3942,31 @@ impl Service {
                 result
             }
             PortalRequest::Home { session } => self.portal_home(&session, now),
+            PortalRequest::AnyConnectProfile { session } => {
+                self.portal_anyconnect_profile(&session, now)
+            }
+            PortalRequest::Apps { session } => self.portal_apps_list(&session, now),
+            PortalRequest::AppImage {
+                session,
+                file,
+                offset,
+            } => self.portal_app_image(&session, &file, offset, now),
+            PortalRequest::AppsView {
+                session,
+                csrf,
+                view,
+            } => self.portal_apps_view(&session, &csrf, &view, now),
+            PortalRequest::PinApp {
+                session,
+                csrf,
+                app,
+                pinned,
+            } => self.portal_pin_app(&session, &csrf, &app, pinned, now),
             PortalRequest::Logout { session, csrf } => self.portal_logout(&session, &csrf, now),
             PortalRequest::SetupLink { mut token } => {
-                let answer = self.portal_setup_link(&token, now);
+                let reply = self.portal_setup_link(&token, now);
                 token.zeroize();
-                Ok(answer)
+                Ok(reply)
             }
             PortalRequest::SetupBegin { mut token, from } => {
                 let result = self.portal_setup_begin(&token, &from, now);
@@ -2988,6 +4004,28 @@ impl Service {
                 csrf,
                 name,
             } => self.portal_passkey_remove(&session, &csrf, &name, now),
+            PortalRequest::NewKeyFile {
+                session,
+                csrf,
+                cipher,
+            } => self.portal_new_key_file(&session, &csrf, cipher, now),
+            PortalRequest::SignInProviders => Ok(self.portal_sign_in_providers()),
+            request @ (PortalRequest::ProviderSignInBegin { .. }
+            | PortalRequest::ProviderSignInFinish { .. }
+            | PortalRequest::DirectorySignIn { .. }) => Ok(identity::portal_reply(
+                self.slow_inline(Request::Portal { request }, now),
+            )),
+            PortalRequest::UnlinkIdentity {
+                session,
+                csrf,
+                issuer,
+                subject,
+            } => self.portal_unlink_identity(&session, &csrf, (&issuer, &subject), now),
+            PortalRequest::AccessSignIn {
+                token,
+                purpose,
+                from,
+            } => self.portal_access_sign_in(&token, purpose, &from, now),
         };
         match result {
             Ok(response) => response,
@@ -2995,61 +4033,37 @@ impl Service {
         }
     }
 
-    /// Signs a VPN user in to the portal: the password, then the code while
-    /// the VPN asks for codes. While it does, a user without a key gets a
-    /// session that can only enroll one. Failures count per address and per
-    /// user, apart from the admin panel's, and every attempt is audited.
-    fn portal_login(
+    /// What a portal sign-in comes to once the user `name`'s `what`, a
+    /// password, was right: while the VPN asks for codes, the code, which
+    /// `code` may hold already, or for a user without a key a session that
+    /// may only set one up; otherwise a session.
+    pub(super) fn portal_password_accepted(
         &mut self,
         name: &str,
-        password: &str,
+        address: IpAddr,
         code: Option<&str>,
-        from: &str,
+        what: &str,
         now: u64,
     ) -> Result<PortalResponse, String> {
-        let address = from
-            .parse::<IpAddr>()
-            .map_err(|error| format!("'{from}' is not an IP address: {error}"))?
-            .to_canonical();
         let from = address.to_string();
-        let blocked = match self.portal_limiter.blocked(address, now) {
-            Some(retry_after) => Some(retry_after),
-            None => self.portal_lockout.locked(name, now),
-        };
-        if let Some(retry_after) = blocked {
-            self.audit.record(
-                now,
-                name,
-                &from,
-                "portal.login",
-                Outcome::Denied,
-                &format!("refused for {retry_after} more seconds after repeated failures"),
-            )?;
-            return Ok(PortalResponse::Locked { retry_after });
-        }
-        let reason = match self.users.check_password(name, password)? {
-            PasswordCheck::Accepted => None,
-            PasswordCheck::Wrong => Some("wrong password".to_owned()),
-            PasswordCheck::Unknown => Some("no VPN user of that name".to_owned()),
-            PasswordCheck::Locked => Some("the VPN user is locked".to_owned()),
-            PasswordCheck::Unsupported(reason) => Some(reason),
-        };
-        if let Some(reason) = reason {
-            return self.portal_refused(name, &from, address, &reason, now);
-        }
         let (codes, has_key) = self.codes_and_key(name)?;
-        let (scope, detail) = match (codes, has_key, code) {
-            (false, _, _) => (PortalScope::Full, "password; the VPN asks for no codes"),
+        let (scope, second_factor, detail) = match (codes, has_key, code) {
+            (false, _, _) => (
+                PortalScope::Full,
+                false,
+                format!("{what}; the VPN asks for no codes"),
+            ),
             (true, false, _) => (
                 PortalScope::EnrollKey,
-                "password; the session may only set up a key, since the user has none",
+                false,
+                format!("{what}; the session may only set up a key, since the user has none"),
             ),
             (true, true, None) => {
                 let pending = self.portal_pending.create(name, address, now)?;
                 return Ok(PortalResponse::CodeRequired { pending });
             }
             (true, true, Some(code)) => match self.users.check_code(name, code, now)? {
-                CodeCheck::Accepted => (PortalScope::Full, "password and code"),
+                CodeCheck::Accepted => (PortalScope::Full, true, format!("{what} and code")),
                 CodeCheck::Wrong => {
                     return self.portal_refused(name, &from, address, "wrong code", now);
                 }
@@ -3067,7 +4081,7 @@ impl Service {
                 }
             },
         };
-        self.portal_session(name, address, scope, detail, now)
+        self.portal_session(name, address, scope, second_factor, &detail, now)
     }
 
     /// Completes a portal sign-in waiting for its code. A wrong code ends
@@ -3082,9 +4096,14 @@ impl Service {
             return Ok(PortalResponse::Locked { retry_after });
         }
         match self.users.check_code(&name, code, now)? {
-            CodeCheck::Accepted => {
-                self.portal_session(&name, address, PortalScope::Full, "password and code", now)
-            }
+            CodeCheck::Accepted => self.portal_session(
+                &name,
+                address,
+                PortalScope::Full,
+                true,
+                "password and code",
+                now,
+            ),
             CodeCheck::Wrong => self.portal_refused(&name, &from, address, "wrong code", now),
             CodeCheck::Used => {
                 self.portal_refused(&name, &from, address, "a code used already", now)
@@ -3099,19 +4118,22 @@ impl Service {
         }
     }
 
-    /// Opens a portal session after a sign-in succeeded, clearing the
-    /// failure counts it was held to.
+    /// Opens a portal session after a sign-in succeeded, with a second factor
+    /// when `second_factor`, clearing the failure counts that applied to it.
     fn portal_session(
         &mut self,
         name: &str,
         address: IpAddr,
         scope: PortalScope,
+        second_factor: bool,
         detail: &str,
         now: u64,
     ) -> Result<PortalResponse, String> {
         self.portal_limiter.success(address);
         self.portal_lockout.success(name);
-        let issued = self.portal_sessions.create(name, scope, address, now)?;
+        let issued = self
+            .portal_sessions
+            .create(name, scope, address, second_factor, now)?;
         self.audit.record(
             now,
             name,
@@ -3126,6 +4148,7 @@ impl Service {
             user: name.to_owned(),
             scope,
             expires: issued.expires,
+            created: false,
         })
     }
 
@@ -3409,6 +4432,13 @@ impl Service {
             recent: now < session.authenticated + self.policy.reauth,
             passkeys: self.portal_passkey_views(&session.user),
             passkeys_unavailable: self.portal_passkeys_unavailable(),
+            provider: session
+                .provider
+                .as_deref()
+                .map(|provider| self.provider_name(provider)),
+            linked: self.profiles.identities(&session.user).to_vec(),
+            link_options: self.portal_buttons(),
+            link_directories: self.directory_buttons(true),
             user: session.user,
             csrf: session.csrf,
             codes,
@@ -3418,10 +4448,11 @@ impl Service {
         })
     }
 
-    /// Replaces the session's user's password after checking the current
-    /// one, within a recent sign-in, and ends their other sessions: every
-    /// VPN session but the one the browser signed in through, and every
-    /// other portal session.
+    /// Replaces the session's user's password, within a recent sign-in,
+    /// after checking the current one; a session that signed in through a
+    /// provider needs none. Ends the user's other sessions: every VPN
+    /// session but the one the browser signed in through, and every other
+    /// portal session.
     fn portal_change_password(
         &mut self,
         token: &str,
@@ -3444,30 +4475,45 @@ impl Service {
         if let Some(retry_after) = self.portal_lockout.locked(&session.user, now) {
             return Ok(PortalResponse::Locked { retry_after });
         }
-        match self.users.check_password(&session.user, current)? {
-            PasswordCheck::Accepted => {}
-            PasswordCheck::Wrong => {
-                return self.portal_mistake(
-                    &session,
-                    "portal.password",
-                    "wrong current password",
-                    "the current password is wrong",
-                    now,
-                );
+        match &session.provider {
+            Some(_provider) => {
+                if ServerConfig::read(&self.ocserv_config)?.radius_sign_in() {
+                    return Ok(PortalResponse::Invalid {
+                        message: "a RADIUS server checks the VPN passwords, so a password set \
+                                  here would not be used"
+                            .to_owned(),
+                    });
+                }
             }
-            PasswordCheck::Unknown | PasswordCheck::Locked => {
-                self.portal_sessions.end_user(&session.user, None);
-                return Ok(PortalResponse::Denied);
+            None => {
+                match self.vpn_password_check(&session.user, current)? {
+                    PasswordCheck::Accepted => {}
+                    PasswordCheck::Wrong => {
+                        return self.portal_mistake(
+                            &session,
+                            "portal.password",
+                            "wrong current password",
+                            "the current password is wrong",
+                            now,
+                        );
+                    }
+                    PasswordCheck::Unknown | PasswordCheck::Locked => {
+                        self.portal_sessions.end_user(&session.user, None);
+                        return Ok(PortalResponse::Denied);
+                    }
+                    PasswordCheck::Unsupported(message) => {
+                        return Ok(PortalResponse::Invalid { message });
+                    }
+                }
+                if secret::equal(new.as_bytes(), current.as_bytes()) {
+                    return Ok(PortalResponse::Invalid {
+                        message: "the new password must differ from the current one".to_owned(),
+                    });
+                }
             }
-            PasswordCheck::Unsupported(message) => return Ok(PortalResponse::Invalid { message }),
         }
         if let Err(message) = vpnusers::check_password(new, self.policy.min_password_length) {
             return Ok(PortalResponse::Invalid { message });
-        }
-        if secret::equal(new.as_bytes(), current.as_bytes()) {
-            return Ok(PortalResponse::Invalid {
-                message: "the new password must differ from the current one".to_owned(),
-            });
         }
         let groups = self
             .users
@@ -3479,7 +4525,9 @@ impl Service {
             self.portal_sessions.end_user(&session.user, None);
             return Ok(PortalResponse::Denied);
         };
-        self.users.set_password(&session.user, &groups, new)?;
+        let hash = self.vpn_password_hash(new)?;
+        self.users
+            .set_password_hash(&session.user, &groups, &hash)?;
         let sessions: Vec<VpnSession> = self
             .control
             .sessions()?
@@ -3571,17 +4619,249 @@ impl Service {
             ))),
             PortalScope::EnrollKey | PortalScope::Setup => None,
         };
+        if let Some(kit) = &kit {
+            self.note_given(kit)?;
+        }
+        let (apps, ssh_hosts, vnc_desktops, rdp_desktops, remote_apps) = match session.scope {
+            PortalScope::Full => (
+                self.portal_apps(&session.user, &groups),
+                self.portal_ssh_hosts(&session.user, &groups),
+                self.portal_vnc_desktops(&session.user, &groups),
+                self.portal_rdp_desktops(&session.user, &groups),
+                self.portal_remote_apps(&session.user, &groups),
+            ),
+            PortalScope::EnrollKey | PortalScope::Setup => {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
+        };
         let usage = self
             .usage_views(&[(session.user.clone(), groups)], now)?
             .remove(&session.user)
             .map(Box::new);
+        let key_file = match session.scope {
+            PortalScope::Full => self.key_file_offer(&session, now)?,
+            PortalScope::EnrollKey | PortalScope::Setup => KeyFileOffer::Nothing,
+        };
+        let vpn_password = session.provider.is_some()
+            && !ServerConfig::read(&self.ocserv_config)?.radius_sign_in();
         Ok(PortalResponse::Home {
+            provider: session
+                .provider
+                .as_deref()
+                .map(|provider| self.provider_name(provider)),
+            vpn_password,
             user: session.user,
             scope: session.scope,
             csrf: session.csrf,
             kit,
             needs_key: codes && !has_key,
             usage,
+            key_file,
+            apps,
+            ssh_hosts,
+            vnc_desktops,
+            rdp_desktops,
+            remote_apps,
+        })
+    }
+
+    /// What the session's user may open from the portal, for its Apps tab;
+    /// nothing for a session that may only set up a key or the password. A
+    /// user removed since signing in loses every portal session.
+    fn portal_apps_list(&mut self, token: &str, now: u64) -> Result<PortalResponse, String> {
+        let Some(session) = self.portal_sessions.touch(token, now) else {
+            return Ok(PortalResponse::Denied);
+        };
+        let groups = self
+            .users
+            .list()?
+            .into_iter()
+            .find(|user| user.name == session.user)
+            .map(|user| user.groups);
+        let Some(groups) = groups else {
+            self.portal_sessions.end_user(&session.user, None);
+            return Ok(PortalResponse::Denied);
+        };
+        let user = session.user.as_str();
+        let (apps, ssh_hosts, vnc_desktops, rdp_desktops, remote_apps) = match session.scope {
+            PortalScope::Full => (
+                self.with_notes(user, "web", self.portal_apps(user, &groups)),
+                self.with_notes(user, "ssh", self.portal_ssh_hosts(user, &groups)),
+                self.with_notes(user, "vnc", self.portal_vnc_desktops(user, &groups)),
+                self.with_notes(user, "rdp", self.portal_rdp_desktops(user, &groups)),
+                self.with_notes(user, "rdp", self.portal_remote_apps(user, &groups)),
+            ),
+            PortalScope::EnrollKey | PortalScope::Setup => {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
+        };
+        let (opening, views) = self.setting(crate::applook::views)?;
+        let view = match self.profiles.apps_view(user) {
+            Some(chosen) if views.contains(&chosen) => chosen,
+            Some(_) | None => opening,
+        };
+        Ok(PortalResponse::Apps {
+            user: session.user,
+            csrf: session.csrf,
+            apps,
+            ssh_hosts,
+            vnc_desktops,
+            rdp_desktops,
+            remote_apps,
+            view,
+            views,
+        })
+    }
+
+    /// The PEM certificate of the CA that replaces the VPN users' CA while one
+    /// waits; none while none does.
+    fn next_ca_pem(&self) -> Result<Option<String>, String> {
+        for file in self
+            .certificate_files
+            .iter()
+            .filter(|file| file.slot == Slot::ClientCaNext)
+        {
+            match fs::read_to_string(&file.path) {
+                Ok(pem) => return Ok(Some(pem)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{}: {error}", file.path.display())),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the certificate in `slot`, one that waits to take another's
+    /// place, has an ML-DSA key; false while none waits.
+    fn waits_on_ml_dsa(&self, slot: Slot) -> Result<bool, String> {
+        for file in self
+            .certificate_files
+            .iter()
+            .filter(|file| file.slot == slot)
+        {
+            match fs::read_to_string(&file.path) {
+                Ok(pem) => {
+                    let facts = crate::kit::certificate_facts(&pem)?;
+                    return Ok(facts.key.label.starts_with("ML-DSA"));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{}: {error}", file.path.display())),
+            }
+        }
+        Ok(false)
+    }
+
+    /// The key identifier of the CA that replaces the VPN users' CA while one
+    /// waits; none while none does.
+    fn new_ca_key_id(&self) -> Result<Option<String>, String> {
+        match self.next_ca_pem()? {
+            Some(pem) => Ok(kit::key_ids(&pem)
+                .map_err(|problem| format!("the VPN users' new CA: {problem}"))?
+                .own),
+            None => Ok(None),
+        }
+    }
+
+    /// The key file the portal offers `session`'s user at `now`. While a CA
+    /// replaces the VPN users' CA, one from it for a user whose certificates
+    /// that sign in all come from the old CA, once they sign in with a
+    /// second factor. Otherwise, while certificate sign-in is on, a first
+    /// one for a user who signed in through a provider and has no
+    /// certificate that signs in.
+    fn key_file_offer(&self, session: &PortalSession, now: u64) -> Result<KeyFileOffer, String> {
+        let valid: Vec<_> = self
+            .client_certificates
+            .newest_first()
+            .filter(|record| {
+                record.user == session.user && record.revoked.is_none() && now < record.not_after
+            })
+            .collect();
+        if let Some(new_ca) = self.new_ca_key_id()?
+            && !valid.is_empty()
+        {
+            for record in &valid {
+                let issuer = kit::key_ids(&record.pem)
+                    .map_err(|problem| {
+                        format!("{}'s certificate {}: {problem}", record.user, record.serial)
+                    })?
+                    .issuer;
+                if issuer.as_deref() == Some(new_ca.as_str()) {
+                    return Ok(KeyFileOffer::Moved);
+                }
+            }
+            return Ok(match session.second_factor {
+                true => KeyFileOffer::Ready,
+                false => KeyFileOffer::NeedsSecondFactor,
+            });
+        }
+        let first = session.provider.is_some()
+            && valid.is_empty()
+            && ServerConfig::read(&self.ocserv_config)?.certificate_sign_in();
+        Ok(match first {
+            true => KeyFileOffer::First,
+            false => KeyFileOffer::Nothing,
+        })
+    }
+
+    /// Issues the session's user the key file the portal offers them,
+    /// encrypted with `cipher`; audited as theirs.
+    fn portal_new_key_file(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        cipher: Cipher,
+        now: u64,
+    ) -> Result<PortalResponse, String> {
+        let action = "certificate.portal";
+        let Some(session) = self.portal_checked(token, csrf, now) else {
+            return Ok(PortalResponse::Denied);
+        };
+        if session.scope != PortalScope::Full {
+            return Ok(PortalResponse::Denied);
+        }
+        let offer = self.key_file_offer(&session, now)?;
+        let refusal = match offer {
+            KeyFileOffer::Ready | KeyFileOffer::First => None,
+            KeyFileOffer::NeedsSecondFactor => {
+                Some("sign in with your authenticator app or a passkey to get a new key file")
+            }
+            KeyFileOffer::Moved => Some("you have a certificate from the new CA already"),
+            KeyFileOffer::Nothing => Some("there is no new key file for you here; ask your admin"),
+        };
+        let from = session.from.to_string();
+        if let Some(message) = refusal {
+            self.audit
+                .record(now, &session.user, &from, action, Outcome::Denied, message)?;
+            return Ok(PortalResponse::Invalid {
+                message: message.to_owned(),
+            });
+        }
+        let Some(groups) = self
+            .users
+            .list()?
+            .into_iter()
+            .find(|user| user.name == session.user)
+            .map(|user| user.groups)
+        else {
+            self.portal_sessions.end_user(&session.user, None);
+            return Ok(PortalResponse::Denied);
+        };
+        let issued = self.issue(
+            &session.user,
+            &from,
+            action,
+            "issued",
+            &session.user,
+            &groups,
+            Signing::KeyFile(cipher),
+            now,
+        )?;
+        Ok(match issued {
+            Ok(issued) => PortalResponse::KeyFileIssued {
+                issued: Box::new(issued),
+                csrf: session.csrf,
+                first: offer == KeyFileOffer::First,
+            },
+            Err(message) => PortalResponse::Invalid { message },
         })
     }
 
@@ -3655,7 +4935,92 @@ impl Service {
     /// configuration it runs with.
     fn kit_server(&self) -> Result<kit::Server, String> {
         let config = ServerConfig::read(&self.ocserv_config)?;
-        kit::Server::of(&config, &self.vpn_address.text())
+        let mut server = kit::Server::of(&config, &self.vpn_address.text())?;
+        server.next_pin = self.next_server_pin(&config)?;
+        if let Some(files) = self.image_ca() {
+            server.authorities = files.offered()?;
+        }
+        Ok(server)
+    }
+
+    /// The AnyConnect profile ocserv sends Cisco clients, the file its
+    /// configuration's user-profile names, for a session of the full portal.
+    fn portal_anyconnect_profile(
+        &mut self,
+        token: &str,
+        now: u64,
+    ) -> Result<PortalResponse, String> {
+        match self.portal_sessions.touch(token, now) {
+            Some(session) if matches!(session.scope, PortalScope::Full) => {}
+            Some(_) | None => return Ok(PortalResponse::Denied),
+        }
+        let config = ServerConfig::read(&self.ocserv_config)?;
+        let Some(path) = config.user_profile() else {
+            return Ok(PortalResponse::Invalid {
+                message: "This server sends no AnyConnect profile.".to_owned(),
+            });
+        };
+        let Some(name) = path.file_name() else {
+            return Err(format!("{} names no file", path.display()));
+        };
+        let xml =
+            fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(PortalResponse::AnyConnectProfile {
+            name: name.to_string_lossy().into_owned(),
+            xml,
+        })
+    }
+
+    /// Records that `kit` gave its user the CA that replaces the image's,
+    /// while one waits.
+    fn note_given(&self, kit: &kit::Kit) -> Result<(), String> {
+        match self.image_ca() {
+            Some(files) if kit.authorities.len() > 1 => files.give(&kit.user),
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// The VPN users no kit or portal page has given the CA that replaces
+    /// the image's since it was made; none while no replacement waits.
+    fn image_ca_left(&mut self) -> Result<Vec<String>, String> {
+        let Some(files) = self.image_ca().filter(crate::imageca::Files::waiting) else {
+            return Ok(Vec::new());
+        };
+        let given = files.given()?;
+        Ok(self
+            .users
+            .list()?
+            .into_iter()
+            .map(|user| user.name)
+            .filter(|name| !given.contains(name))
+            .collect())
+    }
+
+    /// The image CA's files; none on a plain host, which has no image CA.
+    fn image_ca(&self) -> Option<crate::imageca::Files> {
+        self.certificate_files
+            .iter()
+            .find(|file| file.slot == Slot::ImageCa)
+            .map(|file| crate::imageca::Files::of(&file.path))
+    }
+
+    /// The pin of the new key that waits to take the image's server key's
+    /// place; none while no new key waits, and on a plain host, whose
+    /// server certificate is the admin's.
+    fn next_server_pin(&self, config: &ServerConfig) -> Result<Option<String>, String> {
+        if self.restart.is_some() {
+            return Ok(None);
+        }
+        let Some(path) = config.server_cert().map(crate::serverkey::next_certificate) else {
+            return Ok(None);
+        };
+        match fs::read_to_string(&path) {
+            Ok(pem) => kit::key_pin(&pem)
+                .map(Some)
+                .map_err(|error| format!("{}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
     }
 
     /// Makes `name` a new authenticator key and writes it to the one-time
@@ -3664,6 +5029,24 @@ impl Service {
         let (authenticator, hex) = Authenticator::new(name, &self.vpn_address.host.authority())?;
         self.users.set_otp(name, &hex)?;
         Ok(authenticator)
+    }
+
+    /// The typed password with its hash, when it can be used and has at
+    /// least `min` characters, or a generated one when none was typed.
+    fn chosen_password(&mut self, typed: Option<&str>, min: usize) -> Result<Chosen, String> {
+        Ok(match typed {
+            Some(password) => match vpnusers::check_password(password, min) {
+                Ok(()) => Chosen::Password {
+                    hash: self.vpn_password_hash(password)?,
+                    password: Zeroizing::new(password.to_owned()),
+                },
+                Err(message) => Chosen::Refused(message),
+            },
+            None => {
+                let (password, hash) = self.new_vpn_password()?;
+                Chosen::Password { password, hash }
+            }
+        })
     }
 
     /// Adds, changes or removes a VPN user. Locking or removing one also
@@ -3678,13 +5061,84 @@ impl Service {
         change: &UserChange,
         now: u64,
     ) -> Result<Response, String> {
-        let action = change.action();
-        let session = match self.operating_session(token, csrf, action, now)? {
+        let session = match self.operating_session(token, csrf, change.action(), now)? {
             Ok(session) => session,
             Err(refusal) => return Ok(refusal),
         };
+        let kit = match self.apply_user_change(&session, change, now)? {
+            UserChanged::Refused(message) => return Ok(Response::Invalid { message }),
+            UserChanged::Unchanged => return Ok(Response::Done),
+            UserChanged::Made(kit) => kit.map(|kit| *kit),
+        };
+        self.sync_site_routes().map_err(|error| {
+            format!("the change is saved, but the site rules' routes could not be updated: {error}")
+        })?;
+        if let Some(kit) = &kit {
+            self.note_given(kit)?;
+        }
+        Ok(match kit {
+            Some(kit) => Response::Kit {
+                mail_to: self.kit_mail_to(change.name())?,
+                kit: Box::new(kit),
+                mailed: None,
+            },
+            None => Response::Done,
+        })
+    }
+
+    /// Makes one change to each VPN user in `names`, as [`change_vpn_user`]
+    /// does for one and audited apiece, then brings the site rules' routes
+    /// in line once. Which users changed, and which refused and why.
+    ///
+    /// [`change_vpn_user`]: Service::change_vpn_user
+    fn change_vpn_users(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        names: &[String],
+        change: &BulkChange,
+        now: u64,
+    ) -> Result<Response, String> {
+        let session = match self.operating_session(token, csrf, change.action(), now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if names.is_empty() {
+            return Ok(Response::Invalid {
+                message: "select one or more users first".to_owned(),
+            });
+        }
+        let mut changed = Vec::new();
+        let mut refused = Vec::new();
+        for name in names {
+            match self.apply_user_change(&session, &change.for_user(name), now)? {
+                UserChanged::Made(_no_kit) => changed.push(name.clone()),
+                UserChanged::Unchanged => changed.push(name.clone()),
+                UserChanged::Refused(message) => refused.push((name.clone(), message)),
+            }
+        }
+        if !changed.is_empty() {
+            self.sync_site_routes().map_err(|error| {
+                format!(
+                    "the changes are saved, but the site rules' routes could not be updated: {error}"
+                )
+            })?;
+        }
+        Ok(Response::UsersChanged { changed, refused })
+    }
+
+    /// Makes `change` to one VPN user for `session`'s admin at `now` and
+    /// records it in the audit log: the onboarding kit it gives, or that
+    /// nothing needed changing, or why it was refused.
+    fn apply_user_change(
+        &mut self,
+        session: &Session,
+        change: &UserChange,
+        now: u64,
+    ) -> Result<UserChanged, String> {
+        let action = change.action();
         let name = change.name();
-        let refused = |message: String| Ok(Response::Invalid { message });
+        let refused = |message: String| Ok(UserChanged::Refused(message));
         if let Err(message) = vpnusers::check_name(name, "user name") {
             return refused(message);
         }
@@ -3699,7 +5153,10 @@ impl Service {
             }
             (
                 UserChange::Add {
-                    groups, password, ..
+                    groups,
+                    password,
+                    email,
+                    ..
                 },
                 None,
             ) => {
@@ -3707,9 +5164,15 @@ impl Service {
                     Ok(groups) => groups,
                     Err(message) => return refused(message),
                 };
+                let email = email.trim();
+                if !email.is_empty()
+                    && let Err(message) = crate::alerts::check_address(email)
+                {
+                    return refused(message);
+                }
                 let min = self.policy.min_password_length;
-                let chosen = match chosen_password(password.as_deref(), min)? {
-                    Chosen::Password(chosen) => chosen,
+                let (chosen, hash) = match self.chosen_password(password.as_deref(), min)? {
+                    Chosen::Password { password, hash } => (password, hash),
                     Chosen::Refused(message) => return refused(message),
                 };
                 let server = self.kit_server()?;
@@ -3717,7 +5180,7 @@ impl Service {
                     true => Some(self.new_authenticator(name)?),
                     false => None,
                 };
-                if let Err(error) = self.users.set_password(name, &groups, &chosen) {
+                if let Err(error) = self.users.set_password_hash(name, &groups, &hash) {
                     if authenticator.is_some()
                         && let Err(undo) = self.users.remove_otp(name)
                     {
@@ -3738,18 +5201,22 @@ impl Service {
                     (false, true) => " with an authenticator key",
                     (false, false) => "",
                 });
+                if !email.is_empty() {
+                    self.profiles.set_email(name, email)?;
+                    detail.push_str(&format!("; their email is {email}"));
+                }
                 let kit = server.kit(name, &groups, Some(chosen.to_string()), authenticator);
                 (detail, Some(kit))
             }
             (_, None) => return refused(format!("there is no user named {name}")),
             (UserChange::SetPassword { password, .. }, Some(user)) => {
                 let min = self.policy.min_password_length;
-                let chosen = match chosen_password(password.as_deref(), min)? {
-                    Chosen::Password(chosen) => chosen,
+                let (chosen, hash) = match self.chosen_password(password.as_deref(), min)? {
+                    Chosen::Password { password, hash } => (password, hash),
                     Chosen::Refused(message) => return refused(message),
                 };
                 let server = self.kit_server()?;
-                self.users.set_password(name, &user.groups, &chosen)?;
+                self.users.set_password_hash(name, &user.groups, &hash)?;
                 let detail = match password {
                     Some(_) => format!("replaced the password of {name}"),
                     None => format!("replaced the password of {name} with a generated one"),
@@ -3763,7 +5230,7 @@ impl Service {
                     Err(message) => return refused(message),
                 };
                 if groups == user.groups {
-                    return Ok(Response::Done);
+                    return Ok(UserChanged::Unchanged);
                 }
                 self.users.set_groups(name, &groups)?;
                 let detail = match groups.as_slice() {
@@ -3826,32 +5293,7 @@ impl Service {
                 (format!("took {email} off {name}'s other emails"), None)
             }
             (UserChange::Remove { .. }, Some(_)) => {
-                self.users.remove(name)?;
-                self.profiles.remove(name)?;
-                self.onboarding.links.remove(name)?;
-                let mut removed = match self.users.remove_otp(name)? {
-                    true => format!("removed {name} and their authenticator key"),
-                    false => format!("removed {name}"),
-                };
-                if self
-                    .locations
-                    .learning
-                    .forget_account(AccountKind::Vpn, name)
-                {
-                    self.locations.learning.save()?;
-                }
-                let certificates = self.client_certificates.active_of(name, now);
-                self.revoke_certificates(&session.admin, &certificates, now)?;
-                match certificates.len() {
-                    0 => {}
-                    1 => removed.push_str(" and revoked their certificate"),
-                    count => removed.push_str(&format!(" and revoked their {count} certificates")),
-                }
-                if self.sites.set_egress(name, false)? {
-                    removed.push_str(" and kept their site's networks inside the VPN");
-                    self.sync_sites()?;
-                }
-                (ended(removed, self.control.end_user_sessions(name)?), None)
+                (self.remove_vpn_user(&session.admin, name, now)?, None)
             }
         };
         self.audit.record(
@@ -3862,17 +5304,52 @@ impl Service {
             Outcome::Allowed,
             &detail,
         )?;
-        self.sync_site_routes().map_err(|error| {
-            format!("the change is saved, but the site rules' routes could not be updated: {error}")
-        })?;
-        Ok(match kit {
-            Some(kit) => Response::Kit {
-                mail_to: self.kit_mail_to(name)?,
-                kit: Box::new(kit),
-                mailed: None,
-            },
-            None => Response::Done,
-        })
+        Ok(UserChanged::Made(kit.map(Box::new)))
+    }
+
+    /// Removes the VPN user `name` for `actor` at `now`, with everything kept
+    /// for them: their profile, setup links, app and desktop access, SCIM
+    /// records, authenticator key and location history; their certificates
+    /// are revoked, their site's networks kept inside the VPN, and their
+    /// sessions ended. What was done, in words.
+    fn remove_vpn_user(&mut self, actor: &str, name: &str, now: u64) -> Result<String, String> {
+        self.users.remove(name)?;
+        self.profiles.remove(name)?;
+        self.onboarding.links.remove(name)?;
+        self.web_apps.forget_user(name)?;
+        self.ssh_hosts.forget_user(name)?;
+        self.known_hosts.forget_user(name)?;
+        self.vnc_desktops.forget_user(name)?;
+        self.desktop_keys.forget_user(name)?;
+        self.rdp_desktops.forget_user(name)?;
+        self.desktop_certificates.forget_user(name)?;
+        self.oidc_clients.forget_user(name)?;
+        self.oidc_subjects.forget_user(name)?;
+        self.scim.forget_vpn_user(name)?;
+        let mut removed = match self.users.remove_otp(name)? {
+            true => format!("removed {name} and their authenticator key"),
+            false => format!("removed {name}"),
+        };
+        if self
+            .locations
+            .learning
+            .forget_account(AccountKind::Vpn, name)
+        {
+            self.locations.learning.save()?;
+        }
+        let certificates = self.client_certificates.active_of(name, now);
+        self.revoke_certificates(actor, &certificates, now)?;
+        match certificates.len() {
+            0 => {}
+            1 => removed.push_str(" and revoked their certificate"),
+            count => removed.push_str(&format!(" and revoked their {count} certificates")),
+        }
+        if self.sites.set_egress(name, false)? {
+            removed.push_str(" and kept their site's networks inside the VPN");
+            self.sync_sites()?;
+        }
+        self.portal_sessions.end_user(name, None);
+        Ok(ended(removed, self.control.end_user_sessions(name)?))
     }
 
     fn list_bans(&mut self, token: &str, now: u64) -> Result<Response, String> {
@@ -3939,7 +5416,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = match self.admin_of(&session)?.role {
+        let outcome = match self.role_of(&session)? {
             Role::Owner => change(&mut self.crowdsec),
             Role::Operator | Role::Viewer => {
                 Err("only owners can change the CrowdSec bouncer".to_owned())
@@ -4099,7 +5576,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let owner = matches!(self.admin_of(&session)?.role, Role::Owner);
+        let owner = matches!(self.role_of(&session)?, Role::Owner);
         let maxmind = &mut self.countries.maxmind;
         let outcome = if !owner {
             Err(CHANGE_COUNTRIES.to_owned())
@@ -4200,6 +5677,7 @@ impl Service {
                         unencrypted: channel.target.unencrypted(),
                         added: channel.added,
                         status: self.alerts.status(channel.id),
+                        events: channel.events.clone(),
                     })
                     .collect(),
             ),
@@ -4317,12 +5795,14 @@ impl Service {
         Ok(Response::Done)
     }
 
-    /// Adds a channel for the session's admin, once it checks out.
+    /// Adds a channel for the session's admin, taking the events `events`
+    /// names, once both check out.
     fn add_alert_channel(
         &mut self,
         token: &str,
         csrf: &str,
         entry: &ChannelEntry,
+        events: &EventsEntry,
         now: u64,
     ) -> Result<Response, String> {
         let action = "alert.channel.add";
@@ -4337,22 +5817,46 @@ impl Service {
                 token: access,
             } => alerts::ntfy(server, topic, access),
             ChannelEntry::Telegram { token: bot, chat } => alerts::telegram(bot, chat),
-            ChannelEntry::Webhook { url } => alerts::webhook(url),
+            ChannelEntry::Webhook {
+                url,
+                token: bearer,
+                signing,
+            } => alerts::webhook(url, bearer, signing),
+            ChannelEntry::Teams { url } => alerts::teams(url),
+            ChannelEntry::Gotify {
+                server,
+                token: app,
+                priority,
+            } => alerts::gotify(server, app, priority),
+            ChannelEntry::Pushover {
+                user,
+                token: app,
+                priority,
+            } => alerts::pushover(user, app, priority),
+            ChannelEntry::Matrix { .. } => {
+                Err("a Matrix channel is added once its account joins the room".to_owned())
+            }
             ChannelEntry::Email { address } => alerts::email(address),
         };
+        let owner = owns(&self.store, &session.admin);
         let outcome = match target {
-            Ok(target) => {
-                let added = format!(
-                    "added {} channel: {}",
-                    target.kind_with_article(),
-                    target.label()
-                );
-                self.alerts
-                    .add(&session.admin, target, now)?
-                    .map(|_id| added)
-            }
             Err(message) => Err(message),
+            Ok(target) => match alert_events::chosen_events(events, owner) {
+                Err(message) => Err(message),
+                Ok(events) => {
+                    let added = format!(
+                        "added {} channel taking {}: {}",
+                        target.kind_with_article(),
+                        alert_events::events_words(&events),
+                        target.label()
+                    );
+                    self.alerts
+                        .add(&session.admin, target, events, now)?
+                        .map(|_id| added)
+                }
+            },
         };
+        self.want_audit_events();
         self.audited(&session, action, outcome, now)
     }
 
@@ -4377,22 +5881,18 @@ impl Service {
             )),
             None => Err("you have no such channel".to_owned()),
         };
+        self.want_audit_events();
         self.audited(&session, action, outcome, now)
     }
 
-    /// Queues a test message for the session's admin's channel `id`.
-    fn test_alert_channel(
+    /// Queues a test message for `session`'s admin's channel `id`.
+    fn queue_alert_test(
         &mut self,
-        token: &str,
-        csrf: &str,
+        session: &Session,
         id: u32,
         now: u64,
     ) -> Result<Response, String> {
         let action = "alert.test";
-        let session = match self.alert_session(token, csrf, action, now)? {
-            Ok(session) => session,
-            Err(refusal) => return Ok(refusal),
-        };
         let asked = self.alerts.channel(&session.admin, id).map(|channel| {
             format!(
                 "asked for a test message on the {} channel {}",
@@ -4407,7 +5907,7 @@ impl Service {
             },
             None => Err("you have no such channel".to_owned()),
         };
-        self.audited(&session, action, outcome, now)
+        self.audited(session, action, outcome, now)
     }
 
     /// Saves the mail server an owner entered, while the environment sets
@@ -4424,7 +5924,7 @@ impl Service {
             Ok(session) => session,
             Err(refusal) => return Ok(refusal),
         };
-        let owner = matches!(self.admin_of(&session)?.role, Role::Owner);
+        let owner = matches!(self.role_of(&session)?, Role::Owner);
         let outcome = if !owner {
             Err(SET_MAIL.to_owned())
         } else if self.alerts.mail_from_environment() {
@@ -4455,7 +5955,7 @@ impl Service {
             Ok(session) => session,
             Err(refusal) => return Ok(refusal),
         };
-        let owner = matches!(self.admin_of(&session)?.role, Role::Owner);
+        let owner = matches!(self.role_of(&session)?, Role::Owner);
         let outcome = if !owner {
             Err(SET_MAIL.to_owned())
         } else if self.alerts.saved_mail().is_none() {
@@ -4510,6 +6010,19 @@ impl Service {
         let owner = |name: &str| owns(store, name);
         self.alerts
             .raise(now, Topic::SignIns, &text, &reaches, &owner);
+        if let Err(error) = notify(
+            store,
+            &mut self.notifications,
+            now,
+            Topic::SignIns,
+            &text,
+            &reaches,
+        ) {
+            crate::console::log_warn!(
+                "helper",
+                "the notification of {admin}'s sign-in could not be saved: {error}"
+            );
+        }
     }
 
     /// Whether the location checks are on: LOCATION_CHECKS when the
@@ -4620,6 +6133,14 @@ impl Service {
         let owner = |name: &str| owns(store, name);
         self.alerts
             .raise(now, Topic::Locations, &alert, &reaches, &owner);
+        notify(
+            store,
+            &mut self.notifications,
+            now,
+            Topic::Locations,
+            &alert,
+            &reaches,
+        )?;
         Ok(match verdict {
             Verdict::Refuse => Some(Response::LocationRefused),
             Verdict::Flag | Verdict::Allow => None,
@@ -4704,9 +6225,9 @@ impl Service {
     /// the verdict to `deliver`: alerts on an unusual sign-in, refuses an
     /// implausible one once the account has enough history and is not on
     /// vacation, and records one that is let in. A check that cannot run lets
-    /// the client in, and the Live events page and the alerts say so. Nothing
-    /// is recorded unless the verdict is delivered, since the script lets the
-    /// client in when no reply comes.
+    /// the client in, and the Live events page and the alerts show the sign-in
+    /// as unchecked. Nothing is recorded unless the verdict is delivered, since
+    /// the script lets the client in when no reply comes.
     pub fn check_vpn_sign_in(
         &mut self,
         sign_in: &VpnSignIn,
@@ -4796,7 +6317,7 @@ impl Service {
             }
             None => None,
         };
-        VpnCheck::Answered { unsaved }
+        VpnCheck::Delivered { unsaved }
     }
 
     /// Puts what the location check of a VPN sign-in found on the Live
@@ -4848,11 +6369,28 @@ impl Service {
             | What::FirewallMatch { .. }
             | What::IntrusionAlert { .. } => return,
         };
+        if let Err(error) = self.stream_event(&event) {
+            crate::console::log_warn!("helper", "log streaming: {error}");
+        }
+        self.raise_live_event(&event, None);
         self.events.add(event, None);
         let store = &self.store;
         let owner = |name: &str| owns(store, name);
         self.alerts
             .raise(now, Topic::Locations, &text, &|_admin| true, &owner);
+        if let Err(error) = notify(
+            store,
+            &mut self.notifications,
+            now,
+            Topic::Locations,
+            &text,
+            &|_admin| true,
+        ) {
+            crate::console::log_warn!(
+                "helper",
+                "the notification of a VPN sign-in's location check could not be saved: {error}"
+            );
+        }
     }
 
     /// The country `address` lies in, as words that follow it in an alert.
@@ -4890,7 +6428,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        if !matches!(self.admin_of(&session)?.role, Role::Owner) {
+        if !matches!(self.role_of(&session)?, Role::Owner) {
             return Ok(Response::Invalid {
                 message: "only owners can change the location checks".to_owned(),
             });
@@ -4940,21 +6478,20 @@ impl Service {
         Ok(Response::Done)
     }
 
-    /// The alert messages due at `now`, which the sender now has.
+    /// The alert messages due at `now`, which the sender now has, once the
+    /// audit lines kept for the channels are queued.
     pub fn take_alerts(&mut self, now: u64) -> Vec<alerts::Delivery> {
+        self.raise_audit_events();
         self.alerts.take_due(now)
     }
 
     /// Records how a try of channel `channel`'s message went, and audits a
-    /// message that is done: sent, or given up after its last try.
+    /// message that is done: sent, or dropped after its last try.
     pub fn finish_alert(&mut self, now: u64, channel: u32, tried: Tried) -> Result<(), String> {
         let Some(report) = self.alerts.finish(now, channel, tried) else {
             return Ok(());
         };
-        let alerts = match report.alerts {
-            1 => "1 alert".to_owned(),
-            count => format!("{count} alerts"),
-        };
+        let alerts = report.count.words();
         let (result, detail) = match &report.error {
             None => (
                 Outcome::Allowed,
@@ -4966,8 +6503,11 @@ impl Service {
             Some(error) => (
                 Outcome::Denied,
                 format!(
-                    "gave up sending {alerts} to {}'s {} channel {} after {} tries: {error}",
-                    report.admin, report.kind, report.label, report.tries
+                    "could not send {alerts} to {}'s {} channel {} after {}: {error}",
+                    report.admin,
+                    report.kind,
+                    report.label,
+                    alerts::tries_words(report.tries)
                 ),
             ),
         };
@@ -4998,7 +6538,21 @@ impl Service {
     /// Adds what the country rules' counter counted to the day's drops, and
     /// after midnight UTC alerts the admins who chose it to the day before's.
     pub fn fold_drops(&mut self, now: u64, counter: Counter) -> Result<(), String> {
-        self.alerts.fold(now, counter, &|_admin| true)
+        let folded = self.alerts.fold(now, counter, &|_admin| true)?;
+        if let Some(summary) = &folded.summary {
+            notify(
+                &self.store,
+                &mut self.notifications,
+                now,
+                Topic::CountryDrops,
+                summary,
+                &|_admin| true,
+            )?;
+        }
+        match folded.problem {
+            Some(problem) => Err(problem),
+            None => Ok(()),
+        }
     }
 
     /// The countries `database` places the addresses of the events kept in.
@@ -5053,7 +6607,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let outcome = if matches!(self.role_of(&session)?, Role::Owner) {
             self.change_countries(rule, codes, session.from)?
         } else {
             Err(CHANGE_COUNTRIES.to_owned())
@@ -5163,19 +6717,105 @@ impl Service {
         Ok(Ok(country_detail(&effective, &self.countries.database)))
     }
 
-    /// A page of the audit log, for an owner with full access.
+    /// A page of up to `count` of the audit log's lines `filter` matches,
+    /// as many as fit in one message, for an owner with full access; with
+    /// the count of those lines and the log's actors and actions when
+    /// `survey`. A filter with a pattern is searched here, holding the
+    /// service; the helper's connections search with it released, through
+    /// [`Service::begin_audit_search`].
     fn list_audit(
         &mut self,
         token: &str,
         before: Option<u64>,
+        count: usize,
+        filter: &crate::audit::Filter,
+        survey: bool,
         now: u64,
     ) -> Result<Response, String> {
         let refusal = "only owners can read the audit log";
         if let Err(refused) = self.owner_session(token, "audit.read", refusal, now)? {
             return Ok(refused);
         }
-        let (records, older) = self.audit.page(before, AUDIT_PAGE, AUDIT_PAGE_BYTES)?;
-        Ok(Response::Audit { records, older })
+        if filter.has_pattern() {
+            let search = self
+                .audit
+                .search(before, count, AUDIT_PAGE_BYTES, filter, survey)?;
+            if let Err(reason) = search.check() {
+                return self.refused_search(survey, reason);
+            }
+            return self.found_search(search.run()?);
+        }
+        let (records, older) = self.audit.page(before, count, AUDIT_PAGE_BYTES, filter)?;
+        let survey = match survey {
+            true => Some(self.audit.survey(filter)?),
+            false => None,
+        };
+        Ok(Response::Audit {
+            records,
+            older,
+            survey,
+            refused: None,
+        })
+    }
+
+    /// The first step of a search of the audit log with a pattern, for an
+    /// owner with full access: the search of the log as far as it goes now,
+    /// to run with the service released; or the reply, when the session is
+    /// refused or the pattern cannot be read.
+    fn begin_audit_search(
+        &mut self,
+        token: &str,
+        before: Option<u64>,
+        filter: &crate::audit::Filter,
+        survey: bool,
+        now: u64,
+    ) -> Result<slow::Step, String> {
+        let refusal = "only owners can read the audit log";
+        let session = match self.owner_session(token, "audit.read", refusal, now)? {
+            Ok(session) => session,
+            Err(refused) => return Ok(slow::Step::Ready(refused)),
+        };
+        let search = self
+            .audit
+            .search(before, AUDIT_PAGE, AUDIT_PAGE_BYTES, filter, survey)?;
+        if let Err(reason) = search.check() {
+            return Ok(slow::Step::Ready(self.refused_search(survey, reason)?));
+        }
+        Ok(slow::Step::Slow(slow::Work {
+            slow: slow::Slow::AuditSearch(Box::new(search)),
+            admin: session.admin,
+            from: session.from.to_string(),
+            now,
+        }))
+    }
+
+    /// The reply to a search whose pattern cannot be read: an empty page
+    /// that says why, with the log's actors and actions when `survey`.
+    fn refused_search(&self, survey: bool, reason: String) -> Result<Response, String> {
+        Ok(Response::Audit {
+            records: Vec::new(),
+            older: None,
+            survey: match survey {
+                true => Some(self.audit.survey_of(0)?),
+                false => None,
+            },
+            refused: Some(reason),
+        })
+    }
+
+    /// The reply to a search that ran: its page, and the count of the lines
+    /// it matched with the log's actors and actions when it counted them.
+    fn found_search(&self, found: crate::audit::Found) -> Result<Response, String> {
+        let survey = match found.matching {
+            Some(matching) => Some(self.audit.survey_of(matching)?),
+            None => None,
+        };
+        Ok(Response::Audit {
+            records: found.records,
+            older: found.older,
+            survey,
+            refused: None,
+        })
     }
 
     /// The admin accounts, for an owner with full access.
@@ -5201,37 +6841,586 @@ impl Service {
         })
     }
 
-    /// The certificates the VPN server and the panel use, for a session with
-    /// full access: the server's from its running configuration, then the
-    /// panel's own. A file that cannot be read is listed with the reason.
+    /// The certificates the VPN server and the panel use, and the key
+    /// exchange of their TLS, for a session with full access: the VPN
+    /// server's from its running configuration, the panel's own, the CA of
+    /// VPN users' certificates once it exists, and this server's in its
+    /// failover cluster. A file that cannot be read is listed with the
+    /// reason.
     fn certificates(&mut self, token: &str, now: u64) -> Result<Response, String> {
         if self.full_session(token, now).is_none() {
             return Ok(Response::Denied);
         }
+        let config = ServerConfig::read(&self.ocserv_config)?;
+        let (certificates, next_ca) = self.certificate_entries(&config)?;
+        let ca_move = next_ca
+            .as_deref()
+            .map(|pem| self.ca_move(pem, now))
+            .transpose()?;
+        Ok(Response::Certificates {
+            certificates,
+            exchange: self.key_exchange(&config),
+            new_ca_key: {
+                let kind = self.authority.kind();
+                Graded {
+                    label: kind.label().to_owned(),
+                    standing: pki::KeyKind::from(kind).standing(),
+                }
+            },
+            ca_move,
+            failover_ca: self.failover_ca_view(),
+            new_server_key: self.new_server_key(&config)?,
+            new_image_ca_kinds: self.new_image_ca_kinds()?,
+            image_ca_left: self.image_ca_left()?,
+            new_panel_key: self.new_panel_key()?,
+        })
+    }
+
+    /// The certificates the Keys and certificates page lists for `config`,
+    /// each with its facts or why they could not be read, and the PEM of
+    /// the CA that waits to replace the VPN users' CA, when one does.
+    fn certificate_entries(
+        &self,
+        config: &ServerConfig,
+    ) -> Result<(Vec<CertificateEntry>, Option<String>), String> {
         let mut files = Vec::new();
-        if let Some(server) = ServerConfig::read(&self.ocserv_config)?.server_cert() {
-            files.push(("VPN server".to_owned(), server.to_owned()));
+        if let Some(server) = config.server_cert() {
+            // A plain host's server certificate is ocserv.conf's own; the
+            // image marks the ones it issues.
+            let maker = match self.restart {
+                Some(_) => Maker::Admin,
+                None => Maker::Marked(server.with_file_name(".generated")),
+            };
+            files.push(CertificateFile {
+                slot: Slot::VpnServer,
+                path: server.to_owned(),
+                maker,
+            });
+            if self.restart.is_none() {
+                files.push(CertificateFile {
+                    slot: Slot::VpnServerNext,
+                    path: crate::serverkey::next_certificate(server),
+                    maker: Maker::Ours,
+                });
+            }
         }
         files.extend(self.certificate_files.iter().cloned());
-        let certificates = files
-            .into_iter()
-            .map(|(role, path)| {
-                let read = fs::read_to_string(&path)
-                    .map_err(|error| format!("it cannot be read: {error}"))
-                    .and_then(|pem| kit::certificate_facts(&pem));
-                let (facts, problem) = match read {
-                    Ok(facts) => (Some(facts), None),
-                    Err(problem) => (None, Some(problem)),
-                };
-                CertificateEntry {
-                    role,
-                    path: path.display().to_string(),
-                    facts,
-                    problem,
+        if let Some(member) = self.membership() {
+            let dir = member.cluster.dir();
+            for (slot, name) in [
+                (Slot::FailoverCa, "ca.pem"),
+                (Slot::FailoverMember, "member.pem"),
+            ] {
+                files.push(CertificateFile {
+                    slot,
+                    path: dir.join(name),
+                    maker: Maker::Ours,
+                });
+            }
+        }
+        let mut certificates = Vec::new();
+        let mut next_ca = None;
+        for file in files {
+            let path = file.path.display().to_string();
+            let pem = match fs::read_to_string(&file.path) {
+                Ok(pem) => pem,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && matches!(
+                            file.slot,
+                            Slot::VpnServerNext
+                                | Slot::ImageCa
+                                | Slot::ImageCaNext
+                                | Slot::ClientCa
+                                | Slot::ClientCaNext
+                        ) =>
+                {
+                    continue;
                 }
+                Err(error) => {
+                    certificates.push(CertificateEntry {
+                        slot: file.slot,
+                        path,
+                        facts: None,
+                        problem: Some(format!("it cannot be read: {error}")),
+                        brought: file.maker == Maker::Admin,
+                        download: None,
+                    });
+                    continue;
+                }
+            };
+            let (facts, problem) = match kit::certificate_facts(&pem) {
+                Ok(facts) => (Some(facts), None),
+                Err(problem) => (None, Some(problem)),
+            };
+            let download = match file.slot {
+                Slot::ImageCa => Some(crate::imageca::FILE),
+                Slot::ImageCaNext => Some(crate::imageca::NEXT_FILE),
+                Slot::VpnServer
+                | Slot::VpnServerNext
+                | Slot::Panel
+                | Slot::Portal
+                | Slot::ClientCa
+                | Slot::ClientCaNext
+                | Slot::FailoverCa
+                | Slot::FailoverMember => None,
+            }
+            .map(|name| kit::CaFile {
+                name: name.to_owned(),
+                pem: pem.clone(),
+            });
+            certificates.push(CertificateEntry {
+                slot: file.slot,
+                path,
+                facts,
+                problem,
+                brought: file.maker.brought(&pem)?,
+                download,
+            });
+            if file.slot == Slot::ClientCaNext {
+                next_ca = Some(pem);
+            }
+        }
+        Ok((certificates, next_ca))
+    }
+
+    /// The key a new panel key is made on, graded, while the image made the
+    /// panel's certificate and has its CA's key: the classical kind beside
+    /// CERT_KEY_TYPE's.
+    fn new_panel_key(&self) -> Result<Option<Graded>, String> {
+        let (Some(files), Some(panel)) = (self.image_ca(), self.panel_issued()) else {
+            return Ok(None);
+        };
+        if !files.ours() || !crate::imageca::made(&panel)? {
+            return Ok(None);
+        }
+        let kind = self.authority.kind().classical();
+        Ok(Some(Graded {
+            label: kind.label().to_owned(),
+            standing: pki::KeyKind::from(kind).standing(),
+        }))
+    }
+
+    /// Moves the panel to a new key with a certificate from the image's CA,
+    /// at an owner's word, and has the web process serve it at once.
+    fn new_panel_key_for(&mut self, token: &str, csrf: &str, now: u64) -> Result<Response, String> {
+        const ACTION: &str = "panel.key.switch";
+        let session = match self.operating_session(token, csrf, ACTION, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !matches!(self.role_of(&session)?, Role::Owner) {
+            return Ok(Response::Invalid {
+                message: "only owners can change the panel's key".to_owned(),
+            });
+        }
+        let outcome = match (self.image_ca(), self.panel_issued()) {
+            (Some(files), Some(panel)) if files.ours() && crate::imageca::made(&panel)? => {
+                let kind = self.authority.kind().classical();
+                files.new_key(&panel, kind, now)?;
+                self.wake_launch();
+                Ok(format!(
+                    "moved the panel to a new {} key with a certificate from the image's CA",
+                    kind.label()
+                ))
+            }
+            (Some(_) | None, Some(_) | None) => Err(
+                "the panel's certificate is not one the image made, so the image cannot give it a \
+                 new key"
+                    .to_owned(),
+            ),
+        };
+        self.audited(&session, ACTION, outcome, now)
+    }
+
+    /// The kinds of key a CA replacing the image's may be made on, while the
+    /// image has its CA's key and no replacement waits: the classical kind
+    /// beside CERT_KEY_TYPE's, then the ML-DSA one, except in FIPS mode.
+    fn new_image_ca_kinds(&self) -> Result<Vec<crate::config::KeyType>, String> {
+        match self.image_ca() {
+            Some(files) if files.ours() && !files.waiting() => {
+                let kind = self.authority.kind();
+                match self.fips_mode()? {
+                    true => Ok(vec![kind.classical()]),
+                    false => Ok(vec![kind.classical(), kind.ml_dsa()]),
+                }
+            }
+            Some(_) | None => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether FIPS_MODE is on, or comes on at the next start; never where
+    /// the server uses its own configuration file, or on a plain host.
+    fn fips_mode(&self) -> Result<bool, String> {
+        let Some(state) = server_settings::read_state(&self.settings.state)? else {
+            return Ok(false);
+        };
+        let stored = server_settings::read_stored(&self.settings.stored)?;
+        Ok(effective("FIPS_MODE", &stored, &state)? == "true")
+    }
+
+    /// Why FIPS mode, on now or at the next start with `stored`, would make
+    /// that start fail: it needs CERT_KEY_TYPE p384 or p256 and a P-384 or
+    /// P-256 server certificate. None when the start would succeed.
+    fn fips_problem(
+        &self,
+        stored: &BTreeMap<String, String>,
+        state: &[StateLine],
+    ) -> Result<Option<String>, String> {
+        if effective("FIPS_MODE", stored, state)? != "true" {
+            return Ok(None);
+        }
+        let kind = self.authority.kind();
+        if !matches!(
+            kind,
+            crate::config::KeyType::P384 | crate::config::KeyType::P256
+        ) {
+            return Ok(Some(format!(
+                "FIPS mode needs CERT_KEY_TYPE p384 or p256, but the container's environment sets {}",
+                kind.setting()
+            )));
+        }
+        let config = ServerConfig::read(&self.ocserv_config)?;
+        let Some(path) = config.server_cert() else {
+            return Ok(None);
+        };
+        let pem =
+            fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let key = kit::certificate_facts(&pem)
+            .map_err(|problem| format!("{}: {problem}", path.display()))?
+            .key;
+        match key.label.as_str() {
+            "P-384" | "P-256" => Ok(None),
+            label => Ok(Some(format!(
+                "FIPS mode needs a P-384 or P-256 server key, but the server key is {label}; \
+                 give the server a new key on Keys and certificates first"
+            ))),
+        }
+    }
+
+    /// Makes the CA that replaces the image's, at an owner's word, on `kind`,
+    /// one of the kinds offered for it, or on the classical one when none:
+    /// clients are offered both CAs until the image's is retired.
+    fn replace_image_ca(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        kind: Option<crate::config::KeyType>,
+        accept: bool,
+        now: u64,
+    ) -> Result<Response, String> {
+        const ACTION: &str = "image.ca.replace";
+        let session = match self.operating_session(token, csrf, ACTION, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !matches!(self.role_of(&session)?, Role::Owner) {
+            return Ok(Response::Invalid {
+                message: "only owners can replace the certificate authority".to_owned(),
+            });
+        }
+        let outcome = match self.image_ca() {
+            None => Err(
+                "this server has no CA of its own; its certificates are ocserv.conf's".to_owned(),
+            ),
+            Some(files) if !files.ours() => {
+                Err("the image does not have its CA's key, so it cannot replace it".to_owned())
+            }
+            Some(files) if files.waiting() => {
+                Err("a new CA waits already; retire the old one first".to_owned())
+            }
+            Some(files) => {
+                let offered = self.new_image_ca_kinds()?;
+                let kind = match kind {
+                    Some(kind) => kind,
+                    None => self.authority.kind().classical(),
+                };
+                match offered.contains(&kind) {
+                    true if kind.is_ml_dsa() && !accept => Err(ML_DSA_NOT_ACCEPTED.to_owned()),
+                    true => {
+                        files.replace(kind, now)?;
+                        Ok(format!(
+                            "made a new {} CA, which clients are offered beside the old one \
+                             until it is retired",
+                            kind.label()
+                        ))
+                    }
+                    false => Err(format!(
+                        "the new CA's key is {}, not {}",
+                        offered
+                            .iter()
+                            .map(|offer| offer.label())
+                            .collect::<Vec<_>>()
+                            .join(" or "),
+                        kind.label()
+                    )),
+                }
+            }
+        };
+        self.audited(&session, ACTION, outcome, now)
+    }
+
+    /// Retires the image's CA for the one that waits, at an owner's word: the
+    /// VPN server's and this server's panel certificates are issued again
+    /// from it with their own keys, and ocserv reloads to present the
+    /// server's.
+    fn retire_image_ca(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        accept: bool,
+        now: u64,
+    ) -> Result<Response, String> {
+        const ACTION: &str = "image.ca.retire";
+        let session = match self.operating_session(token, csrf, ACTION, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !matches!(self.role_of(&session)?, Role::Owner) {
+            return Ok(Response::Invalid {
+                message: "only owners can retire the certificate authority".to_owned(),
+            });
+        }
+        let outcome = match self.image_ca() {
+            Some(_) if !accept && self.waits_on_ml_dsa(Slot::ImageCaNext)? => {
+                Err(ML_DSA_NOT_ACCEPTED.to_owned())
+            }
+            Some(files) if files.waiting() => {
+                files.retire(&self.image_issued()?, now)?;
+                self.control.reload()?;
+                self.wake_launch();
+                Ok(
+                    "retired the old CA; the VPN server's and the panel's certificates come from \
+                     the new one"
+                        .to_owned(),
+                )
+            }
+            Some(_) | None => Err("no new CA waits to take the old one's place".to_owned()),
+        };
+        self.audited(&session, ACTION, outcome, now)
+    }
+
+    /// The certificates the image issues from its CA on this server: the VPN
+    /// server's, the one waiting for a new server key, and the panel's.
+    fn image_issued(&self) -> Result<Vec<crate::imageca::Issued>, String> {
+        use crate::imageca::Issued;
+        let config = ServerConfig::read(&self.ocserv_config)?;
+        let mut issued = Vec::new();
+        if let (Some(certificate), Some(key)) = (config.server_cert(), config.server_key()) {
+            issued.push(Issued {
+                certificate: certificate.to_owned(),
+                key: key.to_owned(),
+                marker: Some(certificate.with_file_name(".generated")),
+                private: false,
+            });
+            issued.push(Issued {
+                certificate: crate::serverkey::next_certificate(certificate),
+                key: key.with_file_name("server-key-next.pem"),
+                marker: None,
+                private: false,
+            });
+        }
+        issued.extend(self.panel_issued());
+        Ok(issued)
+    }
+
+    /// The panel's certificate as the image issues it from its CA; none
+    /// while the admin's own certificate serves the panel.
+    pub(crate) fn panel_issued(&self) -> Option<crate::imageca::Issued> {
+        self.certificate_files
+            .iter()
+            .find(|file| file.slot == Slot::Panel && !matches!(file.maker, Maker::Admin))
+            .map(|file| crate::imageca::Issued {
+                certificate: file.path.clone(),
+                key: file.path.with_file_name("key.pem"),
+                marker: Some(file.path.with_file_name(".generated")),
+                private: true,
             })
+    }
+
+    /// The key a new VPN server key is made on, graded, while the image's
+    /// server certificate is its own and no new key waits.
+    fn new_server_key(&self, config: &ServerConfig) -> Result<Option<Graded>, String> {
+        let Some(files) = self.server_key_files(config) else {
+            return Ok(None);
+        };
+        if !files.ours()? || files.waiting() {
+            return Ok(None);
+        }
+        let kind = self.authority.kind();
+        Ok(Some(Graded {
+            label: kind.label().to_owned(),
+            standing: pki::KeyKind::from(kind).standing(),
+        }))
+    }
+
+    /// Who of the VPN users with a certificate that signs in at `now` has
+    /// one the CA in the PEM certificate `next_ca` issued, and who does not.
+    fn ca_move(&self, next_ca: &str, now: u64) -> Result<CaMove, String> {
+        let new_ca = kit::key_ids(next_ca)
+            .map_err(|problem| format!("the VPN users' new CA: {problem}"))?
+            .own;
+        let mut signing_in = std::collections::BTreeSet::new();
+        let mut moved = std::collections::BTreeSet::new();
+        for record in self
+            .client_certificates
+            .newest_first()
+            .filter(|record| record.revoked.is_none() && now < record.not_after)
+        {
+            signing_in.insert(record.user.clone());
+            let issuer = kit::key_ids(&record.pem)
+                .map_err(|problem| {
+                    format!("{}'s certificate {}: {problem}", record.user, record.serial)
+                })?
+                .issuer;
+            if new_ca.is_some() && issuer == new_ca {
+                moved.insert(record.user.clone());
+            }
+        }
+        Ok(CaMove {
+            left: signing_in.difference(&moved).cloned().collect(),
+            moved: moved.into_iter().collect(),
+        })
+    }
+
+    /// The image's server certificate and key as `config` names them; none
+    /// on a plain host, whose server certificate is the admin's.
+    fn server_key_files(&self, config: &ServerConfig) -> Option<crate::serverkey::Files> {
+        if self.restart.is_some() {
+            return None;
+        }
+        Some(crate::serverkey::Files::of(
+            config.server_cert()?,
+            config.server_key()?,
+        ))
+    }
+
+    /// Makes a new key for the image's VPN server when `prepare`, else moves
+    /// the server to the key that waits, at an owner's word, and reloads
+    /// ocserv after a switch so it presents the new key.
+    fn change_server_key(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        prepare: bool,
+        accept: bool,
+        now: u64,
+    ) -> Result<Response, String> {
+        let action = match prepare {
+            true => "server.key.prepare",
+            false => "server.key.switch",
+        };
+        let session = match self.operating_session(token, csrf, action, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !matches!(self.role_of(&session)?, Role::Owner) {
+            return Ok(Response::Invalid {
+                message: "only owners can change the VPN server's key".to_owned(),
+            });
+        }
+        let ml_dsa = match prepare {
+            true => self.authority.kind().is_ml_dsa(),
+            false => self.waits_on_ml_dsa(Slot::VpnServerNext)?,
+        };
+        if ml_dsa && !accept {
+            return Ok(Response::Invalid {
+                message: ML_DSA_NOT_ACCEPTED.to_owned(),
+            });
+        }
+        let config = ServerConfig::read(&self.ocserv_config)?;
+        let outcome = match self.server_key_files(&config) {
+            None => Err(
+                "the server certificate is ocserv.conf's own; ask your CA or vendor for a new one"
+                    .to_owned(),
+            ),
+            Some(files) if prepare => match (files.ours()?, files.waiting()) {
+                (false, _) => Err(
+                    "SERVER_CERT names a certificate of your own; ask your CA or vendor for a new \
+                     one"
+                    .to_owned(),
+                ),
+                (true, true) => Err("a new key waits already; switch to it first".to_owned()),
+                (true, false) => {
+                    let kind = self.authority.kind();
+                    files.prepare(kind, now)?;
+                    Ok(format!(
+                        "made a new {} key for the VPN server, which waits beside the server's \
+                         own; kits give both pins",
+                        kind.label()
+                    ))
+                }
+            },
+            Some(files) => match files.waiting() {
+                false => Err("no new key waits for the VPN server".to_owned()),
+                true => {
+                    files.switch()?;
+                    self.control.reload()?;
+                    Ok("moved the VPN server to its new key".to_owned())
+                }
+            },
+        };
+        self.audited(&session, action, outcome, now)
+    }
+
+    /// The key exchange groups ocpanel's TLS offers and ocserv's TLS
+    /// priorities in `config` enable, preferred first; ocserv's, or why
+    /// they could not be listed. GnuTLS lists ocserv's once for each
+    /// priority string.
+    fn exchange_groups(
+        &mut self,
+        config: &ServerConfig,
+    ) -> (Vec<Graded>, Result<Vec<Graded>, String>) {
+        let panel = crate::tls::provider()
+            .kx_groups
+            .iter()
+            .map(|group| pki::group(&format!("{:?}", group.name())))
             .collect();
-        Ok(Response::Certificates { certificates })
+        let priorities = config.tls_priorities();
+        let cached = self
+            .tls_groups
+            .as_ref()
+            .filter(|(listed_for, _groups)| *listed_for == priorities)
+            .map(|(_priorities, groups)| groups.clone());
+        let listed = match cached {
+            Some(groups) => Ok(groups),
+            None => self.control.tls_groups(&priorities).inspect(|groups| {
+                self.tls_groups = Some((priorities.clone(), groups.clone()));
+            }),
+        };
+        let server = listed.map(|groups| groups.iter().map(|name| pki::group(name)).collect());
+        (panel, server)
+    }
+
+    /// The key exchange groups ocpanel's TLS offers and ocserv's TLS
+    /// priorities in `config` enable, preferred first, and the groups the
+    /// connected sessions use.
+    fn key_exchange(&mut self, config: &ServerConfig) -> KeyExchange {
+        let (panel, server) = self.exchange_groups(config);
+        let sessions = self.control.sessions().map(|sessions| {
+            let mut tally: Vec<(Graded, u64)> = Vec::new();
+            for group in sessions
+                .iter()
+                .filter_map(|session| session.tls_group.as_deref())
+                .map(pki::group)
+            {
+                match tally.iter_mut().find(|(known, _count)| *known == group) {
+                    Some((_known, count)) => *count += 1,
+                    None => tally.push((group, 1)),
+                }
+            }
+            tally.sort_by(|(one, one_count), (other, other_count)| {
+                other_count
+                    .cmp(one_count)
+                    .then_with(|| one.label.cmp(&other.label))
+            });
+            tally
+        });
+        KeyExchange {
+            panel,
+            server,
+            sessions,
+        }
     }
 
     /// The client certificates the panel issued, newest first, for a session
@@ -5254,6 +7443,73 @@ impl Service {
                 Vec::new()
             },
         })
+    }
+
+    /// Starts the replacement of the client CA when `replace`, else retires
+    /// the CA a replacement waits for; for an owner, and audited.
+    fn change_client_ca(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        replace: bool,
+        accept: bool,
+        now: u64,
+    ) -> Result<Response, String> {
+        let action = match replace {
+            true => "certificate.ca.replace",
+            false => "certificate.ca.retire",
+        };
+        let session = match self.operating_session(token, csrf, action, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !matches!(self.role_of(&session)?, Role::Owner) {
+            return Ok(Response::Invalid {
+                message: "only owners can replace the CA of VPN users' certificates".to_owned(),
+            });
+        }
+        let ml_dsa = match replace {
+            true => self.authority.kind().is_ml_dsa(),
+            false => self.waits_on_ml_dsa(Slot::ClientCaNext)?,
+        };
+        if ml_dsa && !accept {
+            return Ok(Response::Invalid {
+                message: ML_DSA_NOT_ACCEPTED.to_owned(),
+            });
+        }
+        let changed = match replace {
+            true => {
+                let config = ServerConfig::read(&self.ocserv_config)?;
+                self.authority
+                    .start_replacement(config.last(&["ca-cert"]).map(Path::new))?
+            }
+            false => self.authority.retire()?,
+        };
+        let (outcome, detail, response) = match changed {
+            Ok(()) => (
+                Outcome::Allowed,
+                match replace {
+                    true => "made a new CA for VPN users' certificates, trusted beside the old one",
+                    false => "retired the old CA of VPN users' certificates",
+                }
+                .to_owned(),
+                Response::Done,
+            ),
+            Err(message) => (
+                Outcome::Denied,
+                message.clone(),
+                Response::Invalid { message },
+            ),
+        };
+        self.audit.record(
+            now,
+            &session.admin,
+            &session.from.to_string(),
+            action,
+            outcome,
+            &detail,
+        )?;
+        Ok(response)
     }
 
     /// Issues a client certificate for the VPN user `user`, for an owner or
@@ -5285,15 +7541,17 @@ impl Service {
             IssueHow::KeyFile { cipher } => Signing::KeyFile(*cipher),
             IssueHow::Request { pem } => Signing::Request(pem),
         };
-        self.issue(
-            &session,
+        let issued = self.issue(
+            &session.admin,
+            &session.from.to_string(),
             action,
             "issued",
             user,
             &found.groups,
             signing,
             now,
-        )
+        )?;
+        Ok(issued_response(issued))
     }
 
     /// Issues a new certificate for the user of the certificate `serial`, the
@@ -5337,31 +7595,35 @@ impl Service {
             }
             (Method::Request, _) => Signing::Again(&old.pem),
         };
-        self.issue(
-            &session,
+        let issued = self.issue(
+            &session.admin,
+            &session.from.to_string(),
             action,
             "renewed",
             &old.user,
             &found.groups,
             signing,
             now,
-        )
+        )?;
+        Ok(issued_response(issued))
     }
 
     /// Signs a certificate for `user` in `groups` the way `signing` says,
-    /// records it, and audits it as `action`, with `verb` saying what was
-    /// done. A refused signing request is reported as invalid.
+    /// records it as issued by `by`, and audits it as `action` by `by` from
+    /// `from`, with `verb` saying what was done; inside, why a signing
+    /// request is refused.
     #[allow(clippy::too_many_arguments)]
     fn issue(
         &mut self,
-        session: &Session,
+        by: &str,
+        from: &str,
         action: &str,
         verb: &str,
         user: &str,
         groups: &[String],
         signing: Signing<'_>,
         now: u64,
-    ) -> Result<Response, String> {
+    ) -> Result<Result<IssuedCertificate, String>, String> {
         let subject = Subject { user, groups };
         let days = self.client_cert_days;
         let server = self.kit_server()?.kit(user, groups, None, None);
@@ -5389,7 +7651,7 @@ impl Service {
                     None,
                     "for the key of a signing request",
                 ),
-                Err(message) => return Ok(Response::Invalid { message }),
+                Err(message) => return Ok(Err(message)),
             },
             Signing::Again(pem) => (
                 self.authority.sign_again(&subject, days, pem)?,
@@ -5404,7 +7666,7 @@ impl Service {
             groups: groups.to_vec(),
             method,
             cipher: key_file.as_ref().map(|download| download.cipher),
-            by: session.admin.clone(),
+            by: by.to_owned(),
             issued: now,
             not_after: signed.not_after,
             revoked: None,
@@ -5412,8 +7674,8 @@ impl Service {
         })?;
         self.audit.record(
             now,
-            &session.admin,
-            &session.from.to_string(),
+            by,
+            from,
             action,
             Outcome::Allowed,
             &format!(
@@ -5421,17 +7683,15 @@ impl Service {
                 signed.serial
             ),
         )?;
-        Ok(Response::ClientCertificateIssued {
-            issued: Box::new(IssuedCertificate {
-                user: user.to_owned(),
-                serial: signed.serial,
-                not_after: signed.not_after,
-                url: server.url(),
-                pin: server.pin,
-                certificate: signed.pem,
-                key_file,
-            }),
-        })
+        Ok(Ok(IssuedCertificate {
+            user: user.to_owned(),
+            serial: signed.serial,
+            not_after: signed.not_after,
+            url: server.url(),
+            pins: server.pins(),
+            certificate: signed.pem,
+            key_file,
+        }))
     }
 
     /// Revokes the certificate `serial` and ends its user's VPN sessions, for
@@ -5534,13 +7794,21 @@ impl Service {
         if restart {
             self.record_after_restart()?;
         }
+        Ok(Response::ServerSettings {
+            settings: self.settings_record()?,
+            servers,
+            sign_on_off,
+            restart,
+        })
+    }
+
+    /// The settings the entrypoint recorded at start, each with the value
+    /// the panel stored, a secret's as whether one is; none without a
+    /// record, as when the server runs an operator's own configuration
+    /// file.
+    fn settings_record(&self) -> Result<Option<Vec<Setting>>, String> {
         let Some(state) = server_settings::read_state(&self.settings.state)? else {
-            return Ok(Response::ServerSettings {
-                settings: None,
-                servers,
-                sign_on_off,
-                restart,
-            });
+            return Ok(None);
         };
         let stored = server_settings::read_stored(&self.settings.stored)?;
         let mut settings = Vec::new();
@@ -5565,12 +7833,7 @@ impl Service {
                 running,
             });
         }
-        Ok(Response::ServerSettings {
-            settings: Some(settings),
-            servers,
-            sign_on_off,
-            restart,
-        })
+        Ok(Some(settings))
     }
 
     /// Writes the settings' record again when ocserv started after it was
@@ -5606,7 +7869,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = match (self.admin_of(&session)?.role, self.restart.as_mut()) {
+        let outcome = match (self.role_of(&session)?, self.restart.as_mut()) {
             (Role::Operator | Role::Viewer, _) => Err("only owners can restart ocserv".to_owned()),
             (Role::Owner, None) => Err("ocserv restarts with the container here".to_owned()),
             (Role::Owner, Some(restart)) => restart
@@ -5659,7 +7922,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let outcome = if matches!(self.role_of(&session)?, Role::Owner) {
             self.change_settings(values)?
         } else {
             Err(CHANGE_SETTINGS.to_owned())
@@ -5825,6 +8088,7 @@ impl Service {
         for (owner, secret) in [
             ("RADIUS_SERVER", "RADIUS_SECRET"),
             ("OIDC_ISSUER", "OIDC_CLIENT_SECRET"),
+            ("DDNS_PROVIDER", "DDNS_TOKEN"),
         ] {
             if effective(owner, &stored, &state)?.is_empty() && stored.remove(secret).is_some() {
                 changes.push(format!("removed {secret} with {owner}"));
@@ -5858,13 +8122,33 @@ impl Service {
         if let Some(problem) = onboarding_problem(&stored, &state) {
             return Ok(Err(problem));
         }
+        if let Some(problem) = oidc_key_problem(&stored, &state) {
+            return Ok(Err(problem));
+        }
         if let Some(problem) = ids_problem(&stored, &state) {
             return Ok(Err(problem));
         }
+        if let Some(problem) = self.fips_problem(&stored, &state)? {
+            return Ok(Err(problem));
+        }
+        let ddns_changed = crate::ddns::VARIABLES
+            .iter()
+            .any(|name| before.get(*name) != stored.get(*name));
+        if ddns_changed && let Some(problem) = self.ddns_problem(&stored) {
+            return Ok(Err(problem));
+        }
+        let pull_changed =
+            before.get(crate::googlepull::MINUTES) != stored.get(crate::googlepull::MINUTES);
         server_settings::write_stored(&self.settings.stored, &stored)?;
         let applied = self.apply_settings();
         if applied.is_ok() {
             self.wake_launch();
+            if ddns_changed {
+                self.wake_ddns();
+            }
+            if pull_changed {
+                self.wake_pull();
+            }
         }
         match applied {
             Ok(true) => Ok(Ok((
@@ -5893,8 +8177,9 @@ impl Service {
         if let Some(wake) = &self.launch_wake
             && let Err(error) = wake.send(())
         {
-            eprintln!(
-                "ocpanel helper: the check of what the web process serves with could not be woken: {error}"
+            crate::console::log_warn!(
+                "helper",
+                "the check of what the web process serves with could not be woken: {error}"
             );
         }
     }
@@ -5903,31 +8188,15 @@ impl Service {
     /// every option that changed is one a reload applies; returns whether
     /// ocserv reloaded.
     fn apply_settings(&mut self) -> Result<bool, String> {
-        let next_config = self.ocserv_config.with_extension("conf.next");
-        let next_state = self.settings.state.with_extension("next");
-        self.renderer.render(&next_config, &next_state)?;
-        let running = ServerConfig::read(&self.ocserv_config)?;
-        let next = ServerConfig::read(&next_config)?;
-        let (changed, reloadable) = server_settings::difference(&running, &next);
-        let in_place = self.renderer.in_place();
-        if !reloadable && !in_place {
-            for path in [&next_config, &next_state] {
-                fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            }
-            return Ok(false);
-        }
-        if in_place && !changed.is_empty() {
-            let previous = self.ocserv_config.with_extension("conf.previous");
-            fs::copy(&self.ocserv_config, &previous)
-                .map_err(|error| format!("{}: {error}", previous.display()))?;
-        }
-        fs::rename(&next_config, &self.ocserv_config)
-            .map_err(|error| format!("{}: {error}", self.ocserv_config.display()))?;
-        fs::rename(&next_state, &self.settings.state)
-            .map_err(|error| format!("{}: {error}", self.settings.state.display()))?;
-        if !changed
-            .iter()
-            .any(|option| server_settings::reloads(option))
+        let (changed, installed) = server_settings::rebuild(
+            self.renderer.as_mut(),
+            &self.ocserv_config,
+            &self.settings.state,
+        )?;
+        if !installed
+            || !changed
+                .iter()
+                .any(|option| server_settings::reloads(option))
         {
             return Ok(false);
         }
@@ -6011,7 +8280,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let outcome = if matches!(self.role_of(&session)?, Role::Owner) {
             self.admin_change(&session.admin, change, now)?
         } else {
             Err(MANAGE_ADMINS.to_owned())
@@ -6078,7 +8347,9 @@ impl Service {
                         role_with_article(*role)
                     )));
                 }
-                self.admin_mut(&name)?.role = *role;
+                let entry = self.admin_mut(&name)?;
+                entry.role = *role;
+                entry.role_from = None;
                 self.store.save()?;
                 format!(
                     "changed {name}'s role from {} to {}",
@@ -6087,8 +8358,7 @@ impl Service {
                 )
             }
             AdminChange::ResetPassword { .. } => {
-                let password = Zeroizing::new(secret::one_time_password()?);
-                let hash = self.hasher.hash(&password)?;
+                let (password, hash) = self.one_time_admin_password()?;
                 let entry = self.admin_mut(&name)?;
                 entry.password_hash = hash;
                 entry.must_change_password = true;
@@ -6140,6 +8410,8 @@ impl Service {
                 }
                 self.store.save()?;
                 self.alerts.forget(&name)?;
+                self.want_audit_events();
+                self.api_tokens.remove_admin(&name)?;
                 if self
                     .locations
                     .learning
@@ -6170,8 +8442,7 @@ impl Service {
         if self.store.get(&name).is_some() {
             return Ok(Err(format!("an admin named {name} already exists")));
         }
-        let password = Zeroizing::new(secret::one_time_password()?);
-        let password_hash = self.hasher.hash(&password)?;
+        let (password, password_hash) = self.one_time_admin_password()?;
         self.store.add(Admin {
             name: name.clone(),
             role,
@@ -6186,6 +8457,8 @@ impl Service {
             last_login: None,
             passkeys: Vec::new(),
             passkey_user: None,
+            identities: Vec::new(),
+            role_from: None,
         })?;
         self.store.save()?;
         Ok(Ok((
@@ -6427,6 +8700,14 @@ impl Service {
         let owner = |name: &str| owns(store, name);
         self.alerts
             .raise(now, Topic::Blocks, &text, &|_admin| true, &owner);
+        notify(
+            store,
+            &mut self.notifications,
+            now,
+            Topic::Blocks,
+            &text,
+            &|_admin| true,
+        )?;
         let auto = self.blocklist.auto();
         self.crowdsec.queue(crowdsec::Report {
             network,
@@ -6551,11 +8832,17 @@ impl Service {
                 name,
             });
         }
+        let uncovered = groups
+            .iter()
+            .filter(|group| !self.firewall_policy.applied().allows_group(&group.name))
+            .map(|group| group.name.clone())
+            .collect();
         Ok(Response::Groups {
             groups,
             server,
             readable: directories.groups.is_some(),
             sign_in: self.sign_in_offer()?,
+            uncovered,
         })
     }
 
@@ -6991,7 +9278,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Err(Response::Denied));
         }
-        if matches!(self.admin_of(&session)?.role, Role::Viewer) {
+        if matches!(self.role_of(&session)?, Role::Viewer) {
             self.audit.record(
                 now,
                 &session.admin,
@@ -7020,7 +9307,7 @@ impl Service {
         let Some(session) = self.full_session(token, now) else {
             return Ok(Err(Response::Denied));
         };
-        if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        if matches!(self.role_of(&session)?, Role::Owner) {
             return Ok(Ok(session));
         }
         self.audit.record(
@@ -7034,6 +9321,77 @@ impl Service {
         Ok(Err(Response::Invalid {
             message: refusal.to_owned(),
         }))
+    }
+
+    /// The session behind a change only owners make, for `token` with its
+    /// CSRF token `csrf` and full access; otherwise the reply that refuses
+    /// the change, with `refusal` audited as `action` for an admin who is not
+    /// an owner.
+    fn owner_change(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        action: &str,
+        refusal: &str,
+        now: u64,
+    ) -> Result<Result<Session, Response>, String> {
+        let session = match self.checked_session(token, csrf, action, now)? {
+            Ok(session) => session,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if !matches!(session.scope, Scope::Full) {
+            return Ok(Err(Response::Denied));
+        }
+        if matches!(self.role_of(&session)?, Role::Owner) {
+            return Ok(Ok(session));
+        }
+        self.audit.record(
+            now,
+            &session.admin,
+            &session.from.to_string(),
+            action,
+            Outcome::Denied,
+            refusal,
+        )?;
+        Ok(Err(Response::Invalid {
+            message: refusal.to_owned(),
+        }))
+    }
+
+    /// Records what an owner's change as `action` came to: done, with its
+    /// detail audited, or refused with the message.
+    fn change_outcome(
+        &mut self,
+        session: &Session,
+        action: &str,
+        outcome: Result<String, String>,
+        now: u64,
+    ) -> Result<Response, String> {
+        let from = session.from.to_string();
+        match outcome {
+            Ok(detail) => {
+                self.audit.record(
+                    now,
+                    &session.admin,
+                    &from,
+                    action,
+                    Outcome::Allowed,
+                    &detail,
+                )?;
+                Ok(Response::Done)
+            }
+            Err(message) => {
+                self.audit.record(
+                    now,
+                    &session.admin,
+                    &from,
+                    action,
+                    Outcome::Denied,
+                    &message,
+                )?;
+                Ok(Response::Invalid { message })
+            }
+        }
     }
 
     /// The live session for `token` when `csrf` is its CSRF token; otherwise
@@ -7071,11 +9429,30 @@ impl Service {
         })
     }
 
+    /// The role `session` acts with: the one an API request's token
+    /// resolved to, or else its admin's role as the store has it now.
+    fn role_of(&self, session: &Session) -> Result<Role, String> {
+        match session.api {
+            true => Ok(session.role),
+            false => Ok(self.admin_of(session)?.role),
+        }
+    }
+
     fn admin_mut(&mut self, name: &str) -> Result<&mut Admin, String> {
         self.store
             .get_mut(name)
             .ok_or_else(|| format!("the admin '{name}' does not exist"))
     }
+}
+
+/// What a change to one VPN user came to.
+enum UserChanged {
+    /// It was made, with the onboarding kit it gives, if any.
+    Made(Option<Box<kit::Kit>>),
+    /// Nothing needed changing.
+    Unchanged,
+    /// It was refused, and why.
+    Refused(String),
 }
 
 /// An audit detail, with "and ended their sessions" added when `ended`.
@@ -7203,7 +9580,7 @@ fn group_names(
 
 /// Why the plain metrics port the settings would leave stops the next start,
 /// as the panel's start refuses it: a port without networks, networks
-/// without a port, networks that hold every address, or a port one of
+/// without a port, networks that contain every address, or a port one of
 /// `ports` already uses; none when it is fine.
 fn metrics_problem(
     stored: &BTreeMap<String, String>,
@@ -7263,7 +9640,16 @@ fn ids_problem(stored: &BTreeMap<String, String>, state: &[StateLine]) -> Option
 /// Why the onboarding settings would leave a setup link's lifetime outside
 /// its range; none when it is in range.
 fn onboarding_problem(stored: &BTreeMap<String, String>, state: &[StateLine]) -> Option<String> {
-    crate::onboarding::link_hours(&|name| effective(name, stored, state).map(Some)).err()
+    let get = |name: &str| effective(name, stored, state).map(Some);
+    crate::onboarding::link_hours(&get)
+        .err()
+        .or_else(|| crate::googlepull::minutes(&get).err())
+}
+
+/// Why the single sign-on settings would leave the signing key's interval
+/// outside its range; none when it is in range.
+fn oidc_key_problem(stored: &BTreeMap<String, String>, state: &[StateLine]) -> Option<String> {
+    crate::oidckeys::rotation_days(&|name| effective(name, stored, state).map(Some)).err()
 }
 
 /// Why the sign-in settings `stored` contains would stop the next start, or
@@ -7335,8 +9721,19 @@ fn effective(
     }
 }
 
-/// A client certificate as the Certificates page lists it, without the
-/// certificate itself.
+/// A client certificate as the Keys and certificates page lists it, with
+/// its key graded and without the certificate itself.
+/// The panel's reply to an issue or a renewal: the certificate, or why its
+/// signing request was refused.
+fn issued_response(issued: Result<IssuedCertificate, String>) -> Response {
+    match issued {
+        Ok(issued) => Response::ClientCertificateIssued {
+            issued: Box::new(issued),
+        },
+        Err(message) => Response::Invalid { message },
+    }
+}
+
 fn certificate_summary(issued: &Issued) -> ClientCertificate {
     ClientCertificate {
         serial: issued.serial.clone(),
@@ -7347,6 +9744,7 @@ fn certificate_summary(issued: &Issued) -> ClientCertificate {
         issued: issued.issued,
         not_after: issued.not_after,
         revoked: issued.revoked.clone(),
+        key: kit::certificate_facts(&issued.pem).map(|facts| facts.key),
     }
 }
 
@@ -7364,6 +9762,8 @@ fn summary(admin: &Admin, now: u64, vacation_until: Option<u64>) -> AdminSummary
         locked_until: admin.locked_until.filter(|until| now < *until),
         created: admin.created,
         last_login: admin.last_login,
+        identities: admin.identities.clone(),
+        role_from: admin.role_from.clone(),
     }
 }
 
@@ -7511,6 +9911,33 @@ fn owns(store: &Store, name: &str) -> bool {
         .is_some_and(|admin| matches!(admin.role, Role::Owner))
 }
 
+/// Adds `text` about `topic` to `notifications` at `now` for each admin in
+/// `store` that `reaches` lets hear of it, whatever topics they chose for
+/// their alert channels.
+fn notify(
+    store: &Store,
+    notifications: &mut Notifications,
+    now: u64,
+    topic: Topic,
+    text: &str,
+    reaches: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    let admins = store
+        .list()
+        .iter()
+        .map(|admin| admin.name.clone())
+        .filter(|name| reaches(name))
+        .collect();
+    notifications.add(
+        now,
+        notifications::What::Alert {
+            topic,
+            text: text.to_owned(),
+        },
+        admins,
+    )
+}
+
 /// The groups of the VPN user `name`: those the password file gives them,
 /// or for a user it does not list, as RADIUS and single sign-on users are,
 /// the groups their `sessions` signed in to.
@@ -7563,23 +9990,14 @@ fn vpn_session_at(sessions: &[VpnSession], address: IpAddr) -> Result<Option<u64
     Ok(None)
 }
 
-/// The password a change to a VPN user sets.
+/// The password a change to a VPN user sets, with its hash.
 enum Chosen {
-    Password(Zeroizing<String>),
+    Password {
+        password: Zeroizing<String>,
+        hash: String,
+    },
     /// The typed password cannot be used, for this reason.
     Refused(String),
-}
-
-/// The typed password, when it can be used and has at least `min`
-/// characters, or a generated one when none was typed.
-fn chosen_password(typed: Option<&str>, min: usize) -> Result<Chosen, String> {
-    Ok(match typed {
-        Some(password) => match vpnusers::check_password(password, min) {
-            Ok(()) => Chosen::Password(Zeroizing::new(password.to_owned())),
-            Err(message) => Chosen::Refused(message),
-        },
-        None => Chosen::Password(Zeroizing::new(passphrase::generate()?)),
-    })
 }
 
 /// Checks a new admin password: at least `min` and at most
@@ -7651,6 +10069,8 @@ pub fn bootstrap(
         last_login: None,
         passkeys: Vec::new(),
         passkey_user: None,
+        identities: Vec::new(),
+        role_from: None,
     };
     store.add(admin)?;
     store.save()?;
@@ -7702,6 +10122,8 @@ mod tests {
     use crate::occtl::{Fake, Status};
     use crate::overrides::{Form as OverridesForm, Owner};
     use crate::passkey::tests::Browser;
+    use crate::pki::Standing;
+    use crate::protocol::ShownToken;
     use crate::testdir::TestDir;
     use crate::vpnusers::FakeUsers;
 
@@ -7723,6 +10145,10 @@ mod tests {
         static MAILED: std::cell::RefCell<Vec<Mailed>> = const {
             std::cell::RefCell::new(Vec::new())
         };
+        /// The files attached to each of those emails, by name and bytes.
+        static ATTACHED: std::cell::RefCell<Vec<Vec<(String, String)>>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
     }
 
     /// The fixture's stand-in for sending an email, which keeps it for the
@@ -7732,12 +10158,26 @@ mod tests {
         address: &str,
         subject: &str,
         text: &str,
+        attached: &[crate::alert_send::Attached],
         _hello: &crate::config::Host,
     ) -> Result<(), String> {
         MAILED.with(|mailed| {
             mailed
                 .borrow_mut()
                 .push((address.to_owned(), subject.to_owned(), text.to_owned()));
+        });
+        ATTACHED.with(|kept| {
+            kept.borrow_mut().push(
+                attached
+                    .iter()
+                    .map(|file| {
+                        (
+                            file.name.clone(),
+                            String::from_utf8_lossy(&file.bytes).into_owned(),
+                        )
+                    })
+                    .collect(),
+            );
         });
         Ok(())
     }
@@ -7748,6 +10188,7 @@ mod tests {
         _address: &str,
         _subject: &str,
         _text: &str,
+        _attached: &[crate::alert_send::Attached],
         _hello: &crate::config::Host,
     ) -> Result<(), String> {
         Err("the mail server refused the message".to_owned())
@@ -7755,7 +10196,19 @@ mod tests {
 
     /// Takes the emails the stand-in sent on this thread.
     fn mailed() -> Vec<Mailed> {
+        ATTACHED.with(std::cell::RefCell::take);
         MAILED.with(std::cell::RefCell::take)
+    }
+
+    /// Takes the emails the stand-in sent on this thread, each with the
+    /// files attached to it.
+    fn mailed_with_files() -> Vec<(Mailed, Vec<(String, String)>)> {
+        let files = ATTACHED.with(std::cell::RefCell::take);
+        MAILED
+            .with(std::cell::RefCell::take)
+            .into_iter()
+            .zip(files)
+            .collect()
     }
 
     /// Writes the configuration ocserv runs with into `dir`, with a
@@ -7816,6 +10269,8 @@ mod tests {
                 last_login: None,
                 passkeys: Vec::new(),
                 passkey_user: None,
+                identities: Vec::new(),
+                role_from: None,
             };
             edit(&mut admin);
             store.add(admin).unwrap();
@@ -7887,11 +10342,21 @@ mod tests {
                     restart: None,
                     launch_wake: None,
                     certificate_files: vec![
-                        (
-                            "Certificate authority".to_owned(),
-                            dir.path().join("server-cert.pem"),
-                        ),
-                        ("Admin panel".to_owned(), dir.path().join("missing.pem")),
+                        CertificateFile {
+                            slot: Slot::ImageCa,
+                            path: dir.path().join("server-cert.pem"),
+                            maker: Maker::Ours,
+                        },
+                        CertificateFile {
+                            slot: Slot::Panel,
+                            path: dir.path().join("missing.pem"),
+                            maker: Maker::Ours,
+                        },
+                        CertificateFile {
+                            slot: Slot::ClientCa,
+                            path: dir.path().join("client-ca.pem"),
+                            maker: Maker::Ours,
+                        },
                     ],
                     client_certificates: Records::open(
                         &dir.path().join("client-certificates.json"),
@@ -7961,7 +10426,7 @@ mod tests {
                     ),
                     locations: Locations {
                         environment: location::Environment::default(),
-                        stored: dir.path().join("location-checks.json"),
+                        stored: locations_stored_off(dir.path()),
                         atlas: Some(test_atlas()),
                         learning: location::Learning::open(&dir.path().join("locations.json"))
                             .unwrap(),
@@ -7977,6 +10442,17 @@ mod tests {
                     read_drops: || Counter::Read {
                         packets: 5,
                         bytes: 300,
+                    },
+                    join_matrix: |_server, room, _token, now| match room {
+                        "#denied:example.org" => Err(
+                            "the homeserver replied with status 403: You are not invited to this \
+                             room."
+                                .to_owned(),
+                        ),
+                        "#moving:example.org" if now >= MOMENT + 60 => {
+                            Ok("!Moved42:example.org".to_owned())
+                        }
+                        _room => Ok("!Kq2Vx9:example.org".to_owned()),
                     },
                     read_neighbors: || {
                         Ok(vec![Neighbor {
@@ -8020,6 +10496,64 @@ mod tests {
                         events_page: "https://vpn.example.com:8443/events?kind=intrusion"
                             .to_owned(),
                     },
+                    web_apps: WebApps::open(&dir.path().join(crate::webapps::FILE)).unwrap(),
+                    ssh_hosts: SshHosts::open(&dir.path().join(crate::sshhosts::FILE)).unwrap(),
+                    known_hosts: KnownHosts::open(&dir.path().join(crate::sshhosts::KNOWN_FILE))
+                        .unwrap(),
+                    vnc_desktops: VncDesktops::open(&dir.path().join(crate::vncdesktops::FILE))
+                        .unwrap(),
+                    desktop_keys: DesktopKeys::open(
+                        &dir.path().join(crate::vncdesktops::KNOWN_FILE),
+                    )
+                    .unwrap(),
+                    rdp_desktops: RdpDesktops::open(&dir.path().join(crate::rdpdesktops::FILE))
+                        .unwrap(),
+                    desktop_certificates: DesktopCertificates::open(
+                        &dir.path().join(crate::rdpdesktops::KNOWN_FILE),
+                    )
+                    .unwrap(),
+                    app_images: crate::applook::Images::new(dir.path()),
+                    oidc_keys: SigningKeys::open(&dir.path().join(crate::oidckeys::FILE)).unwrap(),
+                    oidc_clients: OidcClients::open(&dir.path().join(crate::oidcclients::FILE))
+                        .unwrap(),
+                    oidc_subjects: Subjects::open(&dir.path().join(crate::oidcsubjects::FILE))
+                        .unwrap(),
+                    notifications: Notifications::open(
+                        &dir.path().join(notifications::FILE),
+                        &dir.path().join(notifications::MARKS_FILE),
+                        MOMENT,
+                    )
+                    .unwrap(),
+                    admin_views: crate::adminviews::AdminViews::open(
+                        &dir.path().join(crate::adminviews::FILE),
+                    )
+                    .unwrap(),
+                    identity_providers: crate::identities::Providers::open(
+                        &dir.path().join(crate::identities::FILE),
+                    )
+                    .unwrap(),
+                    panel_origin: "https://vpn.example.com:8443".to_owned(),
+                    panel_public_url: None,
+                    panel_host: "vpn.example.com".to_owned(),
+                    ddns: crate::ddns::Updater {
+                        environment: BTreeMap::new(),
+                        wake: None,
+                        last: None,
+                    },
+                    scim: crate::scimdirs::Directories::open(
+                        &dir.path().join(crate::scimdirs::FILE),
+                    )
+                    .unwrap(),
+                    pull_wake: None,
+                    log_destinations: crate::siemdests::Destinations::open(
+                        &dir.path().join(crate::siemdests::FILE),
+                    )
+                    .unwrap(),
+                    stream_wake: None,
+                    api_tokens: crate::apitokens::Tokens::open(
+                        &dir.path().join(crate::apitokens::FILE),
+                    )
+                    .unwrap(),
                 },
             );
             Fixture {
@@ -8031,12 +10565,12 @@ mod tests {
 
         /// The networks the fake firewall drops.
         fn dropped(&self) -> Vec<String> {
-            self.firewall.blocked.lock().unwrap().clone()
+            self.firewall.blocked.claim().unwrap().clone()
         }
 
         /// The site-to-site plan the fake firewall loaded last.
         fn site_plan(&self) -> Option<Plan> {
-            self.firewall.sites.lock().unwrap().clone()
+            self.firewall.sites.claim().unwrap().clone()
         }
 
         /// Makes the configuration ocserv runs with ask every user for a
@@ -8078,6 +10612,452 @@ mod tests {
                 ..
             } => (session, csrf, scope),
             other => panic!("expected a sign-in, got {other:?}"),
+        }
+    }
+
+    /// Answers `request` the way the helper's connections do: its slow part
+    /// between a begin and a finish, and its password work between two
+    /// answers, done here, with `between` run on the service after the first
+    /// round of that work. The reply, and how many rounds of password work
+    /// it took.
+    fn answer_as_helper(
+        fixture: &mut Fixture,
+        request: Request,
+        now: u64,
+        between: impl FnOnce(&mut Service),
+    ) -> (Response, usize) {
+        let mut between = Some(between);
+        let mut rounds = 0;
+        let mut step = fixture.service.begin(request, Prepared::default(), now);
+        loop {
+            let next = match step {
+                slow::Step::Ready(response) => return (response, rounds),
+                slow::Step::Slow(work) => {
+                    slow::Next::Finish(Box::new(work.run()), Prepared::default())
+                }
+                slow::Step::Prepare(preparing) => {
+                    rounds += 1;
+                    let next = preparing.prepare_here();
+                    if let Some(between) = between.take() {
+                        between(&mut fixture.service);
+                    }
+                    next
+                }
+            };
+            step = match next {
+                slow::Next::Begin(request, prepared) => {
+                    fixture.service.begin(*request, prepared, now)
+                }
+                slow::Next::Finish(done, prepared) => fixture.service.finish(*done, prepared, now),
+            };
+        }
+    }
+
+    /// Signs `name` in at the panel from the LAN as the helper does.
+    fn login_released(
+        fixture: &mut Fixture,
+        name: &str,
+        password: &str,
+        now: u64,
+        between: impl FnOnce(&mut Service),
+    ) -> (Response, usize) {
+        let request = Request::Login {
+            name: name.to_owned(),
+            password: password.to_owned(),
+            from: LAN.to_owned(),
+        };
+        answer_as_helper(fixture, request, now, between)
+    }
+
+    /// Signs `name` in to the portal from the VPN as the helper does.
+    fn portal_login_released(
+        fixture: &mut Fixture,
+        name: &str,
+        password: &str,
+        between: impl FnOnce(&mut Service),
+    ) -> (PortalResponse, usize) {
+        let request = PortalRequest::Login {
+            name: name.to_owned(),
+            password: password.to_owned(),
+            code: None,
+            from: VPN.to_owned(),
+        };
+        match answer_as_helper(fixture, Request::Portal { request }, MOMENT, between) {
+            (Response::Portal { response }, rounds) => (response, rounds),
+            (other, _rounds) => panic!("expected a portal reply, got {other:?}"),
+        }
+    }
+
+    /// Sets `name`'s VPN password in the password file, hashed here.
+    fn set_vpn_password(service: &mut Service, name: &str, groups: &[String], password: &str) {
+        let hash = vpnusers::hash_password(password, service.users.hash_rounds()).unwrap();
+        service
+            .users
+            .set_password_hash(name, groups, &hash)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_password_checked_released_signs_in_as_one_checked_held() {
+        let mut released = Fixture::new(|_admin| {});
+        let (response, checks) = login_released(&mut released, "alex", PASSWORD, 10, |_service| {});
+        let (_session, _csrf, scope) = signed_in(response);
+        assert_eq!((scope, checks), (Scope::Full, 1));
+        let mut held = Fixture::new(|_admin| {});
+        let (_session, _csrf, scope) = signed_in(held.login("alex", PASSWORD, LAN, 10));
+        assert_eq!(scope, Scope::Full);
+        let (wrong, checks) =
+            login_released(&mut released, "alex", "not the password", 11, |_service| {});
+        assert_eq!((wrong, checks), (Response::Denied, 1));
+    }
+
+    #[test]
+    fn a_name_no_admin_has_is_checked_against_the_decoy() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (response, checks) = login_released(&mut fixture, "robin", PASSWORD, 10, |_service| {});
+        assert_eq!((response, checks), (Response::Denied, 1));
+        assert!(fixture.audit().contains("no admin of that name"));
+    }
+
+    #[test]
+    fn a_password_changed_during_its_check_is_checked_again() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (response, checks) = login_released(&mut fixture, "alex", PASSWORD, 10, |service| {
+            let changed = service.hasher.hash("a new password").unwrap();
+            service.admin_mut("alex").unwrap().password_hash = changed;
+        });
+        assert_eq!((response, checks), (Response::Denied, 2));
+    }
+
+    #[test]
+    fn a_lock_taken_during_the_check_is_the_answer() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (response, checks) = login_released(&mut fixture, "alex", PASSWORD, 10, |service| {
+            service.admin_mut("alex").unwrap().locked_until = Some(100);
+        });
+        assert_eq!(
+            (response, checks),
+            (Response::Locked { retry_after: 90 }, 1)
+        );
+    }
+
+    #[test]
+    fn a_portal_password_checked_released_answers_as_one_checked_held() {
+        let mut released = Fixture::new(|_admin| {});
+        let (response, checks) =
+            portal_login_released(&mut released, "sam", "sam-password", |_service| {});
+        let PortalResponse::SignedIn { user, scope, .. } = response else {
+            panic!("sam was not signed in");
+        };
+        assert_eq!(
+            (user.as_str(), scope, checks),
+            ("sam", PortalScope::Full, 1)
+        );
+        let mut held = Fixture::new(|_admin| {});
+        for (name, password) in [
+            ("sam", "wrong"),
+            ("riley", "riley-password"),
+            ("nobody", "x"),
+        ] {
+            let answer = portal_login(&mut held, name, password, None, VPN);
+            assert_eq!(
+                portal_login_released(&mut released, name, password, |_service| {}),
+                (answer, 1),
+                "{name}"
+            );
+        }
+        let audit = released.audit();
+        for detail in [
+            "wrong password",
+            "the VPN user is locked",
+            "no VPN user of that name",
+        ] {
+            assert!(audit.contains(detail), "{detail}: {audit}");
+        }
+    }
+
+    #[test]
+    fn a_portal_password_changed_during_its_check_is_checked_again() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (response, checks) =
+            portal_login_released(&mut fixture, "sam", "sam-password", |service| {
+                let staff = ["staff".to_owned()];
+                set_vpn_password(service, "sam", &staff, "a new password");
+            });
+        assert_eq!((response, checks), (PortalResponse::Denied, 2));
+    }
+
+    #[test]
+    fn a_vpn_user_locked_during_their_portal_check_is_refused() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (response, checks) =
+            portal_login_released(&mut fixture, "sam", "sam-password", |service| {
+                service.users.lock("sam").unwrap();
+            });
+        assert_eq!((response, checks), (PortalResponse::Denied, 2));
+        assert!(fixture.audit().contains("the VPN user is locked"));
+    }
+
+    #[test]
+    fn a_portal_lockout_taken_during_the_check_is_the_answer() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (response, checks) =
+            portal_login_released(&mut fixture, "sam", "sam-password", |service| {
+                assert!((0..64).any(|_try| service.portal_lockout.failure("sam", MOMENT)));
+            });
+        assert!(
+            matches!(response, PortalResponse::Locked { .. }),
+            "{response:?}"
+        );
+        assert_eq!(checks, 1);
+    }
+
+    #[test]
+    fn a_password_change_checks_then_hashes_with_the_service_released() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, 10));
+        let change = Request::ChangePassword {
+            session,
+            csrf,
+            current: PASSWORD.to_owned(),
+            new: "an entirely new passphrase".to_owned(),
+        };
+        let (response, rounds) = answer_as_helper(&mut fixture, change, 11, |_service| {});
+        assert_eq!((response, rounds), (Response::Done, 2));
+        let stored = fixture.stored().password_hash;
+        assert!(crate::password::verify("an entirely new passphrase", &stored).unwrap());
+    }
+
+    #[test]
+    fn an_answer_that_lacks_a_hash_changes_nothing_before_it_is_made() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, 10));
+        let add = Request::ChangeAdmin {
+            session,
+            csrf,
+            change: AdminChange::Add {
+                name: "casey".to_owned(),
+                role: Role::Operator,
+            },
+        };
+        let audit = fixture.audit();
+        let lacking = fixture.service.begin(add.clone(), Prepared::default(), 11);
+        assert!(matches!(lacking, slow::Step::Prepare(_preparing)));
+        assert_eq!(fixture.audit(), audit);
+        assert!(fixture.service.store.get("casey").is_none());
+        let (response, rounds) = answer_as_helper(&mut fixture, add, 11, |_service| {});
+        let Response::AdminChanged {
+            one_time_password: Some(password),
+        } = response
+        else {
+            panic!("casey was not added with a one-time password");
+        };
+        assert_eq!(rounds, 1);
+        let casey = fixture.service.store.get("casey").cloned().unwrap();
+        assert!(crate::password::verify(&password.0, &casey.password_hash).unwrap());
+    }
+
+    #[test]
+    fn a_generated_vpn_password_is_made_and_hashed_with_the_service_released() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, 10));
+        let add = Request::ChangeVpnUser {
+            session,
+            csrf,
+            change: UserChange::Add {
+                name: "casey".to_owned(),
+                groups: String::new(),
+                password: None,
+                email: String::new(),
+            },
+        };
+        let (response, rounds) = answer_as_helper(&mut fixture, add, 11, |_service| {});
+        let password = kit_of(response).password.unwrap();
+        assert_eq!(rounds, 1);
+        let lookup = fixture.service.users.look_up_password("casey").unwrap();
+        assert_eq!(lookup.check(&password), PasswordCheck::Accepted);
+    }
+
+    #[test]
+    fn a_portal_password_change_checks_then_hashes_with_the_service_released() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let PortalResponse::SignedIn { session, csrf, .. } =
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        let request = PortalRequest::ChangePassword {
+            session,
+            csrf,
+            current: "sam-password".to_owned(),
+            new: "sam's new long password".to_owned(),
+        };
+        let (response, rounds) = answer_as_helper(
+            &mut fixture,
+            Request::Portal { request },
+            MOMENT,
+            |_service| {},
+        );
+        let done = Response::Portal {
+            response: PortalResponse::Done,
+        };
+        assert_eq!((response, rounds), (done, 2));
+        let lookup = fixture.service.users.look_up_password("sam").unwrap();
+        assert_eq!(
+            lookup.check("sam's new long password"),
+            PasswordCheck::Accepted
+        );
+    }
+
+    #[test]
+    fn the_views_follow_sessions_events_notifications_and_history() {
+        use crate::views::{Found, PublishedEvent, Reader, Writer};
+        let mut fixture = Fixture::new(|_admin| {});
+        let dir = crate::testdir::TestDir::new();
+        let capacity = fixture.service.history_capacity();
+        fixture
+            .service
+            .publish_into(Writer::reset(dir.path(), capacity).unwrap());
+        let reader = Reader::open(dir.path(), capacity).unwrap();
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, 10));
+        fixture.service.publish();
+        let digest = crate::secret::digest(&session);
+        let Found::Live(slot) = reader.session(&digest).unwrap() else {
+            panic!("the session was not published");
+        };
+        assert_eq!(
+            (slot.name().unwrap(), slot.dashboard, slot.last_seen),
+            ("alex", true, 10)
+        );
+        let logout = Request::Logout {
+            session: session.clone(),
+            csrf,
+        };
+        assert_eq!(fixture.service.handle(logout, 11), Response::Done);
+        fixture.service.publish();
+        assert_eq!(reader.session(&digest).unwrap(), Found::Gone);
+
+        let failed = Event {
+            time: 12,
+            what: What::SignInFailed {
+                user: "sam".to_owned(),
+                from: Some("203.0.113.9".to_owned()),
+            },
+        };
+        fixture.service.events.add(failed, None);
+        fixture.service.publish();
+        let published = reader.events_after(Some(0)).unwrap().unwrap();
+        let event: PublishedEvent = serde_json::from_slice(&published[0]).unwrap();
+        assert_eq!(event.local, BTreeSet::from(["sam".to_owned()]));
+        assert!(event.muted.is_empty());
+
+        let alert = crate::notifications::What::Alert {
+            topic: Topic::SignIns,
+            text: "a sign-in was refused".to_owned(),
+        };
+        let now = crate::clock::now().unwrap();
+        fixture
+            .service
+            .notifications
+            .add(now, alert, BTreeSet::from(["alex".to_owned()]))
+            .unwrap();
+        fixture.service.publish();
+        let Found::Live(marks) = reader.admin("alex").unwrap() else {
+            panic!("alex's marks were not published");
+        };
+        assert_eq!((marks.unread, marks.seen), (1, 0));
+        let listed = reader.notifications_after(Some(0)).unwrap().unwrap();
+        assert_eq!(listed.len(), 1);
+    }
+
+    /// Four page clients each ask for their session every 2 ms for 4 s,
+    /// through `respond` as the helper's connections do, while 0, 1 and 4
+    /// clients sign in back to back with the default Argon2id settings;
+    /// prints the pages' latency and the sign-ins a second.
+    #[test]
+    #[ignore = "a timing run, started on its own"]
+    fn timing_pages_while_signing_in() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        let hasher = Hasher::new(
+            crate::config::MIN_ARGON2_MEMORY_KIB,
+            crate::config::MIN_ARGON2_PASSES,
+        )
+        .unwrap();
+        for signers in [0usize, 1, 4] {
+            let hash = hasher.hash(PASSWORD).unwrap();
+            let mut fixture = Fixture::new(|admin| admin.password_hash = hash.clone());
+            let now = crate::clock::now().unwrap();
+            let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, now));
+            let Fixture {
+                dir: _dir,
+                service,
+                firewall: _firewall,
+            } = fixture;
+            let shared = Arc::new(crate::exclusive::Exclusive::new(service));
+            let slots = Arc::new(crate::check_slots::CheckSlots::new().unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let signed = Arc::new(AtomicU64::new(0));
+            let signing: Vec<_> = (0..signers)
+                .map(|_signer| {
+                    let (shared, slots, stop, signed) = (
+                        Arc::clone(&shared),
+                        Arc::clone(&slots),
+                        Arc::clone(&stop),
+                        Arc::clone(&signed),
+                    );
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let login = Request::Login {
+                                name: "alex".to_owned(),
+                                password: PASSWORD.to_owned(),
+                                from: LAN.to_owned(),
+                            };
+                            respond(&shared, &slots, login);
+                            signed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            let pages: Vec<_> = (0..4)
+                .map(|_page| {
+                    let (shared, slots, stop) =
+                        (Arc::clone(&shared), Arc::clone(&slots), Arc::clone(&stop));
+                    let session = session.clone();
+                    std::thread::spawn(move || {
+                        let mut samples = Vec::new();
+                        while !stop.load(Ordering::Relaxed) {
+                            let started = Instant::now();
+                            let whoami = Request::Whoami {
+                                session: session.clone(),
+                            };
+                            respond(&shared, &slots, whoami);
+                            samples.push(started.elapsed());
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        samples
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_secs(4));
+            stop.store(true, Ordering::Relaxed);
+            let mut samples: Vec<Duration> = pages
+                .into_iter()
+                .flat_map(|page| page.join().unwrap())
+                .collect();
+            for signer in signing {
+                signer.join().unwrap();
+            }
+            samples.sort();
+            let at = |share: usize| samples[(samples.len() - 1) * share / 100];
+            println!(
+                "pages with {signers} signing in: p50 {:?} p99 {:?} over {} pages; sign-ins {:.1}/s",
+                at(50),
+                at(99),
+                samples.len(),
+                signed.load(Ordering::Relaxed) as f64 / 4.0
+            );
         }
     }
 
@@ -8875,6 +11855,383 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_makes_a_new_server_key_and_switches_the_server_to_it() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let dir = fixture.dir.path().to_owned();
+        crate::serverkey::tests::image(&dir);
+        let config = fixture.service.ocserv_config.clone();
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "server-key = {}\n",
+            dir.join("server-key.pem").display()
+        ));
+        fs::write(&config, text).unwrap();
+        let prepare = Request::PrepareServerKey {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            accept: false,
+        };
+        let switch = Request::SwitchServerKey {
+            session,
+            csrf,
+            accept: false,
+        };
+        let early = fixture.service.handle(switch.clone(), MOMENT);
+        let refused =
+            matches!(&early, Response::Invalid { message } if message.contains("no new key waits"));
+        assert!(refused, "{early:?}");
+        assert_eq!(
+            fixture.service.handle(prepare.clone(), MOMENT),
+            Response::Done
+        );
+        let next = fs::read_to_string(dir.join("server-cert-next.pem")).unwrap();
+        let again = fixture.service.handle(prepare, MOMENT);
+        let waits =
+            matches!(&again, Response::Invalid { message } if message.contains("waits already"));
+        assert!(waits, "{again:?}");
+        assert_eq!(fixture.service.handle(switch, MOMENT), Response::Done);
+        assert_eq!(
+            fs::read_to_string(dir.join("server-cert.pem")).unwrap(),
+            next
+        );
+        assert!(!dir.join("server-cert-next.pem").exists());
+        let audit = fixture.audit();
+        for action in ["server.key.prepare", "server.key.switch"] {
+            assert!(audit.contains(action), "{action}: {audit}");
+        }
+    }
+
+    /// A fixture whose server runs in the image with a CA of its own, and an
+    /// owner signed in to it: the fixture, the session, its csrf and the
+    /// image's directory.
+    fn image_ca_fixture() -> (Fixture, String, String, std::path::PathBuf) {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let dir = fixture.dir.path().to_owned();
+        crate::serverkey::tests::image(&dir);
+        let config = fixture.service.ocserv_config.clone();
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "server-key = {}\n",
+            dir.join("server-key.pem").display()
+        ));
+        fs::write(&config, text).unwrap();
+        for file in &mut fixture.service.certificate_files {
+            if file.slot == Slot::ImageCa {
+                file.path = dir.join("ca.pem");
+            }
+        }
+        fixture.service.certificate_files.push(CertificateFile {
+            slot: Slot::ImageCaNext,
+            path: dir.join("ca-next.pem"),
+            maker: Maker::Ours,
+        });
+        (fixture, session, csrf, dir)
+    }
+
+    #[test]
+    fn an_owner_replaces_the_image_s_ca_then_retires_the_old_one() {
+        let (mut fixture, session, csrf, dir) = image_ca_fixture();
+        let replace = Request::ReplaceImageCa {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            kind: None,
+            accept: false,
+        };
+        assert_eq!(
+            fixture.service.handle(replace.clone(), MOMENT),
+            Response::Done
+        );
+        let again = fixture.service.handle(replace, MOMENT);
+        let waits =
+            matches!(&again, Response::Invalid { message } if message.contains("waits already"));
+        assert!(waits, "{again:?}");
+        let Response::Certificates {
+            certificates,
+            new_image_ca_kinds,
+            ..
+        } = fixture.service.handle(
+            Request::Certificates {
+                session: session.clone(),
+            },
+            MOMENT,
+        )
+        else {
+            panic!("expected the certificates");
+        };
+        assert!(new_image_ca_kinds.is_empty(), "a replacement waits");
+        let next = certificates
+            .iter()
+            .find(|entry| entry.slot == Slot::ImageCaNext)
+            .unwrap();
+        assert_eq!(
+            next.download.as_ref().map(|file| file.name.as_str()),
+            Some(crate::imageca::NEXT_FILE)
+        );
+        assert_eq!(next.facts.as_ref().unwrap().key.label, "P-384");
+        let add = UserChange::Add {
+            name: "jo".to_owned(),
+            groups: String::new(),
+            password: Some("jo-first-password".to_owned()),
+            email: String::new(),
+        };
+        let kit = kit_of(change_user(&mut fixture, &session, &csrf, add));
+        let names: Vec<&str> = kit
+            .authorities
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(names, [crate::imageca::FILE, crate::imageca::NEXT_FILE]);
+        let left = |fixture: &mut Fixture, session: &str| match fixture.service.handle(
+            Request::Certificates {
+                session: session.to_owned(),
+            },
+            MOMENT,
+        ) {
+            Response::Certificates { image_ca_left, .. } => image_ca_left,
+            other => panic!("expected the certificates, got {other:?}"),
+        };
+        let waiting = left(&mut fixture, &session);
+        assert!(!waiting.contains(&"jo".to_owned()), "{waiting:?}");
+        assert!(!waiting.is_empty(), "the fixture's other users had no kit");
+        let new_ca = fs::read_to_string(dir.join("ca-next.pem")).unwrap();
+        let pin = kit::key_pin(&fs::read_to_string(dir.join("server-cert.pem")).unwrap()).unwrap();
+        let retire = Request::RetireImageCa {
+            session: session.clone(),
+            csrf,
+            accept: false,
+        };
+        assert_eq!(
+            fixture.service.handle(retire.clone(), MOMENT),
+            Response::Done
+        );
+        assert!(left(&mut fixture, &session).is_empty(), "nothing waits");
+        assert_eq!(fs::read_to_string(dir.join("ca.pem")).unwrap(), new_ca);
+        let server = fs::read_to_string(dir.join("server-cert.pem")).unwrap();
+        assert_eq!(
+            kit::key_ids(&server).unwrap().issuer,
+            kit::key_ids(&new_ca).unwrap().own,
+            "the server's certificate comes from the new CA"
+        );
+        assert_eq!(kit::key_pin(&server).unwrap(), pin, "with the server's key");
+        let again = fixture.service.handle(retire, MOMENT);
+        let none =
+            matches!(&again, Response::Invalid { message } if message.contains("no new CA waits"));
+        assert!(none, "{again:?}");
+        let audit = fixture.audit();
+        for action in ["image.ca.replace", "image.ca.retire"] {
+            assert!(audit.contains(action), "{action}: {audit}");
+        }
+    }
+
+    #[test]
+    fn fips_mode_is_refused_where_it_would_stop_the_next_start_and_keeps_new_cas_classical() {
+        use crate::config::KeyType;
+        let (mut fixture, session, csrf, dir) = image_ca_fixture();
+        let state = dir.join("panel-settings");
+        let mut lines = fs::read_to_string(&state).unwrap();
+        lines.push_str("FIPS_MODE\tstart\tdefault\tfalse\n");
+        fs::write(&state, lines).unwrap();
+        fixture.service.renderer = Box::new(server_settings::Fake {
+            start: server_settings::read_state(&state).unwrap().unwrap(),
+            config: dir.join("rendered.conf"),
+            stored: dir.join("settings.env"),
+        });
+        let on = [("FIPS_MODE", "true")];
+        fixture.service.authority = Box::new(crate::clientcerts::Fake {
+            kind: KeyType::MlDsa65,
+            ..crate::clientcerts::Fake::new(MOMENT)
+        });
+        let refused = change_settings(&mut fixture, &session, &csrf, &on);
+        assert!(
+            matches!(&refused, Response::Invalid { message } if message
+                == "FIPS mode needs CERT_KEY_TYPE p384 or p256, but the container's environment sets mldsa65"),
+            "{refused:?}"
+        );
+        fixture.service.authority = Box::new(crate::clientcerts::Fake::new(MOMENT));
+        let server = dir.join("server-cert.pem");
+        let issued = fs::read_to_string(&server).unwrap();
+        let key = pki::new_key(KeyType::MlDsa65).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["vpn.example.com".to_owned()]).unwrap();
+        fs::write(&server, params.self_signed(&key).unwrap().pem()).unwrap();
+        let refused = change_settings(&mut fixture, &session, &csrf, &on);
+        assert!(
+            matches!(&refused, Response::Invalid { message } if message.starts_with(
+                "FIPS mode needs a P-384 or P-256 server key, but the server key is ML-DSA-65"
+            )),
+            "{refused:?}"
+        );
+        assert!(!dir.join("settings.env").exists());
+        fs::write(&server, issued).unwrap();
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &on),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::NextStart
+            }
+        );
+        let Response::Certificates {
+            new_image_ca_kinds, ..
+        } = fixture.service.handle(
+            Request::Certificates {
+                session: session.clone(),
+            },
+            MOMENT,
+        )
+        else {
+            panic!("expected the certificates");
+        };
+        assert_eq!(new_image_ca_kinds, [KeyType::P384]);
+        let refused = fixture.service.handle(
+            Request::ReplaceImageCa {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                kind: Some(KeyType::MlDsa65),
+                accept: true,
+            },
+            MOMENT,
+        );
+        assert!(
+            matches!(&refused, Response::Invalid { message }
+                if message == "the new CA's key is P-384, not ML-DSA-65"),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn the_image_s_new_ca_is_made_on_the_kind_an_owner_picks_of_the_two_offered() {
+        use crate::config::KeyType;
+        let (mut fixture, session, csrf, dir) = image_ca_fixture();
+        fixture.service.authority = Box::new(crate::clientcerts::Fake {
+            kind: KeyType::MlDsa87,
+            ..crate::clientcerts::Fake::new(MOMENT)
+        });
+        let Response::Certificates {
+            new_image_ca_kinds, ..
+        } = fixture.service.handle(
+            Request::Certificates {
+                session: session.clone(),
+            },
+            MOMENT,
+        )
+        else {
+            panic!("expected the certificates");
+        };
+        assert_eq!(new_image_ca_kinds, [KeyType::P384, KeyType::MlDsa87]);
+        let replace = |kind, accept| Request::ReplaceImageCa {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            kind: Some(kind),
+            accept,
+        };
+        let refused = fixture
+            .service
+            .handle(replace(KeyType::MlDsa65, true), MOMENT);
+        let named = matches!(&refused, Response::Invalid { message }
+            if message == "the new CA's key is P-384 or ML-DSA-87, not ML-DSA-65");
+        assert!(named, "{refused:?}");
+        let unaccepted = fixture
+            .service
+            .handle(replace(KeyType::MlDsa87, false), MOMENT);
+        let warned = matches!(&unaccepted, Response::Invalid { message }
+            if message == ML_DSA_NOT_ACCEPTED);
+        assert!(warned, "{unaccepted:?}");
+        assert!(!dir.join("ca-next.pem").exists());
+        assert_eq!(
+            fixture
+                .service
+                .handle(replace(KeyType::MlDsa87, true), MOMENT),
+            Response::Done
+        );
+        let next = fs::read_to_string(dir.join("ca-next.pem")).unwrap();
+        assert_eq!(
+            kit::certificate_facts(&next).unwrap().key.label,
+            "ML-DSA-87"
+        );
+        let retire = |accept| Request::RetireImageCa {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            accept,
+        };
+        let unaccepted = fixture.service.handle(retire(false), MOMENT);
+        let warned = matches!(&unaccepted, Response::Invalid { message }
+            if message == ML_DSA_NOT_ACCEPTED);
+        assert!(warned, "{unaccepted:?}");
+        assert!(
+            dir.join("ca-next.pem").exists(),
+            "the ML-DSA CA still waits"
+        );
+        assert_eq!(fixture.service.handle(retire(true), MOMENT), Response::Done);
+        let ca = fs::read_to_string(dir.join("ca.pem")).unwrap();
+        assert_eq!(kit::certificate_facts(&ca).unwrap().key.label, "ML-DSA-87");
+    }
+
+    #[test]
+    fn an_owner_moves_the_panel_to_a_new_classical_key_when_cert_key_type_names_ml_dsa() {
+        let mut fixture = Fixture::new(|_admin| {});
+        fixture.service.authority = Box::new(crate::clientcerts::Fake {
+            kind: crate::config::KeyType::MlDsa65,
+            ..crate::clientcerts::Fake::new(MOMENT)
+        });
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let dir = fixture.dir.path().to_owned();
+        let [_server, panel] = crate::imageca::tests::image_with_panel(&dir);
+        for file in &mut fixture.service.certificate_files {
+            match file.slot {
+                Slot::ImageCa => file.path = dir.join("ca.pem"),
+                Slot::Panel => {
+                    file.path = panel.certificate.clone();
+                    file.maker = Maker::Marked(panel.marker.clone().unwrap());
+                }
+                _ => {}
+            }
+        }
+        let Response::Certificates { new_panel_key, .. } = fixture.service.handle(
+            Request::Certificates {
+                session: session.clone(),
+            },
+            MOMENT,
+        ) else {
+            panic!("expected the certificates");
+        };
+        assert_eq!(
+            new_panel_key.map(|kind| kind.label),
+            Some("P-384".to_owned())
+        );
+        let before = kit::key_pin(&fs::read_to_string(&panel.certificate).unwrap()).unwrap();
+        assert_eq!(
+            fixture
+                .service
+                .handle(Request::NewPanelKey { session, csrf }, MOMENT),
+            Response::Done
+        );
+        let after = fs::read_to_string(&panel.certificate).unwrap();
+        assert_ne!(kit::key_pin(&after).unwrap(), before);
+        assert_eq!(kit::certificate_facts(&after).unwrap().key.label, "P-384");
+        let key = fs::read_to_string(&panel.key).unwrap();
+        assert!(crate::peer::fits(&after, &key).unwrap());
+        assert!(fixture.audit().contains("panel.key.switch"));
+    }
+
+    #[test]
+    fn a_kit_gives_the_new_key_s_pin_beside_the_server_key_s_while_it_waits() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let config = ServerConfig::read(&fixture.service.ocserv_config).unwrap();
+        let next = crate::serverkey::next_certificate(config.server_cert().unwrap());
+        fs::write(&next, crate::failover_fixtures::alpha()).unwrap();
+        let add = UserChange::Add {
+            name: "jo".to_owned(),
+            groups: String::new(),
+            password: Some("jo-first-password".to_owned()),
+            email: String::new(),
+        };
+        let kit = kit_of(change_user(&mut fixture, &session, &csrf, add));
+        let new_pin = kit::key_pin(crate::failover_fixtures::alpha()).unwrap();
+        assert_eq!(kit.pins(), [kit::SAMPLE_PIN.to_owned(), new_pin]);
+    }
+
+    #[test]
     fn an_owner_adds_changes_locks_and_removes_vpn_users() {
         let mut fixture = Fixture::new(|_admin| {});
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
@@ -8882,6 +12239,7 @@ mod tests {
             name: "jo".to_owned(),
             groups: groups.to_owned(),
             password: Some("jo-first-password".to_owned()),
+            email: String::new(),
         };
         let kit = kit_of(change_user(
             &mut fixture,
@@ -8946,6 +12304,45 @@ mod tests {
     }
 
     #[test]
+    fn a_user_added_with_an_email_keeps_it_and_a_bad_one_adds_no_one() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let add = |name: &str, email: &str| UserChange::Add {
+            name: name.to_owned(),
+            groups: String::new(),
+            password: Some("a-long-enough-password".to_owned()),
+            email: email.to_owned(),
+        };
+        assert!(matches!(
+            change_user(&mut fixture, &session, &csrf, add("jo", "not an address")),
+            Response::Invalid { .. }
+        ));
+        assert!(
+            !vpn_users(&mut fixture, &session)
+                .iter()
+                .any(|user| user.name == "jo")
+        );
+        kit_of(change_user(
+            &mut fixture,
+            &session,
+            &csrf,
+            add("jo", " jo@example.com "),
+        ));
+        assert_eq!(fixture.service.profiles.email("jo"), Some("jo@example.com"));
+        kit_of(change_user(&mut fixture, &session, &csrf, add("kim", "")));
+        assert_eq!(fixture.service.profiles.email("kim"), None);
+        let audit = fixture.audit();
+        assert!(
+            audit.contains("added jo; their email is jo@example.com"),
+            "{audit}"
+        );
+        assert!(
+            audit.contains("added kim") && !audit.contains("added kim;"),
+            "{audit}"
+        );
+    }
+
+    #[test]
     fn a_users_groups_are_changed_checked_and_audited() {
         let mut fixture = Fixture::new(|_admin| {});
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
@@ -9003,11 +12400,13 @@ mod tests {
             name: "-l".to_owned(),
             groups: String::new(),
             password: Some("a-long-enough-password".to_owned()),
+            email: String::new(),
         };
         let empty_password = UserChange::Add {
             name: "jo".to_owned(),
             groups: String::new(),
             password: Some(String::new()),
+            email: String::new(),
         };
         let short_password = UserChange::SetPassword {
             name: "sam".to_owned(),
@@ -9034,6 +12433,7 @@ mod tests {
             name: "casey".to_owned(),
             groups: "staff".to_owned(),
             password: None,
+            email: String::new(),
         };
         let kit = kit_of(change_user(&mut fixture, &session, &csrf, add));
         let password = kit.password.clone().unwrap();
@@ -9109,6 +12509,43 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_user_takes_them_off_single_sign_on_and_forgets_their_subject() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let Response::OidcSaved { .. } = fixture.service.handle(
+            Request::PutOidcClient {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                was: None,
+                name: "grafana".to_owned(),
+                form: crate::protocol::OidcClientForm {
+                    title: "Grafana".to_owned(),
+                    redirect_uris: "https://grafana.example.com/login/generic_oauth".to_owned(),
+                    users: "sam, riley".to_owned(),
+                    ..crate::protocol::OidcClientForm::default()
+                },
+            },
+            MOMENT,
+        ) else {
+            panic!("the app was not saved");
+        };
+        let subject = fixture.service.oidc_subjects.of("sam").unwrap();
+        let remove = UserChange::Remove {
+            name: "sam".to_owned(),
+        };
+        assert_eq!(
+            change_user(&mut fixture, &session, &csrf, remove),
+            Response::Done
+        );
+        assert_eq!(fixture.service.oidc_subjects.get("sam"), None);
+        assert_eq!(
+            fixture.service.oidc_clients.get("grafana").unwrap().users,
+            ["riley"]
+        );
+        assert_ne!(fixture.service.oidc_subjects.of("sam").unwrap(), subject);
+    }
+
+    #[test]
     fn a_server_the_kit_cannot_describe_changes_nothing() {
         let mut fixture = Fixture::new(|_admin| {});
         fixture.codes_on();
@@ -9118,6 +12555,7 @@ mod tests {
             name: "casey".to_owned(),
             groups: String::new(),
             password: None,
+            email: String::new(),
         };
         let refused = change_user(&mut fixture, &session, &csrf, add);
         assert!(
@@ -9670,7 +13108,7 @@ mod tests {
     }
 
     fn country_loads(fixture: &Fixture) -> Vec<Option<countries::RuleInput>> {
-        fixture.firewall.countries.lock().unwrap().clone()
+        fixture.firewall.countries.claim().unwrap().clone()
     }
 
     fn country_view(fixture: &mut Fixture, session: &str) -> CountryView {
@@ -9678,6 +13116,38 @@ mod tests {
             Response::Bans { countries, .. } => *countries,
             other => panic!("expected the ban list, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_link_invitation_takes_the_public_address_else_the_requests_own() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let invite = |fixture: &mut Fixture, origin: &str| match fixture.service.handle(
+            Request::MakeLinkInvitation {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                admin: "alex".to_owned(),
+                origin: origin.to_owned(),
+            },
+            MOMENT,
+        ) {
+            Response::LinkInvitation { url, .. } => Ok(url),
+            Response::Invalid { message } => Err(message),
+            other => panic!("expected an invitation or a refusal, got {other:?}"),
+        };
+        let proxied = invite(&mut fixture, "https://vpn.example.com").unwrap();
+        assert!(
+            proxied.starts_with("https://vpn.example.com/signin/invitation?token="),
+            "{proxied}"
+        );
+        let elsewhere = invite(&mut fixture, "https://other.example.com:8443").unwrap_err();
+        assert!(elsewhere.contains("vpn.example.com"), "{elsewhere}");
+        fixture.service.panel_public_url = Some("https://panel.example.com".to_owned());
+        let public = invite(&mut fixture, "https://vpn.example.com:8443").unwrap();
+        assert!(
+            public.starts_with("https://panel.example.com/signin/invitation?token="),
+            "{public}"
+        );
     }
 
     #[test]
@@ -10013,6 +13483,8 @@ mod tests {
             Request::ListAudit {
                 session: session.to_owned(),
                 before,
+                filter: crate::audit::Filter::default(),
+                survey: true,
             },
             MOMENT,
         )
@@ -10022,16 +13494,100 @@ mod tests {
     fn an_owner_reads_the_audit_log_newest_first() {
         let mut fixture = Fixture::new(|_| {});
         let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
-        let Response::Audit { records, older } = audit_page(&mut fixture, &session, None) else {
-            panic!("expected a page of the audit log");
+        let Response::Audit {
+            records,
+            older,
+            survey: Some(survey),
+            refused: None,
+        } = audit_page(&mut fixture, &session, None)
+        else {
+            panic!("expected a page of the audit log with its survey");
         };
         assert_eq!(older, None);
+        assert_eq!(survey.matching, records.len());
+        assert!(survey.actors.contains(&"alex".to_owned()), "{survey:?}");
+        assert!(survey.actions.contains(&"login".to_owned()), "{survey:?}");
         assert_eq!(records[0].actor, "alex");
         assert_eq!(records[0].action, "login");
         assert!(matches!(
             audit_page(&mut fixture, "no such session", None),
             Response::Denied
         ));
+    }
+
+    #[test]
+    fn the_helper_searches_the_audit_log_with_a_pattern_released() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let ask = |pattern: &str| Request::ListAudit {
+            session: session.clone(),
+            before: None,
+            filter: crate::audit::Filter {
+                pattern: pattern.to_owned(),
+                ..crate::audit::Filter::default()
+            },
+            survey: true,
+        };
+        assert!(ask(r"\{member}{name=action}").is_slow());
+        assert!(!ask("").is_slow());
+        let whole = |fixture: &mut Fixture| match fixture.service.handle(ask(""), MOMENT) {
+            Response::Audit {
+                survey: Some(survey),
+                ..
+            } => survey.matching,
+            other => panic!("expected the whole log's count, got {other:?}"),
+        };
+        let lines = whole(&mut fixture);
+        let slow::Step::Slow(work) =
+            fixture
+                .service
+                .begin(ask(r"\{member}{name=action}"), Prepared::default(), MOMENT)
+        else {
+            panic!("expected the search to run with the service released");
+        };
+        fixture
+            .service
+            .audit
+            .record(
+                MOMENT,
+                "kim",
+                "192.0.2.9",
+                "test.between",
+                Outcome::Allowed,
+                "",
+            )
+            .unwrap();
+        let slow::Step::Ready(Response::Audit {
+            records,
+            survey: Some(survey),
+            refused: None,
+            ..
+        }) = fixture
+            .service
+            .finish(work.run(), Prepared::default(), MOMENT)
+        else {
+            panic!("expected a page of the lines the pattern matches");
+        };
+        assert_eq!((records.len(), survey.matching), (lines, lines));
+        assert_eq!(whole(&mut fixture), lines + 1);
+        let slow::Step::Ready(Response::Audit {
+            records,
+            survey: Some(survey),
+            refused: Some(refused),
+            ..
+        }) = fixture
+            .service
+            .begin(ask(r"\I{in:"), Prepared::default(), MOMENT)
+        else {
+            panic!("expected the pattern refused at the search's start");
+        };
+        assert!(records.is_empty());
+        assert_eq!(survey.matching, 0);
+        assert!(survey.actors.contains(&"alex".to_owned()), "{survey:?}");
+        assert!(
+            refused.starts_with("the pattern could not be read"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -10088,7 +13644,7 @@ mod tests {
                 other => panic!("expected what a search found, got {other:?}"),
             }
         };
-        let holds = |hits: &[Hit], kind: Kind, title: &str| {
+        let has_hit = |hits: &[Hit], kind: Kind, title: &str| {
             hits.iter()
                 .any(|hit| hit.kind == kind && hit.title == title)
         };
@@ -10099,17 +13655,17 @@ mod tests {
             (found[0].kind, found[0].title.as_str(), found[0].score),
             (Kind::Neighbor, "10.20.0.31", 100)
         );
-        assert!(holds(
+        assert!(has_hit(
             &search(&mut fixture, &owner, "alex"),
             Kind::Admin,
             "alex"
         ));
-        assert!(holds(
+        assert!(has_hit(
             &search(&mut fixture, &owner, "audit"),
             Kind::Page,
             "Audit log"
         ));
-        assert!(holds(
+        assert!(has_hit(
             &search(&mut fixture, &owner, "DNS_SERVERS"),
             Kind::Setting,
             "DNS servers"
@@ -10123,13 +13679,13 @@ mod tests {
                 "{found:?}"
             );
             let found = search(&mut fixture, &session, "audit");
-            assert!(!holds(&found, Kind::Page, "Audit log"), "{found:?}");
+            assert!(!has_hit(&found, Kind::Page, "Audit log"), "{found:?}");
             let found = search(&mut fixture, &session, "DNS_SERVERS");
             assert!(
                 !found.iter().any(|hit| hit.kind == Kind::Setting),
                 "{found:?}"
             );
-            assert!(holds(
+            assert!(has_hit(
                 &search(&mut fixture, &session, "10.20.0.31"),
                 Kind::Neighbor,
                 "10.20.0.31"
@@ -10178,17 +13734,17 @@ mod tests {
             progress = fixture.service.scan_progress().unwrap().unwrap();
         }
         assert_eq!(progress.state, crate::scan::State::Finished);
-        let answer = Response::NetworkDevices {
+        let reply = Response::NetworkDevices {
             clients: Vec::new(),
             neighbors: Vec::new(),
             problems: Vec::new(),
             scan: Some(progress.clone()),
             scan_settings: crate::scan::Settings::default(),
         };
-        let carried: Response =
-            serde_json::from_value(serde_json::to_value(&answer).unwrap()).unwrap();
+        let crossed: Response =
+            serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
         assert!(
-            matches!(carried, Response::NetworkDevices { scan: Some(scan), .. } if scan == progress),
+            matches!(crossed, Response::NetworkDevices { scan: Some(scan), .. } if scan == progress),
             "the scan's progress crosses the helper's socket whole"
         );
         assert_eq!(
@@ -10297,6 +13853,177 @@ mod tests {
     const CHANGED: Response = Response::AdminChanged {
         one_time_password: None,
     };
+
+    #[test]
+    fn notifications_reach_the_admins_an_alert_reaches_and_each_marks_their_own() {
+        let mut fixture = Fixture::new(|admin| admin.totp_secret = Some(SECRET.to_owned()));
+        let (alex, alex_csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let password = one_time(change_admin(
+            &mut fixture,
+            &alex,
+            &alex_csrf,
+            AdminChange::Add {
+                name: "sam".to_owned(),
+                role: Role::Operator,
+            },
+        ));
+        let (sam, _sam_csrf, _scope) = signed_in(fixture.login("sam", &password, LAN, MOMENT));
+        let pending = pending_token(fixture.login("alex", PASSWORD, VPN, MOMENT));
+        signed_in(second(&mut fixture, &pending, "005924", MOMENT));
+        let counts = |fixture: &mut Fixture, session: &str| match fixture.service.handle(
+            Request::Whoami {
+                session: session.to_owned(),
+            },
+            MOMENT,
+        ) {
+            Response::Admin { unread, newest, .. } => (unread, newest),
+            other => panic!("expected the admin, got {other:?}"),
+        };
+        let listed = |fixture: &mut Fixture, session: &str| match fixture.service.handle(
+            Request::Notifications {
+                session: session.to_owned(),
+                after: None,
+            },
+            MOMENT,
+        ) {
+            Response::Notifications { notifications, .. } => notifications,
+            other => panic!("expected the notifications, got {other:?}"),
+        };
+        assert_eq!(counts(&mut fixture, &alex), (1, 1));
+        assert_eq!(counts(&mut fixture, &sam), (0, 0));
+        let alex_has = listed(&mut fixture, &alex);
+        assert!(
+            matches!(
+                &alex_has[..],
+                [notifications::Listed {
+                    what: notifications::What::Alert {
+                        topic: Topic::SignIns,
+                        ..
+                    },
+                    seen: false,
+                    archived: false,
+                    ..
+                }]
+            ),
+            "{alex_has:?}"
+        );
+        let see = |fixture: &mut Fixture, csrf: &str| {
+            fixture.service.handle(
+                Request::SeeNotifications {
+                    session: alex.clone(),
+                    csrf: csrf.to_owned(),
+                    through: 1,
+                },
+                MOMENT,
+            )
+        };
+        assert_eq!(see(&mut fixture, "forged"), Response::Denied);
+        assert_eq!(counts(&mut fixture, &alex), (1, 1));
+        assert_eq!(see(&mut fixture, &alex_csrf), Response::Done);
+        assert_eq!(counts(&mut fixture, &alex), (0, 1));
+        assert_eq!(
+            fixture.service.handle(
+                Request::ArchiveNotifications {
+                    session: alex.clone(),
+                    csrf: alex_csrf.clone(),
+                    numbers: vec![1],
+                },
+                MOMENT,
+            ),
+            Response::Done
+        );
+        assert!(listed(&mut fixture, &alex)[0].archived);
+        fixture.service.notice_attention(MOMENT).unwrap();
+        let alex_has = listed(&mut fixture, &alex);
+        assert!(
+            alex_has.iter().any(|listed| listed.what
+                == notifications::What::Attention {
+                    concern: Concern::NoSecondFactor { admins: 1 }
+                }),
+            "{alex_has:?}"
+        );
+        assert!(!listed(&mut fixture, &sam).iter().any(|listed| matches!(
+            listed.what,
+            notifications::What::Attention {
+                concern: Concern::NoSecondFactor { .. }
+            }
+        )));
+        let before = listed(&mut fixture, &alex).len();
+        fixture.service.notice_attention(MOMENT + 10).unwrap();
+        assert_eq!(listed(&mut fixture, &alex).len(), before);
+    }
+
+    #[test]
+    fn attention_gives_owners_alone_the_admins_and_settings_lines_and_audits_nothing() {
+        let mut fixture = Fixture::new(|_| {});
+        let (alex, alex_csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let attention = |fixture: &mut Fixture, session: &str| match fixture.service.handle(
+            Request::Attention {
+                session: session.to_owned(),
+            },
+            MOMENT,
+        ) {
+            Response::Attention {
+                concerns, waiting, ..
+            } => (concerns, waiting),
+            other => panic!("expected what needs attention, got {other:?}"),
+        };
+        let (concerns, waiting) = attention(&mut fixture, &alex);
+        assert!(
+            concerns.contains(&Concern::NoSecondFactor { admins: 1 }),
+            "{concerns:?}"
+        );
+        assert_eq!(waiting, 0);
+        let password = one_time(change_admin(
+            &mut fixture,
+            &alex,
+            &alex_csrf,
+            AdminChange::Add {
+                name: "sam".to_owned(),
+                role: Role::Operator,
+            },
+        ));
+        assert_eq!(
+            change_settings(&mut fixture, &alex, &alex_csrf, &[("NAT", "false")]),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::NextStart
+            }
+        );
+        let (concerns, waiting) = attention(&mut fixture, &alex);
+        assert_eq!(waiting, 1);
+        assert!(
+            concerns.contains(&Concern::NoSecondFactor { admins: 2 })
+                && concerns.contains(&Concern::RestartWaiting {
+                    settings: 1,
+                    plain_host: false
+                }),
+            "{concerns:?}"
+        );
+        let audited = fixture.audit();
+        let (sam, _csrf, _scope) = signed_in(fixture.login("sam", &password, LAN, MOMENT));
+        let (concerns, waiting) = attention(&mut fixture, &sam);
+        assert_eq!(waiting, 1);
+        assert!(
+            !concerns.iter().any(|concern| matches!(
+                concern,
+                Concern::NoSecondFactor { .. } | Concern::RestartWaiting { .. }
+            )),
+            "{concerns:?}"
+        );
+        assert!(
+            !fixture.audit()[audited.len()..].contains("\"result\":\"denied\""),
+            "an operator's attention request audited a refusal"
+        );
+        assert_eq!(
+            fixture.service.handle(
+                Request::Attention {
+                    session: "not a session".to_owned()
+                },
+                MOMENT
+            ),
+            Response::Denied
+        );
+    }
 
     fn change_settings(
         fixture: &mut Fixture,
@@ -10418,27 +14145,61 @@ mod tests {
     fn every_admin_reads_the_certificates() {
         let mut fixture = Fixture::new(|admin| admin.role = Role::Viewer);
         let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
-        let Response::Certificates { certificates } = fixture
+        let Response::Certificates {
+            certificates,
+            exchange,
+            new_ca_key,
+            ca_move,
+            failover_ca,
+            new_server_key,
+            new_image_ca_kinds,
+            image_ca_left,
+            new_panel_key,
+        } = fixture
             .service
             .handle(Request::Certificates { session }, MOMENT)
         else {
             panic!("expected the certificates");
         };
-        let roles: Vec<&str> = certificates
+        assert_eq!(ca_move, None, "no replacement waits");
+        assert!(image_ca_left.is_empty(), "no new image CA waits");
+        assert_eq!(
+            new_panel_key, None,
+            "the image made no panel certificate here"
+        );
+        assert_eq!(failover_ca, None, "the fixture is in no cluster");
+        assert_eq!(
+            new_server_key, None,
+            "no marker records the server certificate"
+        );
+        assert!(
+            new_image_ca_kinds.is_empty(),
+            "the fixture's image has no key for its CA"
+        );
+        assert_eq!(new_ca_key.label, "P-384");
+        assert_eq!(new_ca_key.standing, Standing::Interim);
+        let slots: Vec<Slot> = certificates
             .iter()
-            .map(|certificate| certificate.role.as_str())
+            .map(|certificate| certificate.slot)
             .collect();
+        assert_eq!(slots, [Slot::VpnServer, Slot::ImageCa, Slot::Panel]);
         assert_eq!(
-            roles,
-            ["VPN server", "Certificate authority", "Admin panel"]
+            certificates
+                .iter()
+                .map(|certificate| certificate.download.as_ref().map(|file| file.name.as_str()))
+                .collect::<Vec<_>>(),
+            [None, Some(crate::imageca::FILE), None],
+            "only the image's CA is offered for clients to install"
         );
-        assert_eq!(
-            certificates[0]
-                .facts
-                .as_ref()
-                .map(|facts| facts.pin.as_str()),
-            Some(kit::SAMPLE_PIN)
+        let server = certificates[0].facts.as_ref().unwrap();
+        assert_eq!(server.pin, kit::SAMPLE_PIN);
+        assert_eq!(server.key.label, "P-256");
+        assert_eq!(server.standing, Standing::Advisory);
+        assert!(
+            certificates[0].brought,
+            "an unmarked server certificate is the admin's"
         );
+        assert!(!certificates[1].brought);
         assert!(certificates[2].facts.is_none());
         assert!(
             certificates[2]
@@ -10446,6 +14207,412 @@ mod tests {
                 .as_deref()
                 .is_some_and(|problem| problem.starts_with("it cannot be read"))
         );
+        assert_eq!(
+            exchange.panel.first().map(|group| group.label.as_str()),
+            Some("X25519MLKEM768")
+        );
+        let server_groups = exchange.server.unwrap();
+        assert_eq!(server_groups[0].label, "P-256");
+        assert_eq!(
+            exchange.sessions.unwrap(),
+            [(
+                Graded {
+                    label: "P-256".to_owned(),
+                    standing: Standing::Advisory
+                },
+                2
+            )]
+        );
+    }
+
+    #[test]
+    fn an_owner_replaces_the_client_ca_once_then_retires_the_old_one() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let ask = |fixture: &mut Fixture, replace: bool| {
+            let request = match replace {
+                true => Request::ReplaceClientCa {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    accept: false,
+                },
+                false => Request::RetireClientCa {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    accept: false,
+                },
+            };
+            fixture.service.handle(request, MOMENT)
+        };
+        let early = ask(&mut fixture, false);
+        assert!(matches!(early, Response::Invalid { .. }), "{early:?}");
+        let made = ask(&mut fixture, true);
+        assert!(matches!(made, Response::Done), "{made:?}");
+        let again = ask(&mut fixture, true);
+        assert!(matches!(again, Response::Invalid { .. }), "{again:?}");
+        let retired = ask(&mut fixture, false);
+        assert!(matches!(retired, Response::Done), "{retired:?}");
+    }
+
+    #[test]
+    fn an_operator_cannot_replace_the_client_ca() {
+        let mut fixture = Fixture::new(|admin| admin.role = Role::Operator);
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let reply = fixture.service.handle(
+            Request::ReplaceClientCa {
+                session,
+                csrf,
+                accept: false,
+            },
+            MOMENT,
+        );
+        assert!(matches!(reply, Response::Invalid { .. }), "{reply:?}");
+    }
+
+    #[test]
+    fn an_ml_dsa_client_ca_needs_its_warning_accepted() {
+        let mut fixture = Fixture::new(|_| {});
+        fixture.service.authority = Box::new(crate::clientcerts::Fake {
+            kind: crate::config::KeyType::MlDsa65,
+            ..crate::clientcerts::Fake::new(MOMENT)
+        });
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let replace = |accept| Request::ReplaceClientCa {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            accept,
+        };
+        let unaccepted = fixture.service.handle(replace(false), MOMENT);
+        let warned = matches!(&unaccepted, Response::Invalid { message }
+            if message == ML_DSA_NOT_ACCEPTED);
+        assert!(warned, "{unaccepted:?}");
+        assert_eq!(
+            fixture.service.handle(replace(true), MOMENT),
+            Response::Done
+        );
+    }
+
+    #[test]
+    fn a_replacement_waits_for_ocserv_conf_to_name_the_bundle_of_cas() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let config = fixture.service.ocserv_config.clone();
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str("ca-cert = /etc/ocserv/client-ca.pem\n");
+        fs::write(&config, &text).unwrap();
+        let refused = fixture.service.handle(
+            Request::ReplaceClientCa {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                accept: false,
+            },
+            MOMENT,
+        );
+        let Response::Invalid { message } = refused else {
+            panic!("expected a refusal, not {refused:?}");
+        };
+        assert!(
+            message.contains("ca-cert names /etc/ocserv/client-ca.pem"),
+            "{message}"
+        );
+        text.push_str("ca-cert = /var/lib/ocpanel/certs/client-ca-bundle.pem\n");
+        fs::write(&config, &text).unwrap();
+        let made = fixture.service.handle(
+            Request::ReplaceClientCa {
+                session,
+                csrf,
+                accept: false,
+            },
+            MOMENT,
+        );
+        assert!(matches!(made, Response::Done), "{made:?}");
+    }
+
+    #[test]
+    fn a_waiting_ca_tells_who_has_a_certificate_from_it() {
+        let mut fixture = Fixture::new(|admin| admin.role = Role::Viewer);
+        let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let ca = |name: &str| {
+            let key = pki::new_key(crate::config::KeyType::P384).unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+            (params.self_signed(&key).unwrap().pem(), key)
+        };
+        let issued = |user: &str, ca: &(String, rcgen::KeyPair)| {
+            let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.0, &ca.1).unwrap();
+            let key = pki::new_key(crate::config::KeyType::P384).unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, user);
+            params.use_authority_key_identifier_extension = true;
+            params.signed_by(&key, &issuer).unwrap().pem()
+        };
+        let old = ca("old CA");
+        let new = ca("new CA");
+        let next = fixture.dir.path().join("client-ca-next.pem");
+        fs::write(&next, &new.0).unwrap();
+        fixture.service.certificate_files.push(CertificateFile {
+            slot: Slot::ClientCaNext,
+            path: next,
+            maker: Maker::Ours,
+        });
+        for (user, from, not_after) in [
+            ("alex", &old, MOMENT + 86_400),
+            ("sam", &old, MOMENT + 86_400),
+            ("sam", &new, MOMENT + 86_400),
+            ("riley", &old, MOMENT + 86_400),
+            ("riley", &new, MOMENT - 1),
+        ] {
+            let pem = issued(user, from);
+            fixture
+                .service
+                .client_certificates
+                .add(crate::clientcerts::Issued {
+                    serial: kit::certificate_serial(&pem).unwrap(),
+                    user: user.to_owned(),
+                    groups: Vec::new(),
+                    method: crate::clientcerts::Method::Request,
+                    cipher: None,
+                    by: "alex".to_owned(),
+                    issued: MOMENT - 86_400,
+                    not_after,
+                    revoked: None,
+                    pem,
+                })
+                .unwrap();
+        }
+        let listed = fixture
+            .service
+            .handle(Request::Certificates { session }, MOMENT);
+        let Response::Certificates { ca_move, .. } = listed else {
+            panic!("expected the certificates, not {listed:?}");
+        };
+        assert_eq!(
+            ca_move,
+            Some(CaMove {
+                moved: vec!["sam".to_owned()],
+                left: vec!["alex".to_owned(), "riley".to_owned()],
+            })
+        );
+    }
+
+    #[test]
+    fn the_portal_gives_a_user_with_an_old_certificate_a_new_key_file_after_a_second_factor() {
+        let mut fixture = Fixture::new(|_| {});
+        let ca = |name: &str| {
+            let key = pki::new_key(crate::config::KeyType::P384).unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+            (params.self_signed(&key).unwrap().pem(), key)
+        };
+        let record = |user: &str, ca: &(String, rcgen::KeyPair)| {
+            let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.0, &ca.1).unwrap();
+            let key = pki::new_key(crate::config::KeyType::P384).unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, user);
+            params.use_authority_key_identifier_extension = true;
+            let pem = params.signed_by(&key, &issuer).unwrap().pem();
+            crate::clientcerts::Issued {
+                serial: kit::certificate_serial(&pem).unwrap(),
+                user: user.to_owned(),
+                groups: Vec::new(),
+                method: crate::clientcerts::Method::Request,
+                cipher: None,
+                by: "alex".to_owned(),
+                issued: MOMENT - 86_400,
+                not_after: MOMENT + 86_400,
+                revoked: None,
+                pem,
+            }
+        };
+        let address: IpAddr = "203.0.113.5".parse().unwrap();
+        let signed_in = |fixture: &mut Fixture, second_factor: bool| {
+            fixture
+                .service
+                .portal_sessions
+                .create("sam", PortalScope::Full, address, second_factor, MOMENT)
+                .unwrap()
+        };
+        let offer = |fixture: &mut Fixture, token: &str| match portal(
+            fixture,
+            PortalRequest::Home {
+                session: token.to_owned(),
+            },
+        ) {
+            PortalResponse::Home { key_file, .. } => key_file,
+            other => panic!("expected the home page, not {other:?}"),
+        };
+        let strong = signed_in(&mut fixture, true);
+        assert_eq!(
+            offer(&mut fixture, &strong.token),
+            KeyFileOffer::Nothing,
+            "no replacement waits"
+        );
+        let old = ca("old CA");
+        let new = ca("new CA");
+        let next = fixture.dir.path().join("client-ca-next.pem");
+        fs::write(&next, &new.0).unwrap();
+        fixture.service.certificate_files.push(CertificateFile {
+            slot: Slot::ClientCaNext,
+            path: next,
+            maker: Maker::Ours,
+        });
+        assert_eq!(
+            offer(&mut fixture, &strong.token),
+            KeyFileOffer::Nothing,
+            "sam has no certificate"
+        );
+        fixture
+            .service
+            .client_certificates
+            .add(record("sam", &old))
+            .unwrap();
+        let weak = signed_in(&mut fixture, false);
+        assert_eq!(
+            offer(&mut fixture, &weak.token),
+            KeyFileOffer::NeedsSecondFactor
+        );
+        assert_eq!(offer(&mut fixture, &strong.token), KeyFileOffer::Ready);
+        let refused = portal(
+            &mut fixture,
+            PortalRequest::NewKeyFile {
+                session: weak.token.clone(),
+                csrf: weak.csrf.clone(),
+                cipher: Cipher::Aes256,
+            },
+        );
+        assert!(
+            matches!(refused, PortalResponse::Invalid { .. }),
+            "{refused:?}"
+        );
+        let issued = portal(
+            &mut fixture,
+            PortalRequest::NewKeyFile {
+                session: strong.token.clone(),
+                csrf: strong.csrf.clone(),
+                cipher: Cipher::Aes256,
+            },
+        );
+        let PortalResponse::KeyFileIssued { issued, .. } = issued else {
+            panic!("expected a key file, not {issued:?}");
+        };
+        assert_eq!(issued.user, "sam");
+        assert!(issued.key_file.is_some());
+        fixture
+            .service
+            .client_certificates
+            .add(record("sam", &new))
+            .unwrap();
+        assert_eq!(offer(&mut fixture, &strong.token), KeyFileOffer::Moved);
+    }
+
+    #[test]
+    fn an_owner_emails_users_without_a_new_certificate_a_link_to_the_portal() {
+        let mut fixture = Fixture::new(|_| {});
+        mail_server(&mut fixture);
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let ca = |name: &str| {
+            let key = pki::new_key(crate::config::KeyType::P384).unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+            (params.self_signed(&key).unwrap().pem(), key)
+        };
+        let record = |user: &str, ca: &(String, rcgen::KeyPair)| {
+            let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.0, &ca.1).unwrap();
+            let key = pki::new_key(crate::config::KeyType::P384).unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, user);
+            params.use_authority_key_identifier_extension = true;
+            let pem = params.signed_by(&key, &issuer).unwrap().pem();
+            crate::clientcerts::Issued {
+                serial: kit::certificate_serial(&pem).unwrap(),
+                user: user.to_owned(),
+                groups: Vec::new(),
+                method: crate::clientcerts::Method::Request,
+                cipher: None,
+                by: "alex".to_owned(),
+                issued: MOMENT - 86_400,
+                not_after: MOMENT + 86_400,
+                revoked: None,
+                pem,
+            }
+        };
+        let old = ca("old CA");
+        let new = ca("new CA");
+        let next = fixture.dir.path().join("client-ca-next.pem");
+        fs::write(&next, &new.0).unwrap();
+        fixture.service.certificate_files.push(CertificateFile {
+            slot: Slot::ClientCaNext,
+            path: next,
+            maker: Maker::Ours,
+        });
+        for user in ["sam", "riley"] {
+            fixture
+                .service
+                .client_certificates
+                .add(record(user, &old))
+                .unwrap();
+        }
+        fixture
+            .service
+            .profiles
+            .set_email("sam", "sam@example.com")
+            .unwrap();
+        mailed();
+        let reply = fixture
+            .service
+            .handle(Request::EmailKeyFileLinks { session, csrf }, MOMENT);
+        let Response::KeyFileLinks {
+            sent,
+            failed,
+            without_address,
+        } = reply
+        else {
+            panic!("expected the links, not {reply:?}");
+        };
+        assert_eq!(
+            (sent, failed, without_address),
+            (
+                vec!["sam".to_owned()],
+                Vec::<String>::new(),
+                vec!["riley".to_owned()]
+            )
+        );
+        assert_eq!(mailed().len(), 1);
+    }
+
+    #[test]
+    fn a_certificate_the_image_marked_as_its_own_is_not_the_admin_s() {
+        let mut fixture = Fixture::new(|admin| admin.role = Role::Viewer);
+        let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let digest = HEXLOWER.encode(&Sha256::digest(kit::SAMPLE_CERT.as_bytes()));
+        fs::write(
+            fixture.dir.path().join(".generated"),
+            format!("cert_sha256={digest}\nexpires=1\nsubject=vpn.example.com\n"),
+        )
+        .unwrap();
+        let Response::Certificates { certificates, .. } = fixture
+            .service
+            .handle(Request::Certificates { session }, MOMENT)
+        else {
+            panic!("expected the certificates");
+        };
+        assert_eq!(certificates[0].slot, Slot::VpnServer);
+        assert!(!certificates[0].brought);
     }
 
     #[test]
@@ -10757,10 +14924,10 @@ mod tests {
                 "not a setting this page changes",
             ),
         ] {
-            let answer = change_settings(&mut fixture, &session, &csrf, values);
+            let reply = change_settings(&mut fixture, &session, &csrf, values);
             assert!(
-                matches!(&answer, Response::Invalid { message } if message.contains(refusal)),
-                "{answer:?}"
+                matches!(&reply, Response::Invalid { message } if message.contains(refusal)),
+                "{reply:?}"
             );
         }
         assert!(!fixture.dir.path().join("settings.env").exists());
@@ -10782,15 +14949,15 @@ mod tests {
         let mut fixture = Fixture::new(|_| {});
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
         fs::remove_file(fixture.dir.path().join("rendered.conf")).unwrap();
-        let answer = change_settings(
+        let reply = change_settings(
             &mut fixture,
             &session,
             &csrf,
             &[("DNS_SERVERS", "10.0.0.53")],
         );
         assert!(
-            matches!(&answer, Response::Invalid { message } if message.starts_with("nothing was saved")),
-            "{answer:?}"
+            matches!(&reply, Response::Invalid { message } if message.starts_with("nothing was saved")),
+            "{reply:?}"
         );
         let stored = fs::read_to_string(fixture.dir.path().join("settings.env")).unwrap();
         assert!(!stored.contains("DNS_SERVERS"), "{stored}");
@@ -11260,10 +15427,10 @@ mod tests {
     fn only_owners_change_the_crowdsec_bouncer() {
         let mut fixture = Fixture::new(|admin| admin.role = Role::Operator);
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
-        let answer = set_crowdsec(&mut fixture, &session, &csrf, "http://crowdsec:8080");
+        let reply = set_crowdsec(&mut fixture, &session, &csrf, "http://crowdsec:8080");
         assert!(
-            matches!(&answer, Response::Invalid { message } if message.contains("only owners")),
-            "{answer:?}"
+            matches!(&reply, Response::Invalid { message } if message.contains("only owners")),
+            "{reply:?}"
         );
         assert!(
             fixture
@@ -11659,11 +15826,8 @@ mod tests {
             ("sam", ["", "month", "2027-13-01"]),
             ("nobody", ["5", "month", ""]),
         ] {
-            let answer = set_limit(&mut fixture, admin, Owner::User, name, form);
-            assert!(
-                matches!(answer, Response::Invalid { .. }),
-                "{name} {form:?}"
-            );
+            let reply = set_limit(&mut fixture, admin, Owner::User, name, form);
+            assert!(matches!(reply, Response::Invalid { .. }), "{name} {form:?}");
         }
         let forged = (session.as_str(), "forged");
         assert_eq!(
@@ -11766,14 +15930,14 @@ mod tests {
         let mut fixture = Fixture::new(|admin| admin.role = Role::Viewer);
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
         let viewer = (session.as_str(), csrf.as_str());
-        let answer = set_limit(
+        let reply = set_limit(
             &mut fixture,
             viewer,
             Owner::Group,
             "staff",
             ["5", "month", ""],
         );
-        assert!(matches!(answer, Response::Invalid { .. }), "{answer:?}");
+        assert!(matches!(reply, Response::Invalid { .. }), "{reply:?}");
         let staff = limit_of(&mut fixture, &session, Owner::Group, "staff");
         assert!(staff.own.allowance.is_empty());
     }
@@ -11946,10 +16110,10 @@ mod tests {
         let remove = FirewallEdit::RemoveDevice {
             name: "NAS".to_owned(),
         };
-        let answer = edit_firewall(&mut fixture, &session, &csrf, remove);
+        let reply = edit_firewall(&mut fixture, &session, &csrf, remove);
         assert!(
-            matches!(&answer, Response::Invalid { message } if message.contains("still used by rule")),
-            "{answer:?}"
+            matches!(&reply, Response::Invalid { message } if message.contains("still used by rule")),
+            "{reply:?}"
         );
         let rename = FirewallEdit::PutDevice {
             object: nas("storage"),
@@ -11993,8 +16157,8 @@ mod tests {
             at: None,
             rule: staff_rule(),
         };
-        let answer = edit_firewall(&mut viewing, &session, &csrf, add);
-        assert!(matches!(answer, Response::Invalid { .. }), "{answer:?}");
+        let reply = edit_firewall(&mut viewing, &session, &csrf, add);
+        assert!(matches!(reply, Response::Invalid { .. }), "{reply:?}");
         assert!(firewall_view(&mut viewing, &session).draft.is_none());
     }
 
@@ -12121,6 +16285,7 @@ mod tests {
             server,
             readable,
             sign_in,
+            uncovered,
         } = fixture.service.handle(
             Request::ListGroups {
                 session: session.clone(),
@@ -12131,6 +16296,7 @@ mod tests {
             panic!("expected the groups");
         };
         assert!(readable);
+        assert!(uncovered.is_empty(), "{uncovered:?}");
         assert_eq!(
             sign_in,
             SignInOffer {
@@ -12444,11 +16610,11 @@ mod tests {
                 .handle(Request::PasskeySignInBegin { pending }, MOMENT + 10),
             Response::Denied
         );
-        let mut answers = Vec::new();
+        let mut responses = Vec::new();
         for _attempt in 0..2 {
             let pending = pending_token(fixture.login("alex", PASSWORD, VPN, MOMENT + 20));
             begin(&mut fixture, &pending);
-            answers.push(fixture.service.handle(
+            responses.push(fixture.service.handle(
                 Request::PasskeySignIn {
                     pending,
                     credential: "{}".to_owned(),
@@ -12456,8 +16622,8 @@ mod tests {
                 MOMENT + 20,
             ));
         }
-        assert_eq!(answers[0], Response::Denied);
-        assert!(matches!(answers[1], Response::Locked { .. }));
+        assert_eq!(responses[0], Response::Denied);
+        assert!(matches!(responses[1], Response::Locked { .. }));
         assert!(fixture.audit().contains("passkey refused: "));
     }
 
@@ -12677,6 +16843,19 @@ mod tests {
         location::Atlas::from_bytes(cities, Some(networks)).unwrap()
     }
 
+    /// The fixture's location setting at `dir`, stored off, so a test turns
+    /// the checks on with [`locations_on`], as an owner does.
+    fn locations_stored_off(dir: &std::path::Path) -> std::path::PathBuf {
+        let stored = dir.join("location-checks.json");
+        location::Stored {
+            on: false,
+            ..location::Stored::default()
+        }
+        .save(&stored)
+        .unwrap();
+        stored
+    }
+
     /// Turns the location checks on, as an owner does on the panel.
     fn locations_on(fixture: &Fixture) {
         location::Stored {
@@ -12872,7 +17051,7 @@ mod tests {
                 Ok(())
             });
         assert!(
-            matches!(checked, VpnCheck::Answered { unsaved: None }),
+            matches!(checked, VpnCheck::Delivered { unsaved: None }),
             "{checked:?}"
         );
         delivered.unwrap()
@@ -13010,7 +17189,7 @@ mod tests {
             matches!(&verdict, LocationVerdict::Unchecked { problem } if problem.contains("is not an IP address")),
             "{verdict:?}"
         );
-        let unanswered = What::LocationUnchecked {
+        let unchecked = What::LocationUnchecked {
             user: "sam".to_owned(),
             from: Some("198.51.100.7".to_owned()),
             problem: "the admin panel's helper did not reply within 5 seconds".to_owned(),
@@ -13021,7 +17200,7 @@ mod tests {
                 MOMENT + 5,
                 vec![Event {
                     time: MOMENT + 5,
-                    what: unanswered,
+                    what: unchecked,
                 }],
             )
             .unwrap();
@@ -13177,7 +17356,7 @@ mod tests {
     }
 
     #[test]
-    fn blocking_a_refused_address_clears_its_refusal_once_the_block_holds() {
+    fn blocking_a_refused_address_clears_its_refusal_once_the_block_is_in_place() {
         let mut fixture = Fixture::new(|_admin| {});
         locations_on(&fixture);
         learn_denver(&mut fixture);
@@ -13558,7 +17737,7 @@ mod tests {
         assert_eq!(admin.role, Role::Owner);
         assert!(admin.must_change_password);
         assert!(admin.enrollment_open);
-        assert!(hasher.verify(&password, &admin.password_hash).unwrap());
+        assert!(crate::password::verify(&password, &admin.password_hash).unwrap());
         assert!(
             Store::open(&dir.path().join("admins.json"))
                 .unwrap()
@@ -13600,11 +17779,7 @@ mod tests {
         );
         let admin = store.get("admin").cloned().unwrap();
         assert!(!admin.must_change_password);
-        assert!(
-            hasher
-                .verify("from a docker secret", &admin.password_hash)
-                .unwrap()
-        );
+        assert!(crate::password::verify("from a docker secret", &admin.password_hash).unwrap());
     }
 
     #[test]
@@ -13649,6 +17824,8 @@ mod tests {
     fn hook(n: u32) -> ChannelEntry {
         ChannelEntry::Webhook {
             url: format!("https://hooks.example.com/alerts/{n}-abcdefghijkl"),
+            token: String::new(),
+            signing: String::new(),
         }
     }
 
@@ -13658,10 +17835,21 @@ mod tests {
         csrf: &str,
         channel: ChannelEntry,
     ) -> Response {
+        add_channel_taking(fixture, session, csrf, channel, EventsEntry::default())
+    }
+
+    fn add_channel_taking(
+        fixture: &mut Fixture,
+        session: &str,
+        csrf: &str,
+        channel: ChannelEntry,
+        events: EventsEntry,
+    ) -> Response {
         let request = Request::AddAlertChannel {
             session: session.to_owned(),
             csrf: csrf.to_owned(),
             channel,
+            events,
         };
         fixture.service.handle(request, MOMENT)
     }
@@ -13696,6 +17884,8 @@ mod tests {
         );
         let public = ChannelEntry::Webhook {
             url: "http://203.0.113.5/hook".to_owned(),
+            token: String::new(),
+            signing: String::new(),
         };
         assert!(matches!(
             add_channel(&mut fixture, &session, &csrf, public),
@@ -13713,7 +17903,10 @@ mod tests {
         };
         assert_eq!(fixture.service.handle(test(id), MOMENT), Response::Done);
         assert_eq!(
-            alerts_of(&mut fixture, &session).channels[0].status.pending,
+            alerts_of(&mut fixture, &session).channels[0]
+                .status
+                .pending
+                .total(),
             1
         );
         let messages = sent(&mut fixture, MOMENT);
@@ -13733,7 +17926,7 @@ mod tests {
         let audit = fixture.audit();
         for detail in [
             "chose alerts for automatic blocks, sign-ins from outside the trusted networks",
-            "added a webhook channel: hooks.example.com …ijkl",
+            "added a webhook channel taking no events: hooks.example.com …ijkl",
             "an http:// URL sends alerts unencrypted",
             "asked for a test message on the webhook channel hooks.example.com …ijkl",
             "sent 1 alert to alex's webhook channel hooks.example.com …ijkl",
@@ -13742,6 +17935,195 @@ mod tests {
             assert!(audit.contains(detail), "{detail}: {audit}");
         }
         assert!(!audit.contains("abcdefghijkl"), "{audit}");
+    }
+
+    #[test]
+    fn a_matrix_channel_joins_its_room_when_added_and_when_tested() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let matrix = |room: &str| ChannelEntry::Matrix {
+            server: "https://matrix.example.org".to_owned(),
+            room: room.to_owned(),
+            token: "syt_YWxleA_secret".to_owned(),
+        };
+        let denied = add_channel(&mut fixture, &session, &csrf, matrix("#denied:example.org"));
+        assert_eq!(
+            denied,
+            Response::Invalid {
+                message: "the Matrix account could not join #denied:example.org: the \
+                          homeserver replied with status 403: You are not invited to this room."
+                    .to_owned()
+            }
+        );
+        assert!(alerts_of(&mut fixture, &session).channels.is_empty());
+        for room in ["#alerts:example.org", "#moving:example.org"] {
+            assert_eq!(
+                add_channel(&mut fixture, &session, &csrf, matrix(room)),
+                Response::Done
+            );
+        }
+        let view = alerts_of(&mut fixture, &session);
+        let labels: Vec<(&str, &str)> = view
+            .channels
+            .iter()
+            .map(|channel| (channel.kind.as_str(), channel.label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Matrix", "matrix.example.org, room #alerts:example.org"),
+                ("Matrix", "matrix.example.org, room #moving:example.org")
+            ]
+        );
+        let (alerts_id, moving_id) = (view.channels[0].id, view.channels[1].id);
+        let room_of = |fixture: &Fixture, id| match &fixture.service.alerts.channel("alex", id) {
+            Some(channel) => match &channel.target {
+                Target::Matrix { room_id, .. } => room_id.clone(),
+                other => panic!("not a Matrix channel: {other:?}"),
+            },
+            None => panic!("no channel {id}"),
+        };
+        assert_eq!(room_of(&fixture, moving_id), "!Kq2Vx9:example.org");
+        let test = |id| Request::TestAlertChannel {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            id,
+        };
+        let later = MOMENT + 120;
+        assert_eq!(
+            fixture.service.handle(test(moving_id), later),
+            Response::Done
+        );
+        assert_eq!(room_of(&fixture, moving_id), "!Moved42:example.org");
+        assert_eq!(room_of(&fixture, alerts_id), "!Kq2Vx9:example.org");
+        let messages = sent(&mut fixture, later);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("A test message"), "{messages:?}");
+        let audit = fixture.audit();
+        for detail in [
+            "the Matrix account could not join #denied:example.org",
+            "added a Matrix channel taking no events: matrix.example.org, room #alerts:example.org",
+            "asked for a test message on the Matrix channel matrix.example.org, room \
+             #moving:example.org",
+        ] {
+            assert!(audit.contains(detail), "{detail}: {audit}");
+        }
+        assert!(!audit.contains("syt_YWxleA_secret"), "{audit}");
+    }
+
+    #[test]
+    fn channels_take_the_live_events_and_audit_actions_ticked_for_them() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (alex, alex_csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let ticked = EventsEntry {
+            live: vec![crate::events::Live::Connected],
+            actions: vec!["vpn.user.add".to_owned()],
+        };
+        assert_eq!(
+            add_channel_taking(&mut fixture, &alex, &alex_csrf, hook(1), ticked.clone()),
+            Response::Done
+        );
+        let add_sam = AdminChange::Add {
+            name: "sam".to_owned(),
+            role: Role::Operator,
+        };
+        let password = one_time(change_admin(&mut fixture, &alex, &alex_csrf, add_sam));
+        let (sam, sam_csrf, _scope) = signed_in(fixture.login("sam", &password, LAN, MOMENT));
+        let refused = add_channel_taking(&mut fixture, &sam, &sam_csrf, hook(2), ticked);
+        assert!(
+            matches!(&refused, Response::Invalid { message } if message.contains("only owners")),
+            "{refused:?}"
+        );
+        let live_only = EventsEntry {
+            live: vec![crate::events::Live::Connected],
+            actions: Vec::new(),
+        };
+        assert_eq!(
+            add_channel_taking(&mut fixture, &sam, &sam_csrf, hook(2), live_only),
+            Response::Done
+        );
+        assert!(sent(&mut fixture, MOMENT).is_empty());
+        let started = Event {
+            time: MOMENT,
+            what: What::Connected {
+                user: "riley".to_owned(),
+                group: Some("staff".to_owned()),
+                session: Some(7),
+                from: Some("192.168.255.40".to_owned()),
+                vpn_ipv4: Some("10.10.0.5".to_owned()),
+                vpn_ipv6: None,
+                client: None,
+                method: None,
+                device: None,
+            },
+        };
+        fixture
+            .service
+            .record_events(MOMENT, vec![started])
+            .unwrap();
+        fixture
+            .service
+            .audit
+            .record(
+                MOMENT,
+                "alex",
+                "192.168.1.5",
+                "vpn.user.add",
+                Outcome::Allowed,
+                "added bob",
+            )
+            .unwrap();
+        let mut messages = sent(&mut fixture, MOMENT);
+        messages.sort();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[0].starts_with("alex: ")
+                && messages[0].contains("Session started: riley")
+                && messages[0].contains("vpn.user.add: alex"),
+            "{messages:?}"
+        );
+        assert!(
+            messages[1].starts_with("sam: ")
+                && messages[1].contains("Session started: riley")
+                && !messages[1].contains("vpn.user.add"),
+            "{messages:?}"
+        );
+        let view = alerts_of(&mut fixture, &alex);
+        assert_eq!(
+            view.channels[0]
+                .events
+                .as_ref()
+                .map(|events| events.count()),
+            Some(2)
+        );
+        let none = Request::SetChannelEvents {
+            session: alex.clone(),
+            csrf: alex_csrf.clone(),
+            id: view.channels[0].id,
+            events: EventsEntry::default(),
+        };
+        assert_eq!(fixture.service.handle(none, MOMENT), Response::Done);
+        fixture
+            .service
+            .audit
+            .record(
+                MOMENT + 60,
+                "alex",
+                "192.168.1.5",
+                "vpn.user.add",
+                Outcome::Allowed,
+                "added kai",
+            )
+            .unwrap();
+        assert!(sent(&mut fixture, MOMENT + 120).is_empty());
+        let audit = fixture.audit();
+        for detail in [
+            "added a webhook channel taking the events connected, vpn.user.add: hooks.example.com",
+            "only owners can choose audit log events",
+            "chose no events for the webhook channel hooks.example.com …ijkl",
+        ] {
+            assert!(audit.contains(detail), "{detail}: {audit}");
+        }
     }
 
     #[test]
@@ -13978,12 +18360,12 @@ mod tests {
             port: 8445,
             host: None,
             data_dir: dir.clone(),
-            places: crate::replication::Places {
-                config_dir: dir.clone(),
-                data_dir: dir.clone(),
-                passwd_file: dir.join("ocpasswd"),
-                otp_file: dir.join("users.oath"),
-            },
+            places: crate::replication::Places::in_config_dir(
+                dir.clone(),
+                dir.clone(),
+                dir.join("ocpasswd"),
+                dir.join("users.oath"),
+            ),
             certificates: Box::new(crate::cluster::Fake),
             started: MOMENT,
             timings: crate::failover::Timings::DEFAULT,
@@ -14019,8 +18401,8 @@ mod tests {
         certificate: &str,
         exchange: roles::Exchange,
         now: u64,
-    ) -> crate::peer::Answer {
-        let answer = to.service.failover_answer(
+    ) -> crate::peer::Reply {
+        let reply = to.service.failover_reply(
             Some(&crate::peer::fingerprint_of(certificate).unwrap()),
             "192.0.2.9".parse().unwrap(),
             exchange.request.clone(),
@@ -14030,12 +18412,182 @@ mod tests {
             .failover_heard(
                 vec![roles::Heard {
                     exchange,
-                    answer: Ok(answer.clone()),
+                    reply: Ok(reply.clone()),
                 }],
                 now,
             )
             .unwrap();
-        answer
+        reply
+    }
+
+    /// The failover certificate `fixture`'s server presents now.
+    fn presented(fixture: &Fixture) -> String {
+        fs::read_to_string(fixture.dir.path().join("failover").join("member.pem")).unwrap()
+    }
+
+    /// The failover CA `fixture`'s server trusts as the cluster's.
+    fn cluster_ca(fixture: &Fixture) -> String {
+        fs::read_to_string(fixture.dir.path().join("failover").join("ca.pem")).unwrap()
+    }
+
+    /// Whether `fixture`'s server has a replacement of the failover CA
+    /// under way.
+    fn rotating(fixture: &Fixture) -> bool {
+        let member = fixture.service.membership().unwrap();
+        member.cluster.rotation.is_some()
+    }
+
+    /// Makes the cluster's certificates of `fixture` real ones, on P-384
+    /// keys.
+    fn real_certificates(fixture: &mut Fixture) {
+        fixture.service.failover.as_mut().unwrap().certificates =
+            Box::new(crate::cluster::System {
+                key_type: crate::config::KeyType::P384,
+            });
+    }
+
+    /// One beat of the primary `primary` and the replica `replica` at `now`:
+    /// every exchange of the primary's reaches the replica, then the
+    /// replica's pull reaches the primary, each finding a certificate the
+    /// sender accepts.
+    fn beat_both(primary: &mut Fixture, replica: &mut Fixture, now: u64) {
+        use crate::peer::fingerprint_of;
+        let beat = primary.service.failover_beat(now).unwrap().unwrap();
+        for exchange in beat.exchanges {
+            let finds = fingerprint_of(&presented(replica)).unwrap();
+            assert!(exchange.accept.contains(&finds), "at {now}");
+            let certificate = presented(primary);
+            deliver(primary, replica, &certificate, exchange, now);
+        }
+        let pull = next_exchange(replica, now, is_pull);
+        let finds = fingerprint_of(&presented(primary)).unwrap();
+        assert!(pull.accept.contains(&finds), "at {now}");
+        let certificate = presented(replica);
+        deliver(replica, primary, &certificate, pull, now);
+    }
+
+    #[test]
+    fn a_replica_promoted_while_the_failover_ca_is_replaced_continues_the_replacement() {
+        let mut alpha = Fixture::new(|_| {});
+        in_cluster(&mut alpha, "alpha");
+        let mut beta = Fixture::new(|_| {});
+        in_cluster(&mut beta, "beta");
+        real_certificates(&mut alpha);
+        real_certificates(&mut beta);
+        let pull = next_exchange(&mut beta, MOMENT, is_pull);
+        let certificate = presented(&beta);
+        deliver(&mut beta, &mut alpha, &certificate, pull, MOMENT);
+        let (session, csrf, _scope) = signed_in(alpha.login("alex", PASSWORD, LAN, MOMENT));
+        let replace = Request::ReplaceFailoverCa { session, csrf };
+        assert_eq!(alpha.service.handle(replace, MOMENT), Response::Done);
+        let old_ca = cluster_ca(&alpha);
+        let mut now = MOMENT;
+        for _ in 0..2 {
+            now += 3;
+            beat_both(&mut alpha, &mut beta, now);
+        }
+        let (session, csrf, _scope) = signed_in(beta.login("alex", PASSWORD, LAN, now));
+        let promote = Request::Promote { session, csrf };
+        assert_eq!(beta.service.handle(promote, now), Response::Done);
+        while beta.service.failover_role() != "primary" {
+            assert!(now < MOMENT + 60, "beta did not take the role");
+            now += 3;
+            beta.service.failover_beat(now).unwrap();
+        }
+        assert!(rotating(&beta), "the promoted server has the record");
+        let mut beats = 0;
+        while rotating(&alpha) || rotating(&beta) {
+            assert!(
+                beats < 12,
+                "the replacement is still under way after {beats} beats"
+            );
+            beats += 1;
+            now += 3;
+            beat_both(&mut beta, &mut alpha, now);
+        }
+        assert_eq!(alpha.service.failover_role(), "replica");
+        assert_ne!(cluster_ca(&beta), old_ca);
+        assert_eq!(cluster_ca(&alpha), cluster_ca(&beta));
+        let audit = beta.audit();
+        for action in ["failover.ca.retire", "failover.ca.done"] {
+            assert!(audit.contains(action), "{action}: {audit}");
+        }
+    }
+
+    #[test]
+    fn the_primary_replaces_the_failover_ca_and_each_server_moves_to_it_beat_by_beat() {
+        use crate::failover::Kind;
+        use crate::peer::fingerprint_of;
+        let mut alpha = Fixture::new(|_| {});
+        in_cluster(&mut alpha, "alpha");
+        let mut beta = Fixture::new(|_| {});
+        in_cluster(&mut beta, "beta");
+        real_certificates(&mut alpha);
+        real_certificates(&mut beta);
+        let (session, csrf, _scope) = signed_in(alpha.login("alex", PASSWORD, LAN, MOMENT));
+        let replace = Request::ReplaceFailoverCa {
+            session: session.clone(),
+            csrf: csrf.clone(),
+        };
+        let token = Request::MakeJoinToken {
+            session,
+            csrf,
+            kind: Kind::Server,
+        };
+        let silent = alpha.service.handle(replace.clone(), MOMENT);
+        let refused = matches!(&silent, Response::Invalid { message } if message.contains("beta did not reply"));
+        assert!(refused, "{silent:?}");
+        let pull = next_exchange(&mut beta, MOMENT, is_pull);
+        let certificate = presented(&beta);
+        deliver(&mut beta, &mut alpha, &certificate, pull, MOMENT);
+        alpha.service.handle(token.clone(), MOMENT);
+        let old_ca = cluster_ca(&alpha);
+        assert_eq!(alpha.service.handle(replace, MOMENT), Response::Done);
+        let tokens = alpha.service.membership().unwrap().cluster.tokens(MOMENT);
+        assert!(
+            tokens.unwrap().is_empty(),
+            "a token pins alpha's old certificate"
+        );
+        let refused = alpha.service.handle(token, MOMENT);
+        let waits =
+            matches!(&refused, Response::Invalid { message } if message.contains("being replaced"));
+        assert!(waits, "{refused:?}");
+        let mut now = MOMENT;
+        let mut beats = 0;
+        while rotating(&alpha) || rotating(&beta) {
+            assert!(
+                beats < 12,
+                "the replacement is still under way after {beats} beats"
+            );
+            beats += 1;
+            now += 3;
+            beat_both(&mut alpha, &mut beta, now);
+        }
+        assert_ne!(cluster_ca(&alpha), old_ca);
+        assert_eq!(cluster_ca(&beta), cluster_ca(&alpha));
+        for name in ["alpha", "beta"] {
+            let member_fixture = match name {
+                "alpha" => &alpha,
+                _beta => &beta,
+            };
+            let renewed = fingerprint_of(&presented(member_fixture)).unwrap();
+            for viewer in [&alpha, &beta] {
+                let cluster = &viewer.service.membership().unwrap().cluster;
+                assert_eq!(cluster.member(name).unwrap().fingerprint, renewed, "{name}");
+            }
+        }
+        let audit = alpha.audit();
+        for action in [
+            "failover.ca.replace",
+            "failover.ca.retire",
+            "failover.ca.done",
+        ] {
+            assert!(audit.contains(action), "{action}: {audit}");
+        }
+        let pull = next_exchange(&mut beta, now + 3, is_pull);
+        let certificate = presented(&beta);
+        let reply = deliver(&mut beta, &mut alpha, &certificate, pull, now + 3);
+        assert!(matches!(reply, crate::peer::Reply::Changes(_)), "{reply:?}");
     }
 
     #[test]
@@ -14057,9 +18609,9 @@ mod tests {
         assert_eq!(replica.service.audit.outbox().unwrap().pending().len(), 2);
         let pull = next_exchange(&mut replica, MOMENT, is_pull);
         let again = pull.request.clone();
-        let answer = deliver(&mut replica, &mut primary, fixtures::beta(), pull, MOMENT);
-        let changes = matches!(answer, crate::peer::Answer::Changes(_));
-        assert!(changes, "{answer:?}");
+        let reply = deliver(&mut replica, &mut primary, fixtures::beta(), pull, MOMENT);
+        let changes = matches!(reply, crate::peer::Reply::Changes(_));
+        assert!(changes, "{reply:?}");
         assert_eq!(
             fs::read_to_string(replica.dir.path().join("config-per-user").join("sam")).unwrap(),
             "route = 10.9.0.0/16\n"
@@ -14068,10 +18620,10 @@ mod tests {
         let audit = primary.audit();
         assert!(audit.contains("\"server\":\"beta\""), "{audit}");
         assert!(replica.service.audit.outbox().unwrap().pending().is_empty());
-        let (taken, held) = (replica.stored(), primary.stored());
+        let (taken, original) = (replica.stored(), primary.stored());
         assert_eq!(taken.failed_logins, 1);
-        assert_eq!(taken.password_hash, held.password_hash);
-        primary.service.failover_answer(
+        assert_eq!(taken.password_hash, original.password_hash);
+        primary.service.failover_reply(
             Some(&crate::peer::fingerprint_of(fixtures::beta()).unwrap()),
             "192.0.2.9".parse().unwrap(),
             again,
@@ -14079,6 +18631,54 @@ mod tests {
         );
         assert_eq!(primary.stored().failed_logins, 1);
         assert_eq!(primary.audit().matches("\"server\":\"beta\"").count(), 1);
+    }
+
+    #[test]
+    fn a_replica_issues_its_panel_certificate_again_from_the_ca_its_primary_retired_to() {
+        use crate::failover_fixtures as fixtures;
+        let mut primary = Fixture::new(|_| {});
+        in_cluster(&mut primary, "alpha");
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        let image = TestDir::new();
+        let [_server, panel] = crate::imageca::tests::image_with_panel(image.path());
+        for fixture in [&primary, &replica] {
+            let certs = fixture.dir.path().join("certs");
+            fs::create_dir_all(&certs).unwrap();
+            for name in ["ca.pem", "ca-key.pem"] {
+                fs::copy(image.path().join(name), certs.join(name)).unwrap();
+            }
+        }
+        let ca = replica.dir.path().join("certs").join("ca.pem");
+        for file in &mut replica.service.certificate_files {
+            match file.slot {
+                Slot::ImageCa => file.path = ca.clone(),
+                Slot::Panel => {
+                    file.path = panel.certificate.clone();
+                    file.maker = Maker::Marked(panel.marker.clone().unwrap());
+                }
+                _ => {}
+            }
+        }
+        let pin = kit::key_pin(&fs::read_to_string(&panel.certificate).unwrap()).unwrap();
+        let primary_ca = primary.dir.path().join("certs").join("ca.pem");
+        let files = crate::imageca::Files::of(&primary_ca);
+        let now = crate::clock::now().unwrap();
+        files.replace(crate::config::KeyType::P384, now).unwrap();
+        files.retire(&[], now).unwrap();
+        let new_ca = fs::read_to_string(&primary_ca).unwrap();
+        let marker = panel.marker.as_deref().unwrap();
+        let from_new_ca =
+            || crate::imageca::tests::from_and_recorded(&panel.certificate, marker, &new_ca);
+        assert_eq!(from_new_ca(), (false, true));
+        let pull = next_exchange(&mut replica, MOMENT, is_pull);
+        let reply = deliver(&mut replica, &mut primary, fixtures::beta(), pull, MOMENT);
+        let changes = matches!(reply, crate::peer::Reply::Changes(_));
+        assert!(changes, "{reply:?}");
+        assert_eq!(fs::read_to_string(&ca).unwrap(), new_ca);
+        assert_eq!(from_new_ca(), (true, true));
+        let renewed = fs::read_to_string(&panel.certificate).unwrap();
+        assert_eq!(kit::key_pin(&renewed).unwrap(), pin);
     }
 
     #[test]
@@ -14311,7 +18911,7 @@ mod tests {
     }
 
     #[test]
-    fn a_portal_passkey_is_held_to_both_lockouts_and_refused_for_a_locked_user() {
+    fn a_portal_passkey_is_subject_to_both_lockouts_and_refused_for_a_locked_user() {
         let mut fixture = Fixture::new(|_admin| {});
         let mut browser = crate::passkey::tests::Browser::at(PORTAL_ORIGIN);
         let key = portal_passkey_for(&fixture, &mut browser, "riley", "Key");
@@ -14918,8 +19518,8 @@ mod tests {
             }
             other => panic!("the kit was not emailed: {other:?}"),
         }
-        let sent = mailed();
-        let [(address, subject, text)] = &sent[..] else {
+        let sent = mailed_with_files();
+        let [((address, subject, text), files)] = &sent[..] else {
             panic!("expected one email, got {sent:?}");
         };
         assert_eq!(
@@ -14932,6 +19532,35 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(&kit.pin), "{text}");
+        let ca = (crate::imageca::FILE.to_owned(), kit::SAMPLE_CERT.to_owned());
+        assert_eq!(files, std::slice::from_ref(&ca));
+        assert!(
+            text.contains("certificate authority is attached as ca.crt, for clients"),
+            "{text}"
+        );
+        fs::write(fixture.dir.path().join("ca-next.pem"), "replacing\n").unwrap();
+        fixture
+            .service
+            .handle(email(false, "sam@example.com"), MOMENT);
+        let sent = mailed_with_files();
+        let [((_, _, text), files)] = &sent[..] else {
+            panic!("expected one email, got {sent:?}");
+        };
+        assert_eq!(
+            files,
+            &[
+                ca,
+                (
+                    crate::imageca::NEXT_FILE.to_owned(),
+                    "replacing\n".to_owned()
+                )
+            ]
+        );
+        assert!(
+            text.contains("attached as ca.crt, and the one replacing it soon as ca-new.crt"),
+            "{text}"
+        );
+        fs::remove_file(fixture.dir.path().join("ca-next.pem")).unwrap();
         fixture
             .service
             .handle(email(true, "sam@example.com"), MOMENT);
@@ -15001,7 +19630,7 @@ mod tests {
             day_total(&replica.service.quotas.usage, "alex", when),
             counted
         );
-        let held_before = day_total(
+        let total_before = day_total(
             &quota::Usage::read(&usage_file(&primary)).unwrap(),
             "alex",
             when,
@@ -15014,10 +19643,10 @@ mod tests {
             pull,
             MOMENT + 61,
         );
-        let held = quota::Usage::read(&usage_file(&primary)).unwrap();
-        assert_eq!(day_total(&held, "alex", when), held_before + counted);
-        assert_eq!(replica.service.quotas.usage, held);
-        assert_eq!(quota::Usage::read(&usage_file(&replica)).unwrap(), held);
+        let usage = quota::Usage::read(&usage_file(&primary)).unwrap();
+        assert_eq!(day_total(&usage, "alex", when), total_before + counted);
+        assert_eq!(replica.service.quotas.usage, usage);
+        assert_eq!(quota::Usage::read(&usage_file(&replica)).unwrap(), usage);
         assert!(replica.service.audit.outbox().unwrap().pending().is_empty());
         primary.service.keep_quotas(MOMENT + 62, &[]).unwrap();
         let audit = primary.audit();
@@ -15120,7 +19749,7 @@ mod tests {
     #[test]
     fn an_owner_promotes_a_replica_through_its_primarys_handover() {
         use crate::failover_fixtures as fixtures;
-        use crate::peer::{Answer, Request as PeerRequest};
+        use crate::peer::{Reply, Request as PeerRequest};
         let mut primary = Fixture::new(|_| {});
         in_cluster(&mut primary, "alpha");
         let mut replica = Fixture::new(|_| {});
@@ -15146,7 +19775,7 @@ mod tests {
                 handover,
                 MOMENT + 2
             ),
-            Answer::HandingOver
+            Reply::HandingOver
         );
         let refusing = primary.service.refusing_changes(MOMENT + 2).unwrap();
         assert!(refusing.contains("handing its role to beta"), "{refusing}");
@@ -15159,8 +19788,8 @@ mod tests {
         }
         assert_eq!(primary.service.failover_role(), "replica");
         let pull = next_exchange(&mut replica, now, is_pull);
-        let answer = deliver(&mut replica, &mut primary, fixtures::beta(), pull, now);
-        assert!(matches!(answer, Answer::NotPrimary { .. }), "{answer:?}");
+        let reply = deliver(&mut replica, &mut primary, fixtures::beta(), pull, now);
+        assert!(matches!(reply, Reply::NotPrimary { .. }), "{reply:?}");
         assert_eq!(replica.service.failover_role(), "primary");
         let refusing = primary.service.refusing_changes(now).unwrap();
         assert!(refusing.contains("replica of beta"), "{refusing}");
@@ -15173,7 +19802,7 @@ mod tests {
      {
         use crate::failover::{Ask, Promotion, Term, Timings, Witness};
         use crate::failover_fixtures as fixtures;
-        use crate::peer::{Answer, Request as PeerRequest};
+        use crate::peer::{Reply, Request as PeerRequest};
         const PROMOTE_AFTER: u64 = Timings::DEFAULT.promote_after;
         const FAIL_BACK_AFTER: u64 = Timings::DEFAULT.fail_back_after;
         let mut alpha = Fixture::new(|_| {});
@@ -15186,7 +19815,8 @@ mod tests {
             PeerRequest::Status { .. }
             | PeerRequest::Pull(_)
             | PeerRequest::HandOver { .. }
-            | PeerRequest::Join { .. } => None,
+            | PeerRequest::Join { .. }
+            | PeerRequest::Renew { .. } => None,
         };
         let lost = MOMENT + PROMOTE_AFTER;
         let beat = beta.service.failover_beat(lost).unwrap().unwrap();
@@ -15208,7 +19838,7 @@ mod tests {
             .failover_heard(
                 vec![roles::Heard {
                     exchange: asked,
-                    answer: Ok(Answer::Granted {
+                    reply: Ok(Reply::Granted {
                         term: promoted.clone(),
                     }),
                 }],
@@ -15216,7 +19846,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(beta.service.failover_role(), "primary");
-        alpha.service.failover_answer(
+        alpha.service.failover_reply(
             Some(&crate::peer::fingerprint_of(fixtures::beta()).unwrap()),
             "192.0.2.9".parse().unwrap(),
             PeerRequest::Status {
@@ -15254,7 +19884,7 @@ mod tests {
         now = since + FAIL_BACK_AFTER;
         assert_eq!(
             deliver(&mut alpha, &mut beta, fixtures::alpha(), back, now),
-            Answer::HandingOver
+            Reply::HandingOver
         );
         let mut handed = None;
         for _ in 0..5 {
@@ -15280,7 +19910,7 @@ mod tests {
             .failover_heard(
                 vec![roles::Heard {
                     exchange: handed,
-                    answer: Ok(Answer::Granted { term: back }),
+                    reply: Ok(Reply::Granted { term: back }),
                 }],
                 now,
             )
@@ -15308,8 +19938,8 @@ mod tests {
         certificate: &str,
         request: crate::peer::Request,
         now: u64,
-    ) -> crate::peer::Answer {
-        to.service.failover_answer(
+    ) -> crate::peer::Reply {
+        to.service.failover_reply(
             Some(&crate::peer::fingerprint_of(certificate).unwrap()),
             "192.0.2.9".parse().unwrap(),
             request,
@@ -15317,17 +19947,17 @@ mod tests {
         )
     }
 
-    /// Gives `fixture` `answer` to the pull of its beat at `now`, and returns
+    /// Gives `fixture` `reply` to the pull of its beat at `now`, and returns
     /// the failure it reports.
-    fn pull_answered(
+    fn pull_replied(
         fixture: &mut Fixture,
-        answer: Result<crate::peer::Answer, String>,
+        reply: Result<crate::peer::Reply, String>,
         now: u64,
     ) -> String {
         let exchange = next_exchange(fixture, now, is_pull);
         fixture
             .service
-            .failover_heard(vec![roles::Heard { exchange, answer }], now)
+            .failover_heard(vec![roles::Heard { exchange, reply }], now)
             .unwrap_err()
     }
 
@@ -15363,7 +19993,7 @@ mod tests {
     #[test]
     fn a_primary_takes_no_pull_from_a_replica_on_another_version_and_says_which_to_upgrade() {
         use crate::failover_fixtures as fixtures;
-        use crate::peer::{Answer, Versions};
+        use crate::peer::{Reply, Versions};
         let own = Versions::own();
         let mut primary = Fixture::new(|_| {});
         in_cluster(&mut primary, "alpha");
@@ -15381,7 +20011,7 @@ mod tests {
         );
         assert_eq!(
             asked_by(&mut primary, fixtures::beta(), pull.request, MOMENT),
-            Answer::other_version()
+            Reply::other_version()
         );
         assert_eq!(
             member_problem(&mut primary, "beta", MOMENT),
@@ -15393,7 +20023,7 @@ mod tests {
         let pull = with_version(next_exchange(&mut replica, MOMENT + 1, is_pull), None);
         assert_eq!(
             asked_by(&mut primary, fixtures::beta(), pull.request, MOMENT + 1),
-            Answer::Refused {
+            Reply::Refused {
                 reason: format!(
                     "this primary runs {own}, newer than this server's image, so syncing waits: \
                      upgrade this server"
@@ -15410,14 +20040,14 @@ mod tests {
         assert_eq!(primary.stored().failed_logins, 0);
         assert!(!routes(&replica).exists());
         let pull = next_exchange(&mut replica, MOMENT + 2, is_pull);
-        let answer = deliver(
+        let reply = deliver(
             &mut replica,
             &mut primary,
             fixtures::beta(),
             pull,
             MOMENT + 2,
         );
-        assert!(matches!(answer, Answer::Changes(_)), "{answer:?}");
+        assert!(matches!(reply, Reply::Changes(_)), "{reply:?}");
         assert_eq!(primary.stored().failed_logins, 1);
         assert!(routes(&replica).exists());
         assert_eq!(member_problem(&mut primary, "beta", MOMENT + 2), None);
@@ -15426,7 +20056,7 @@ mod tests {
     #[test]
     fn a_primary_takes_a_join_only_from_a_server_on_its_version() {
         use crate::failover::Kind;
-        use crate::peer::{Answer, Request as PeerRequest, VERSION, Versions};
+        use crate::peer::{Reply, Request as PeerRequest, VERSION, Versions};
         let mut primary = Fixture::new(|_| {});
         in_cluster(&mut primary, "alpha");
         let mut join = |kind: Kind, version: Option<&str>| {
@@ -15443,12 +20073,12 @@ mod tests {
             };
             primary
                 .service
-                .failover_answer(None, "192.0.2.9".parse().unwrap(), request, MOMENT)
+                .failover_reply(None, "192.0.2.9".parse().unwrap(), request, MOMENT)
         };
-        assert_eq!(join(Kind::Server, Some("999.0.0")), Answer::other_version());
+        assert_eq!(join(Kind::Server, Some("999.0.0")), Reply::other_version());
         assert_eq!(
             join(Kind::Server, None),
-            Answer::Refused {
+            Reply::Refused {
                 reason: format!(
                     "this primary runs {}, newer than this server's image, so it cannot join: \
                      upgrade this server",
@@ -15458,7 +20088,7 @@ mod tests {
         );
         for (kind, version) in [(Kind::Server, Some(VERSION)), (Kind::Witness, None)] {
             match join(kind, version) {
-                Answer::Refused { reason } => assert!(
+                Reply::Refused { reason } => assert!(
                     reason.starts_with("the join token is not one this server made"),
                     "{reason}"
                 ),
@@ -15470,7 +20100,7 @@ mod tests {
     #[test]
     fn a_primary_hands_its_role_to_no_replica_on_another_version() {
         use crate::failover_fixtures as fixtures;
-        use crate::peer::{Answer, Request as PeerRequest, Versions};
+        use crate::peer::{Reply, Request as PeerRequest, Versions};
         let mut primary = Fixture::new(|_| {});
         in_cluster(&mut primary, "alpha");
         let mut replica = Fixture::new(|_| {});
@@ -15480,7 +20110,7 @@ mod tests {
         let handover = PeerRequest::HandOver { failback: false };
         assert_eq!(
             asked_by(&mut primary, fixtures::beta(), handover.clone(), MOMENT + 1),
-            Answer::Refused {
+            Reply::Refused {
                 reason: format!(
                     "this primary runs {} and this server runs an older image, so the role is \
                      not handed over until both run the same ocpanel version",
@@ -15499,7 +20129,7 @@ mod tests {
         );
         assert_eq!(
             asked_by(&mut primary, fixtures::beta(), handover, MOMENT + 3),
-            Answer::HandingOver
+            Reply::HandingOver
         );
     }
 
@@ -15507,7 +20137,7 @@ mod tests {
     fn a_replica_whose_primary_runs_another_version_hears_it_and_asks_for_no_promotion() {
         use crate::failover::Timings;
         use crate::failover_fixtures as fixtures;
-        use crate::peer::{Answer, Request as PeerRequest, SENT_NOTHING, Versions};
+        use crate::peer::{Reply, Request as PeerRequest, SENT_NOTHING, Versions};
         let own = Versions::own();
         let mut primary = Fixture::new(|_| {});
         in_cluster_of(&mut primary, "alpha", true);
@@ -15516,12 +20146,12 @@ mod tests {
         let pull = next_exchange(&mut replica, MOMENT, is_pull);
         deliver(&mut replica, &mut primary, fixtures::beta(), pull, MOMENT);
         assert_eq!(primary_state(&replica), (Some(MOMENT), Some(MOMENT), None));
-        let newer = Answer::OtherVersion {
+        let newer = Reply::OtherVersion {
             version: "0.1.0".to_owned(),
             image: Some("2.9.0".to_owned()),
         };
         assert_eq!(
-            pull_answered(&mut replica, Ok(newer), MOMENT + 1),
+            pull_replied(&mut replica, Ok(newer), MOMENT + 1),
             format!(
                 "alpha: syncing waits because alpha runs image 2.9.0 (ocpanel 0.1.0) and this \
                  server runs {own}: upgrade alpha, or promote this server first"
@@ -15534,9 +20164,9 @@ mod tests {
         let late = MOMENT + 1 + Timings::DEFAULT.promote_after;
         let closed = Err(format!("alpha.example:8445: {SENT_NOTHING}"));
         assert_eq!(
-            pull_answered(&mut replica, closed, late - 1),
+            pull_replied(&mut replica, closed, late - 1),
             format!(
-                "alpha: syncing waits because alpha runs an image older than this server's \
+                "alpha: syncing waits because alpha runs an older version than this server's \
                  {own}: upgrade alpha, or promote this server first"
             )
         );
@@ -15552,11 +20182,11 @@ mod tests {
             )
         });
         assert!(!asks);
-        let older = Answer::OtherVersion {
+        let older = Reply::OtherVersion {
             version: "999.0.0".to_owned(),
             image: Some("4.0.0".to_owned()),
         };
-        assert!(pull_answered(&mut replica, Ok(older), late).ends_with("upgrade this server"));
+        assert!(pull_replied(&mut replica, Ok(older), late).ends_with("upgrade this server"));
         let pull = next_exchange(&mut replica, late + 1, is_pull);
         deliver(&mut replica, &mut primary, fixtures::beta(), pull, late + 1);
         assert_eq!(primary_state(&replica).2, None);
@@ -15565,13 +20195,13 @@ mod tests {
     #[test]
     fn an_owner_promotes_a_replica_whose_primary_runs_another_version_without_a_handover() {
         use crate::failover_fixtures as fixtures;
-        use crate::peer::{Answer, Request as PeerRequest, SENT_NOTHING, Versions};
+        use crate::peer::{Reply, Request as PeerRequest, SENT_NOTHING, Versions};
         let mut primary = Fixture::new(|_| {});
         in_cluster(&mut primary, "alpha");
         let mut replica = Fixture::new(|_| {});
         in_cluster(&mut replica, "beta");
         let closed = Err(format!("alpha.example:8445: {SENT_NOTHING}"));
-        pull_answered(&mut replica, closed, MOMENT);
+        pull_replied(&mut replica, closed, MOMENT);
         let (session, csrf, _) = signed_in(replica.login("alex", PASSWORD, LAN, MOMENT + 1));
         assert_eq!(
             replica
@@ -15597,7 +20227,7 @@ mod tests {
         let pull = with_version(next_exchange(&mut primary, MOMENT + 3, is_pull), None);
         assert_eq!(
             asked_by(&mut replica, fixtures::alpha(), pull.request, MOMENT + 3),
-            Answer::Refused {
+            Reply::Refused {
                 reason: format!(
                     "this primary runs {}, newer than this server's image, so syncing waits: \
                      upgrade this server",
@@ -15610,14 +20240,14 @@ mod tests {
     #[test]
     fn the_witness_promotes_a_replica_whose_primary_runs_another_version() {
         use crate::failover::{Ask, Promotion, Term, Timings, Witness};
-        use crate::peer::{Answer, Request as PeerRequest};
+        use crate::peer::{Reply, Request as PeerRequest};
         let mut replica = Fixture::new(|_| {});
         in_cluster_of(&mut replica, "beta", true);
-        let newer = Answer::OtherVersion {
+        let newer = Reply::OtherVersion {
             version: "0.1.0".to_owned(),
             image: Some("2.9.0".to_owned()),
         };
-        pull_answered(&mut replica, Ok(newer), MOMENT);
+        pull_replied(&mut replica, Ok(newer), MOMENT);
         let (session, csrf, _) = signed_in(replica.login("alex", PASSWORD, LAN, MOMENT + 1));
         assert_eq!(
             replica
@@ -15656,7 +20286,7 @@ mod tests {
             .failover_heard(
                 vec![roles::Heard {
                     exchange: asked,
-                    answer: Ok(Answer::Granted { term }),
+                    reply: Ok(Reply::Granted { term }),
                 }],
                 MOMENT + 2,
             )
@@ -15679,14 +20309,14 @@ mod tests {
             digest: String::new(),
             members: Vec::new(),
         };
-        new.service.failover_answer(
+        new.service.failover_reply(
             Some(&crate::peer::fingerprint_of(fixtures::alpha()).unwrap()),
             "192.0.2.9".parse().unwrap(),
             status.clone(),
             MOMENT,
         );
         assert_eq!(new.service.failover_role(), "primary");
-        old.service.failover_answer(
+        old.service.failover_reply(
             Some(&crate::peer::fingerprint_of(fixtures::beta()).unwrap()),
             "192.0.2.9".parse().unwrap(),
             status,
@@ -15943,13 +20573,7 @@ mod tests {
     /// Runs `request` the way the helper's connections do: its slow part
     /// between a begin and a finish.
     fn slowly(fixture: &mut Fixture, request: Request) -> Response {
-        match fixture.service.begin(request, MOMENT) {
-            slow::Step::Answered(response) => response,
-            slow::Step::Slow(work) => {
-                let done = work.run();
-                fixture.service.finish(done, MOMENT)
-            }
-        }
+        answer_as_helper(fixture, request, MOMENT, |_service| {}).0
     }
 
     /// Reads the made backup `id` whole, a piece at a time.
@@ -16240,6 +20864,1451 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_check_restarts_the_portal_idle_timer_only_on_input_unless_the_setting_is_on() {
+        let mut fixture = Fixture::new(|_| {});
+        let (idle, _max) = fixture.service.sessions.limits();
+        let before = MOMENT + idle - 10;
+        let after = MOMENT + idle + 10;
+        let sign_in =
+            |fixture: &mut Fixture| match portal_login(fixture, "sam", "sam-password", None, VPN) {
+                PortalResponse::SignedIn { session, .. } => session,
+                other => panic!("sam was not signed in: {other:?}"),
+            };
+        let check = |fixture: &mut Fixture, token: &str, active: bool, now: u64| {
+            fixture
+                .service
+                .connection_session(token, active, now)
+                .unwrap()
+                .is_some()
+        };
+
+        let idle_tab = sign_in(&mut fixture);
+        assert!(check(&mut fixture, &idle_tab, false, before));
+        assert!(!check(&mut fixture, &idle_tab, false, after));
+        assert_eq!(
+            fixture.service.connection_refused(&idle_tab, after),
+            PortalResponse::Expired
+        );
+
+        let typing = sign_in(&mut fixture);
+        assert!(check(&mut fixture, &typing, true, before));
+        assert!(check(&mut fixture, &typing, false, after));
+        assert_eq!(
+            fixture.service.connection_refused(&typing, after),
+            PortalResponse::Denied
+        );
+
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        record(
+            &fixture,
+            "PORTAL_CONNECTIONS_KEEP_ALIVE\treload\tdefault\tfalse\n",
+        );
+        let keep = |value| [("PORTAL_CONNECTIONS_KEEP_ALIVE", value)];
+        match change_settings(&mut fixture, &session, &csrf, &keep("maybe")) {
+            Response::Invalid { message } => {
+                assert!(message.contains("true or false"), "{message}");
+            }
+            other => panic!("a keep-alive setting of maybe was saved: {other:?}"),
+        }
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &keep("true")),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("set PORTAL_CONNECTIONS_KEEP_ALIVE to true; applied at once")
+        );
+        let open_tab = sign_in(&mut fixture);
+        assert!(check(&mut fixture, &open_tab, false, before));
+        assert!(check(&mut fixture, &open_tab, false, after));
+    }
+
+    #[test]
+    fn the_signing_key_is_replaced_at_the_interval_the_setting_names() {
+        const DAY: u64 = 86_400;
+        let mut fixture = Fixture::new(|_| {});
+        fixture.service.onboarding.portal = Some("https://vpn.example.com:8444".to_owned());
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        record(&fixture, "OIDC_KEY_ROTATION_DAYS\treload\tdefault\t90\n");
+        let days = |value| [("OIDC_KEY_ROTATION_DAYS", value)];
+        for out_of_range in ["6", "366"] {
+            match change_settings(&mut fixture, &session, &csrf, &days(out_of_range)) {
+                Response::Invalid { message } => {
+                    assert!(message.contains("from 7 to 365 days"), "{message}");
+                }
+                other => panic!("a {out_of_range}-day interval was saved: {other:?}"),
+            }
+        }
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &days("30")),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("set OIDC_KEY_ROTATION_DAYS to 30; applied at once")
+        );
+        let keys = |fixture: &mut Fixture, now: u64| match fixture.service.handle(
+            Request::Portal {
+                request: PortalRequest::OidcPublic,
+            },
+            now,
+        ) {
+            Response::Portal {
+                response: PortalResponse::OidcPublic { jwks, .. },
+            } => jwks.matches("\"kid\"").count(),
+            other => panic!("no key set: {other:?}"),
+        };
+        assert_eq!(keys(&mut fixture, MOMENT), 1);
+        assert_eq!(keys(&mut fixture, MOMENT + 29 * DAY), 1);
+        assert_eq!(keys(&mut fixture, MOMENT + 31 * DAY), 2);
+    }
+
+    #[test]
+    fn an_app_signs_a_portal_user_in_through_the_code_flow_while_the_session_lasts() {
+        const ISSUER: &str = "https://vpn.example.com:8444";
+        const URI: &str = "https://grafana.example.com/login/generic_oauth";
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let mut fixture = Fixture::new(|_| {});
+        fixture.service.onboarding.portal = Some(ISSUER.to_owned());
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let Response::OidcSaved {
+            secret: Some(ShownToken(secret)),
+        } = fixture.service.handle(
+            Request::PutOidcClient {
+                session,
+                csrf,
+                was: None,
+                name: "grafana".to_owned(),
+                form: crate::protocol::OidcClientForm {
+                    title: "Grafana".to_owned(),
+                    redirect_uris: URI.to_owned(),
+                    users: "sam".to_owned(),
+                    ..crate::protocol::OidcClientForm::default()
+                },
+            },
+            MOMENT,
+        )
+        else {
+            panic!("the app got no secret");
+        };
+        let parameters: BTreeMap<String, String> = [
+            ("response_type", "code"),
+            ("client_id", "grafana"),
+            ("redirect_uri", URI),
+            ("scope", "openid profile email groups"),
+            ("state", "st-1"),
+            ("nonce", "n-1"),
+            (
+                "code_challenge",
+                "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            ),
+            ("code_challenge_method", "S256"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+        let authorize = |fixture: &mut Fixture, session: Option<String>| {
+            portal(
+                fixture,
+                PortalRequest::OidcAuthorize {
+                    session,
+                    parameters: parameters.clone(),
+                    since: MOMENT,
+                },
+            )
+        };
+        assert_eq!(authorize(&mut fixture, None), PortalResponse::OidcSignIn);
+        let PortalResponse::SignedIn {
+            session: token,
+            csrf: portal_csrf,
+            ..
+        } = portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        let PortalResponse::OidcRedirect { location } =
+            authorize(&mut fixture, Some(token.clone()))
+        else {
+            panic!("no code");
+        };
+        let query = location.strip_prefix(&format!("{URI}?")).unwrap();
+        assert!(query.ends_with("&state=st-1&iss=https%3A%2F%2Fvpn.example.com%3A8444"));
+        let code = query
+            .strip_prefix("code=")
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let token_request =
+            |form: &[(&str, &str)], basic: Option<(&str, &str)>| PortalRequest::OidcToken {
+                basic: basic.map(|(id, secret)| (id.to_owned(), secret.to_owned())),
+                form: form
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            };
+        let wrong = portal(
+            &mut fixture,
+            token_request(
+                &[("grant_type", "authorization_code"), ("code", "x")],
+                Some(("grafana", "nope")),
+            ),
+        );
+        assert!(matches!(
+            wrong,
+            PortalResponse::OidcJson { http_status: 401, ref body, challenge: Some(_) }
+                if body.contains("invalid_client")
+        ));
+        let PortalResponse::OidcJson {
+            http_status: 200,
+            body,
+            ..
+        } = portal(
+            &mut fixture,
+            token_request(
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", URI),
+                    ("code_verifier", VERIFIER),
+                ],
+                Some(("grafana", &secret)),
+            ),
+        )
+        else {
+            panic!("the code was not exchanged");
+        };
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["token_type"], "Bearer");
+        let claims = fixture
+            .service
+            .oidc_keys
+            .verify(reply["id_token"].as_str().unwrap(), MOMENT)
+            .unwrap();
+        let sub = fixture.service.oidc_subjects.get("sam").unwrap().to_owned();
+        assert_eq!(claims["iss"], ISSUER);
+        assert_eq!(claims["aud"], "grafana");
+        assert_eq!(claims["sub"], sub.as_str());
+        assert_eq!(claims["nonce"], "n-1");
+        assert_eq!(claims["preferred_username"], "sam");
+
+        let PortalResponse::OidcJson {
+            http_status: 200,
+            body,
+            ..
+        } = portal(
+            &mut fixture,
+            PortalRequest::OidcUserInfo {
+                access_token: reply["access_token"].as_str().unwrap().to_owned(),
+            },
+        )
+        else {
+            panic!("UserInfo refused the access token");
+        };
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["sub"], sub.as_str());
+        assert_eq!(info["name"], "sam");
+
+        let refresh = reply["refresh_token"].as_str().unwrap().to_owned();
+        let PortalResponse::OidcJson {
+            http_status: 200,
+            body,
+            ..
+        } = portal(
+            &mut fixture,
+            token_request(
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &refresh),
+                    ("client_id", "grafana"),
+                    ("client_secret", &secret),
+                ],
+                None,
+            ),
+        )
+        else {
+            panic!("the refresh token was refused");
+        };
+        let renewed: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        let PortalResponse::OidcPublic { discovery, jwks } =
+            portal(&mut fixture, PortalRequest::OidcPublic)
+        else {
+            panic!("no discovery");
+        };
+        assert!(discovery.contains(r#""issuer":"https://vpn.example.com:8444""#));
+        assert!(jwks.contains(r#""kty":"RSA""#));
+
+        assert_eq!(
+            portal(
+                &mut fixture,
+                PortalRequest::Logout {
+                    session: token,
+                    csrf: portal_csrf,
+                },
+            ),
+            PortalResponse::Done
+        );
+        let ended = portal(
+            &mut fixture,
+            token_request(
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", renewed["refresh_token"].as_str().unwrap()),
+                ],
+                Some(("grafana", &secret)),
+            ),
+        );
+        assert!(matches!(
+            ended,
+            PortalResponse::OidcJson { http_status: 400, ref body, .. } if body.contains("invalid_grant")
+        ));
+        assert!(
+            fixture
+                .audit()
+                .contains("signed in to the single sign-on app grafana (Grafana)")
+        );
+    }
+
+    #[test]
+    fn an_app_signs_the_user_out_of_the_portal_with_a_hint_or_their_yes() {
+        let mut fixture = Fixture::new(|_| {});
+        fixture.service.onboarding.portal = Some("https://vpn.example.com:8444".to_owned());
+        fixture.service.oidc_keys.ensure(MOMENT, 90).unwrap();
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let Response::OidcSaved { .. } = fixture.service.handle(
+            Request::PutOidcClient {
+                session,
+                csrf,
+                was: None,
+                name: "grafana".to_owned(),
+                form: crate::protocol::OidcClientForm {
+                    title: "Grafana".to_owned(),
+                    redirect_uris: "https://grafana.example.com/login/generic_oauth".to_owned(),
+                    post_logout_redirect_uris: "https://grafana.example.com/".to_owned(),
+                    users: "sam".to_owned(),
+                    ..crate::protocol::OidcClientForm::default()
+                },
+            },
+            MOMENT,
+        ) else {
+            panic!("the app was not saved");
+        };
+        let sign_in =
+            |fixture: &mut Fixture| match portal_login(fixture, "sam", "sam-password", None, VPN) {
+                PortalResponse::SignedIn { session, .. } => session,
+                other => panic!("sam was not signed in: {other:?}"),
+            };
+        let logout = |fixture: &mut Fixture,
+                      session: &str,
+                      parameters: &[(&str, &str)],
+                      confirmed: Option<String>| {
+            portal(
+                fixture,
+                PortalRequest::OidcLogout {
+                    session: Some(session.to_owned()),
+                    parameters: parameters
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                        .collect(),
+                    confirmed,
+                },
+            )
+        };
+        let whoami = |fixture: &mut Fixture, session: &str| {
+            portal(
+                fixture,
+                PortalRequest::Whoami {
+                    session: session.to_owned(),
+                },
+            )
+        };
+
+        let token = sign_in(&mut fixture);
+        let PortalResponse::OidcConfirmLogout { app: None, csrf } =
+            logout(&mut fixture, &token, &[], None)
+        else {
+            panic!("no confirmation was asked");
+        };
+        assert_eq!(
+            logout(&mut fixture, &token, &[], Some(csrf)),
+            PortalResponse::OidcSignedOut
+        );
+        assert_eq!(whoami(&mut fixture, &token), PortalResponse::Denied);
+
+        let token = sign_in(&mut fixture);
+        let hint = fixture
+            .service
+            .oidc_keys
+            .sign(
+                Some("JWT"),
+                &serde_json::json!({
+                    "iss": "https://vpn.example.com:8444",
+                    "aud": "grafana",
+                    "sub": "s-1",
+                    "sid": crate::oidcgrants::sid(&secret::digest(&token)),
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            logout(
+                &mut fixture,
+                &token,
+                &[
+                    ("id_token_hint", &hint),
+                    ("post_logout_redirect_uri", "https://evil.example.com/")
+                ],
+                None
+            ),
+            PortalResponse::OidcProblem { .. }
+        ));
+        assert_eq!(
+            logout(
+                &mut fixture,
+                &token,
+                &[
+                    ("id_token_hint", &hint),
+                    ("post_logout_redirect_uri", "https://grafana.example.com/"),
+                    ("state", "s 1")
+                ],
+                None,
+            ),
+            PortalResponse::OidcRedirect {
+                location: "https://grafana.example.com/?state=s%201".to_owned()
+            }
+        );
+        assert_eq!(whoami(&mut fixture, &token), PortalResponse::Denied);
+    }
+
+    #[test]
+    fn apps_that_take_back_channel_logouts_get_one_token_per_ended_session() {
+        const ISSUER: &str = "https://vpn.example.com:8444";
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        const BACKCHANNEL: &str = "http://10.0.0.8:3000/backchannel";
+        let mut fixture = Fixture::new(|_| {});
+        fixture.service.onboarding.portal = Some(ISSUER.to_owned());
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let mut secrets = BTreeMap::new();
+        for (name, backchannel) in [("grafana", BACKCHANNEL), ("immich", "")] {
+            let Response::OidcSaved {
+                secret: Some(ShownToken(secret)),
+            } = fixture.service.handle(
+                Request::PutOidcClient {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    was: None,
+                    name: name.to_owned(),
+                    form: crate::protocol::OidcClientForm {
+                        title: name.to_owned(),
+                        redirect_uris: format!("https://{name}.example.com/cb"),
+                        backchannel_logout_uri: backchannel.to_owned(),
+                        users: "sam".to_owned(),
+                        ..crate::protocol::OidcClientForm::default()
+                    },
+                },
+                MOMENT,
+            )
+            else {
+                panic!("{name} got no secret");
+            };
+            secrets.insert(name, secret);
+        }
+        let sign_in_to = |fixture: &mut Fixture, token: &str, name: &str| {
+            let uri = format!("https://{name}.example.com/cb");
+            let parameters = [
+                ("response_type", "code"),
+                ("client_id", name),
+                ("redirect_uri", &uri),
+                ("scope", "openid"),
+                (
+                    "code_challenge",
+                    "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                ),
+                ("code_challenge_method", "S256"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+            let PortalResponse::OidcRedirect { location } = portal(
+                fixture,
+                PortalRequest::OidcAuthorize {
+                    session: Some(token.to_owned()),
+                    parameters,
+                    since: MOMENT,
+                },
+            ) else {
+                panic!("no code from {name}");
+            };
+            let code = location
+                .split_once("code=")
+                .unwrap()
+                .1
+                .split('&')
+                .next()
+                .unwrap()
+                .to_owned();
+            let exchanged = portal(
+                fixture,
+                PortalRequest::OidcToken {
+                    basic: Some((name.to_owned(), secrets[name].clone())),
+                    form: [
+                        ("grant_type", "authorization_code"),
+                        ("code", code.as_str()),
+                        ("redirect_uri", uri.as_str()),
+                        ("code_verifier", VERIFIER),
+                    ]
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+                },
+            );
+            assert!(
+                matches!(
+                    exchanged,
+                    PortalResponse::OidcJson {
+                        http_status: 200,
+                        ..
+                    }
+                ),
+                "{exchanged:?}"
+            );
+        };
+        let logouts = |fixture: &mut Fixture, now: u64| match fixture.service.handle(
+            Request::Portal {
+                request: PortalRequest::OidcLogouts,
+            },
+            now,
+        ) {
+            Response::Portal {
+                response: PortalResponse::OidcLogouts { notices },
+            } => notices,
+            other => panic!("no logout tokens: {other:?}"),
+        };
+
+        let PortalResponse::SignedIn {
+            session: token,
+            csrf: portal_csrf,
+            ..
+        } = portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        sign_in_to(&mut fixture, &token, "grafana");
+        sign_in_to(&mut fixture, &token, "immich");
+        assert!(logouts(&mut fixture, MOMENT).is_empty());
+        assert_eq!(
+            portal(
+                &mut fixture,
+                PortalRequest::Logout {
+                    session: token.clone(),
+                    csrf: portal_csrf,
+                },
+            ),
+            PortalResponse::Done
+        );
+        let notices = logouts(&mut fixture, MOMENT);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].client, "grafana");
+        assert_eq!(notices[0].uri, BACKCHANNEL);
+        assert_eq!(
+            notices[0].expires,
+            MOMENT + crate::oidcprovider::LOGOUT_TOKEN_LIFETIME
+        );
+        let claims = fixture
+            .service
+            .oidc_keys
+            .verify(&notices[0].token, MOMENT)
+            .unwrap();
+        assert_eq!(claims["iss"], ISSUER);
+        assert_eq!(claims["aud"], "grafana");
+        assert_eq!(
+            claims["sid"],
+            crate::oidcgrants::sid(&secret::digest(&token)).as_str()
+        );
+        assert_eq!(
+            claims["sub"],
+            fixture.service.oidc_subjects.get("sam").unwrap()
+        );
+        assert_eq!(
+            claims["events"][crate::oidcprovider::LOGOUT_EVENT],
+            serde_json::json!({})
+        );
+        assert!(claims.get("nonce").is_none());
+        let header = notices[0].token.split('.').next().unwrap();
+        let header: serde_json::Value = serde_json::from_slice(
+            &data_encoding::BASE64URL_NOPAD
+                .decode(header.as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header["typ"], "logout+jwt");
+        assert!(logouts(&mut fixture, MOMENT).is_empty());
+
+        let PortalResponse::SignedIn { session: idle, .. } =
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in again");
+        };
+        sign_in_to(&mut fixture, &idle, "grafana");
+        assert!(logouts(&mut fixture, MOMENT).is_empty());
+        let later = MOMENT + 400 * 86_400;
+        let notices = logouts(&mut fixture, later);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            notices[0].expires,
+            later + crate::oidcprovider::LOGOUT_TOKEN_LIFETIME
+        );
+
+        assert_eq!(
+            portal(
+                &mut fixture,
+                PortalRequest::OidcLogoutUndelivered {
+                    client: "grafana".to_owned(),
+                    tries: 5,
+                    reason: "10.0.0.8:3000 did not take the connection".to_owned(),
+                },
+            ),
+            PortalResponse::Done
+        );
+        assert!(fixture.audit().contains(
+            "could not tell the single sign-on app grafana of a sign-out after 5 tries: \
+             10.0.0.8:3000 did not take the connection"
+        ));
+    }
+
+    #[test]
+    fn a_single_sign_on_app_gets_a_secret_once_and_keeps_it_through_changes() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let request = |was: Option<&str>, name: &str, redirect: &str| Request::PutOidcClient {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            was: was.map(str::to_owned),
+            name: name.to_owned(),
+            form: crate::protocol::OidcClientForm {
+                title: "Grafana".to_owned(),
+                redirect_uris: format!("{redirect}\n\n"),
+                post_logout_redirect_uris: String::new(),
+                backchannel_logout_uri: String::new(),
+                users: "sam".to_owned(),
+                groups: String::new(),
+            },
+        };
+        let uri = "https://grafana.example.com/login/generic_oauth";
+        let Response::OidcSaved {
+            secret: Some(ShownToken(secret)),
+        } = fixture
+            .service
+            .handle(request(None, "grafana", uri), MOMENT)
+        else {
+            panic!("a new app got no secret");
+        };
+        let client = fixture.service.oidc_clients.get("grafana").unwrap().clone();
+        assert!(client.secret_matches(&secret));
+        assert_eq!(client.redirect_uris, [uri]);
+        assert!(matches!(
+            fixture.service.handle(request(None, "grafana", uri), MOMENT),
+            Response::Invalid { message } if message.contains("exists already")
+        ));
+        assert!(matches!(
+            fixture.service.handle(request(None, "lan-app", "http://10.0.0.8/cb"), MOMENT),
+            Response::Invalid { message } if message.contains("http only to localhost")
+        ));
+        assert_eq!(
+            fixture.service.handle(
+                request(Some("grafana"), "grafana", "https://grafana.example.com/cb"),
+                MOMENT
+            ),
+            Response::OidcSaved { secret: None }
+        );
+        assert!(
+            fixture
+                .service
+                .oidc_clients
+                .get("grafana")
+                .unwrap()
+                .secret_matches(&secret)
+        );
+        let Response::OidcSaved {
+            secret: Some(ShownToken(renewed)),
+        } = fixture.service.handle(
+            Request::NewOidcSecret {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                name: "grafana".to_owned(),
+            },
+            MOMENT,
+        )
+        else {
+            panic!("no new secret");
+        };
+        let client = fixture.service.oidc_clients.get("grafana").unwrap();
+        assert!(client.secret_matches(&renewed) && !client.secret_matches(&secret));
+        assert_eq!(
+            fixture.service.handle(
+                Request::RotateOidcKey {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                },
+                MOMENT,
+            ),
+            Response::Done
+        );
+        assert_eq!(fixture.service.oidc_keys.current_created(), Some(MOMENT));
+        assert_eq!(
+            fixture.service.handle(
+                Request::RemoveOidcClient {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    name: "grafana".to_owned(),
+                },
+                MOMENT,
+            ),
+            Response::Done
+        );
+        assert!(fixture.service.oidc_clients.get("grafana").is_none());
+        let audit = fixture.audit();
+        assert!(
+            audit
+                .contains("added the single sign-on app grafana with a new client secret: Grafana")
+        );
+        assert!(audit.contains("gave the single sign-on app grafana a new client secret"));
+        assert!(audit.contains("replaced the portal's signing key"));
+        assert!(audit.contains("removed the single sign-on app grafana"));
+        assert!(!audit.contains(&secret) && !audit.contains(&renewed));
+    }
+
+    /// The start of a PNG image of `width` by `height` pixels, padded with
+    /// zeros to `length` bytes.
+    fn png_start(width: u32, height: u32, length: usize) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.resize(length.max(png.len()), 0);
+        png
+    }
+
+    /// Uploads `bytes` as an app image of `role` for the admin session
+    /// `session`, a piece at a time, and gives the helper's reply to the
+    /// first step that was not a piece's.
+    fn upload_app_image(
+        fixture: &mut Fixture,
+        (session, csrf): (&str, &str),
+        role: &str,
+        bytes: &[u8],
+    ) -> Response {
+        let begun = fixture.service.handle(
+            Request::BeginAppImage {
+                session: session.to_owned(),
+                csrf: csrf.to_owned(),
+                role: role.to_owned(),
+                size: u64::try_from(bytes.len()).unwrap(),
+            },
+            MOMENT,
+        );
+        let Response::AppImageBegun { id } = begun else {
+            return begun;
+        };
+        for piece in bytes.chunks(IMAGE_PIECE) {
+            let reply = fixture.service.handle(
+                Request::AppImagePart {
+                    session: session.to_owned(),
+                    id: id.clone(),
+                    bytes: data_encoding::BASE64.encode(piece),
+                },
+                MOMENT,
+            );
+            assert_eq!(reply, Response::Done);
+        }
+        fixture.service.handle(
+            Request::KeepAppImage {
+                session: session.to_owned(),
+                csrf: csrf.to_owned(),
+                id,
+            },
+            MOMENT,
+        )
+    }
+
+    /// The uploaded image `file` and its type as the portal session `token`
+    /// reads it, a piece at a time.
+    fn portal_image(fixture: &mut Fixture, token: &str, file: &str) -> (String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        loop {
+            let asked = PortalRequest::AppImage {
+                session: token.to_owned(),
+                file: file.to_owned(),
+                offset: u64::try_from(bytes.len()).unwrap(),
+            };
+            let PortalResponse::Image {
+                media_type,
+                size,
+                bytes: piece,
+            } = portal(fixture, asked)
+            else {
+                panic!("{file} was not read");
+            };
+            let piece = data_encoding::BASE64.decode(piece.as_bytes()).unwrap();
+            assert!(!piece.is_empty() && piece.len() <= IMAGE_PIECE);
+            bytes.extend(piece);
+            if u64::try_from(bytes.len()).unwrap() >= size {
+                assert_eq!(u64::try_from(bytes.len()).unwrap(), size);
+                return (media_type, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_names_only_kept_images_and_the_portal_lists_it_in_the_users_view() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let admin = (session.as_str(), csrf.as_str());
+        let icon = png_start(64, 64, 0);
+        let Response::AppImage { file } = upload_app_image(&mut fixture, admin, "icon", &icon)
+        else {
+            panic!("the icon was not kept");
+        };
+        assert!(matches!(
+            upload_app_image(&mut fixture, admin, "icon", b"<svg/>"),
+            Response::Invalid { ref message } if message.contains("SVG")
+        ));
+        let put = |fixture: &mut Fixture, icon: &str| {
+            fixture.service.handle(
+                Request::PutSshHost {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    was: None,
+                    name: "build".to_owned(),
+                    form: crate::protocol::SshHostForm {
+                        title: "Build server".to_owned(),
+                        host: "10.0.0.5".to_owned(),
+                        port: String::new(),
+                        users: "sam".to_owned(),
+                        groups: String::new(),
+                        look: crate::protocol::LookForm {
+                            description: " Builds and tests ".to_owned(),
+                            icon: icon.to_owned(),
+                            accent: "teal".to_owned(),
+                            preview: String::new(),
+                        },
+                    },
+                },
+                MOMENT,
+            )
+        };
+        let never_kept = format!("image:{}.png", "0".repeat(64));
+        assert!(matches!(
+            put(&mut fixture, &never_kept),
+            Response::Invalid { ref message } if message.contains("upload it again")
+        ));
+        assert_eq!(put(&mut fixture, &format!("image:{file}")), Response::Done);
+
+        let PortalResponse::SignedIn {
+            session: token,
+            csrf: token_csrf,
+            ..
+        } = portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        let apps = |fixture: &mut Fixture| {
+            portal(
+                fixture,
+                PortalRequest::Apps {
+                    session: token.clone(),
+                },
+            )
+        };
+        let PortalResponse::Apps {
+            ssh_hosts,
+            view,
+            views,
+            ..
+        } = apps(&mut fixture)
+        else {
+            panic!("sam's apps were not listed");
+        };
+        assert_eq!(view, crate::applook::View::Icons);
+        assert_eq!(views, crate::applook::View::ALL.to_vec());
+        assert_eq!(ssh_hosts[0].look.description, "Builds and tests");
+        assert_eq!(
+            ssh_hosts[0].look.icon,
+            crate::applook::Icon::Image(file.clone())
+        );
+        assert_eq!(ssh_hosts[0].opened, None);
+        let choose = |fixture: &mut Fixture, view: &str, csrf: &str| {
+            portal(
+                fixture,
+                PortalRequest::AppsView {
+                    session: token.clone(),
+                    csrf: csrf.to_owned(),
+                    view: view.to_owned(),
+                },
+            )
+        };
+        assert_eq!(
+            choose(&mut fixture, "details", "wrong"),
+            PortalResponse::Denied
+        );
+        assert!(matches!(
+            choose(&mut fixture, "tiles", &token_csrf),
+            PortalResponse::Invalid { .. }
+        ));
+        assert_eq!(
+            choose(&mut fixture, "details", &token_csrf),
+            PortalResponse::Done
+        );
+        fixture
+            .service
+            .profiles
+            .note_opened("sam", "ssh/build", MOMENT)
+            .unwrap();
+        let PortalResponse::Apps {
+            ssh_hosts, view, ..
+        } = apps(&mut fixture)
+        else {
+            panic!("sam's apps were not listed");
+        };
+        assert_eq!(view, crate::applook::View::Details);
+        assert_eq!(ssh_hosts[0].opened, Some(MOMENT));
+        assert!(!ssh_hosts[0].pinned);
+        let pin = |fixture: &mut Fixture, app: &str, csrf: &str| {
+            portal(
+                fixture,
+                PortalRequest::PinApp {
+                    session: token.clone(),
+                    csrf: csrf.to_owned(),
+                    app: app.to_owned(),
+                    pinned: true,
+                },
+            )
+        };
+        assert_eq!(
+            pin(&mut fixture, "ssh/build", "wrong"),
+            PortalResponse::Denied
+        );
+        assert!(matches!(
+            pin(&mut fixture, "ssh/elsewhere", &token_csrf),
+            PortalResponse::Invalid { ref message } if message.contains("not an app you may open")
+        ));
+        assert!(matches!(
+            pin(&mut fixture, "ftp/build", &token_csrf),
+            PortalResponse::Invalid { ref message } if message.contains("not a kind of app")
+        ));
+        assert_eq!(
+            pin(&mut fixture, "ssh/build", &token_csrf),
+            PortalResponse::Done
+        );
+        let PortalResponse::Apps { ssh_hosts, .. } = apps(&mut fixture) else {
+            panic!("sam's apps were not listed");
+        };
+        assert!(ssh_hosts[0].pinned);
+        assert_eq!(
+            portal_image(&mut fixture, &token, &file),
+            ("image/png".to_owned(), icon)
+        );
+    }
+
+    #[test]
+    fn an_app_image_arrives_and_reads_back_in_pieces_within_its_roles_limit() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let admin = (session.as_str(), csrf.as_str());
+        let preview = png_start(4096, 2304, IMAGE_PIECE * 2 + 100);
+        let Response::AppImage { file } =
+            upload_app_image(&mut fixture, admin, "preview", &preview)
+        else {
+            panic!("the preview was not kept");
+        };
+        let mut read = Vec::new();
+        while read.len() < preview.len() {
+            let Response::Image {
+                media_type, bytes, ..
+            } = fixture.service.handle(
+                Request::AppImage {
+                    session: session.clone(),
+                    file: file.clone(),
+                    offset: u64::try_from(read.len()).unwrap(),
+                },
+                MOMENT,
+            )
+            else {
+                panic!("a piece of the preview was not read");
+            };
+            assert_eq!(media_type, "image/png");
+            let piece = data_encoding::BASE64.decode(bytes.as_bytes()).unwrap();
+            assert!(!piece.is_empty());
+            read.extend(piece);
+        }
+        assert_eq!(read, preview);
+
+        let begin = |fixture: &mut Fixture, role: &str, size: u64| {
+            fixture.service.handle(
+                Request::BeginAppImage {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    role: role.to_owned(),
+                    size,
+                },
+                MOMENT,
+            )
+        };
+        let part = |fixture: &mut Fixture, id: &str, bytes: &[u8]| {
+            fixture.service.handle(
+                Request::AppImagePart {
+                    session: session.clone(),
+                    id: id.to_owned(),
+                    bytes: data_encoding::BASE64.encode(bytes),
+                },
+                MOMENT,
+            )
+        };
+        let keep = |fixture: &mut Fixture, id: &str| {
+            fixture.service.handle(
+                Request::KeepAppImage {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    id: id.to_owned(),
+                },
+                MOMENT,
+            )
+        };
+        let refused = "the preview image is 8.1 MB, over the 8 MB limit";
+        assert_eq!(
+            begin(&mut fixture, "preview", (8 << 20) + 1),
+            Response::Invalid {
+                message: refused.to_owned()
+            }
+        );
+        assert!(fixture.audit().contains(refused));
+        assert!(matches!(
+            begin(&mut fixture, "banner", 10),
+            Response::Invalid { .. }
+        ));
+
+        let Response::AppImageBegun { id: first } = begin(&mut fixture, "icon", 10) else {
+            panic!("the first upload did not begin");
+        };
+        let Response::AppImageBegun { id: second } = begin(&mut fixture, "icon", 10) else {
+            panic!("the second upload did not begin");
+        };
+        let not_open = Response::Invalid {
+            message: "that upload is no longer open; upload the image again".to_owned(),
+        };
+        assert_eq!(part(&mut fixture, &first, &[0; 4]), not_open);
+        assert_eq!(part(&mut fixture, &second, &[0; 4]), Response::Done);
+        assert!(matches!(
+            keep(&mut fixture, &second),
+            Response::Invalid { ref message } if message.contains("arrived with 4 of its 10 bytes")
+        ));
+        assert_eq!(keep(&mut fixture, &second), not_open);
+
+        let Response::AppImageBegun { id: long } = begin(&mut fixture, "icon", 10) else {
+            panic!("the upload did not begin");
+        };
+        assert!(matches!(
+            part(&mut fixture, &long, &[0; 11]),
+            Response::Invalid { ref message } if message.contains("longer than its upload said")
+        ));
+        assert_eq!(part(&mut fixture, &long, &[0; 1]), not_open);
+    }
+
+    #[test]
+    fn each_admin_keeps_the_apps_view_they_chose() {
+        use crate::applook::View;
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let shown = |fixture: &mut Fixture| match fixture.service.handle(
+            Request::WebApps {
+                session: session.clone(),
+            },
+            MOMENT,
+        ) {
+            Response::WebApps { view, .. } => view,
+            other => panic!("expected the web apps, got {other:?}"),
+        };
+        let choose = |fixture: &mut Fixture, csrf: &str, view: &str| {
+            fixture.service.handle(
+                Request::SetAppsView {
+                    session: session.clone(),
+                    csrf: csrf.to_owned(),
+                    view: view.to_owned(),
+                },
+                MOMENT,
+            )
+        };
+        assert_eq!(shown(&mut fixture), View::Details);
+        assert_eq!(choose(&mut fixture, &csrf, "panels"), Response::Done);
+        assert_eq!(shown(&mut fixture), View::Panels);
+        assert!(matches!(
+            choose(&mut fixture, &csrf, "tiles"),
+            Response::Invalid { ref message } if message.contains("is not a view")
+        ));
+        assert_eq!(choose(&mut fixture, "wrong", "icons"), Response::Denied);
+        assert_eq!(shown(&mut fixture), View::Panels);
+    }
+
+    #[test]
+    fn an_rdp_desktop_is_listed_for_its_users_and_keeps_the_certificate_each_accepts() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let put = |fixture: &mut Fixture, was: Option<&str>, name: &str, host: &str| {
+            fixture.service.handle(
+                Request::PutRdpDesktop {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    was: was.map(str::to_owned),
+                    name: name.to_owned(),
+                    form: crate::protocol::RdpDesktopForm {
+                        title: "Finance PC".to_owned(),
+                        host: host.to_owned(),
+                        port: String::new(),
+                        users: "sam".to_owned(),
+                        groups: String::new(),
+                        look: Default::default(),
+                        program: String::new(),
+                    },
+                },
+                MOMENT,
+            )
+        };
+        assert_eq!(
+            put(&mut fixture, None, "finance", "10.0.0.8"),
+            Response::Done
+        );
+        assert!(matches!(
+            put(&mut fixture, None, "finance", "10.0.0.9"),
+            Response::Invalid { message } if message.contains("exists already")
+        ));
+        assert!(
+            fixture
+                .audit()
+                .contains("added the RDP desktop finance: Finance PC, 10.0.0.8, for the users sam")
+        );
+        match fixture.service.handle(
+            Request::WebApps {
+                session: session.clone(),
+            },
+            MOMENT,
+        ) {
+            Response::WebApps { rdp_desktops, .. } => {
+                assert_eq!(rdp_desktops.len(), 1);
+                assert_eq!(rdp_desktops[0].place, "10.0.0.8");
+                assert_eq!(rdp_desktops[0].port, crate::rdpdesktops::DEFAULT_PORT);
+            }
+            other => panic!("expected the web apps, got {other:?}"),
+        }
+
+        let PortalResponse::SignedIn { session: token, .. } =
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        match portal(
+            &mut fixture,
+            PortalRequest::Home {
+                session: token.clone(),
+            },
+        ) {
+            PortalResponse::Home { rdp_desktops, .. } => {
+                assert_eq!(rdp_desktops.len(), 1);
+                assert_eq!(rdp_desktops[0].name, "finance");
+            }
+            other => panic!("expected sam's home, got {other:?}"),
+        }
+        match portal(
+            &mut fixture,
+            PortalRequest::Apps {
+                session: token.clone(),
+            },
+        ) {
+            PortalResponse::Apps {
+                user, rdp_desktops, ..
+            } => {
+                assert_eq!(user, "sam");
+                assert_eq!(rdp_desktops.len(), 1);
+                assert_eq!(rdp_desktops[0].name, "finance");
+            }
+            other => panic!("expected sam's apps, got {other:?}"),
+        }
+        let certificate = crate::rdpdesktops::certificate_key(b"the desktop's certificate");
+        assert_eq!(
+            portal(
+                &mut fixture,
+                PortalRequest::RdpTrust {
+                    session: token.clone(),
+                    name: "finance".to_owned(),
+                    certificate: certificate.clone(),
+                },
+            ),
+            PortalResponse::Done
+        );
+        let fingerprint = crate::rdpdesktops::fingerprint(&certificate).unwrap();
+        assert!(fixture.audit().contains(&format!(
+            "accepted the certificate {fingerprint} of the RDP desktop finance"
+        )));
+        assert_eq!(
+            fixture.service.desktop_certificates.get("sam", "finance"),
+            Some(certificate.as_str())
+        );
+        assert!(matches!(
+            portal(
+                &mut fixture,
+                PortalRequest::RdpTrust {
+                    session: token,
+                    name: "finance".to_owned(),
+                    certificate: "sha256 AAAA".to_owned(),
+                },
+            ),
+            PortalResponse::Invalid { .. }
+        ));
+
+        assert_eq!(
+            put(&mut fixture, Some("finance"), "finance", "10.0.0.9"),
+            Response::Done
+        );
+        assert_eq!(
+            fixture.service.desktop_certificates.get("sam", "finance"),
+            None
+        );
+        assert_eq!(
+            fixture.service.handle(
+                Request::RemoveRdpDesktop {
+                    session,
+                    csrf,
+                    name: "finance".to_owned(),
+                },
+                MOMENT,
+            ),
+            Response::Done
+        );
+        assert!(fixture.audit().contains("removed the RDP desktop finance"));
+    }
+
+    #[test]
+    fn an_rdp_entry_with_a_program_is_listed_and_recorded_as_a_remote_app() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        for (name, program) in [("finance", ""), ("notepad", " ||notepad ")] {
+            assert_eq!(
+                fixture.service.handle(
+                    Request::PutRdpDesktop {
+                        session: session.clone(),
+                        csrf: csrf.clone(),
+                        was: None,
+                        name: name.to_owned(),
+                        form: crate::protocol::RdpDesktopForm {
+                            title: name.to_owned(),
+                            host: "10.0.0.8".to_owned(),
+                            port: String::new(),
+                            users: "sam".to_owned(),
+                            groups: String::new(),
+                            look: Default::default(),
+                            program: program.to_owned(),
+                        },
+                    },
+                    MOMENT,
+                ),
+                Response::Done
+            );
+        }
+        let PortalResponse::SignedIn { session: token, .. } =
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        let names = |listed: &[crate::protocol::PortalApp]| -> Vec<String> {
+            listed.iter().map(|one| one.name.clone()).collect()
+        };
+        match portal(
+            &mut fixture,
+            PortalRequest::Home {
+                session: token.clone(),
+            },
+        ) {
+            PortalResponse::Home {
+                rdp_desktops,
+                remote_apps,
+                ..
+            } => {
+                assert_eq!(names(&rdp_desktops), ["finance"]);
+                assert_eq!(names(&remote_apps), ["notepad"]);
+            }
+            other => panic!("expected sam's home, got {other:?}"),
+        }
+        match portal(
+            &mut fixture,
+            PortalRequest::Apps {
+                session: token.clone(),
+            },
+        ) {
+            PortalResponse::Apps {
+                rdp_desktops,
+                remote_apps,
+                ..
+            } => {
+                assert_eq!(names(&rdp_desktops), ["finance"]);
+                assert_eq!(names(&remote_apps), ["notepad"]);
+            }
+            other => panic!("expected sam's apps, got {other:?}"),
+        }
+
+        let address: std::net::IpAddr = "10.0.0.8".parse().unwrap();
+        let PortalResponse::Viewer { viewer } = portal(
+            &mut fixture,
+            PortalRequest::RdpStarted {
+                session: token,
+                name: "notepad".to_owned(),
+                address,
+            },
+        ) else {
+            panic!("the remote app's viewer did not start");
+        };
+        assert!(
+            fixture
+                .audit()
+                .contains("opened the remote app notepad (||notepad on 10.0.0.8) at 10.0.0.8")
+        );
+        assert_eq!(
+            portal(
+                &mut fixture,
+                PortalRequest::RdpEnded {
+                    viewer,
+                    reason: "closed".to_owned(),
+                },
+            ),
+            PortalResponse::Done
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("closed the remote app notepad after 0 s: closed")
+        );
+    }
+
+    #[test]
+    fn rdp_desktops_and_remote_apps_get_access_advisories_and_fixes() {
+        use crate::protocol::{AccessFix, FixChoice, Principal, RDP_ACCESS};
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        for (name, host, program) in [
+            ("finance", "10.0.0.8", ""),
+            ("notepad", "10.0.0.9", "||notepad"),
+            ("named", "pc.lan", ""),
+        ] {
+            assert_eq!(
+                fixture.service.handle(
+                    Request::PutRdpDesktop {
+                        session: session.clone(),
+                        csrf: csrf.clone(),
+                        was: None,
+                        name: name.to_owned(),
+                        form: crate::protocol::RdpDesktopForm {
+                            title: name.to_owned(),
+                            host: host.to_owned(),
+                            port: String::new(),
+                            users: "sam".to_owned(),
+                            groups: String::new(),
+                            look: Default::default(),
+                            program: program.to_owned(),
+                        },
+                    },
+                    MOMENT,
+                ),
+                Response::Done
+            );
+        }
+        let deny = crate::protocol::FirewallEdit::AddRule {
+            at: Some(0),
+            rule: crate::protocol::RuleForm {
+                action: crate::policy::Action::Deny,
+                from: crate::policy::Address::User("sam".to_owned()),
+                to: crate::policy::Address::Network(Network::parse("10.0.0.9/32").unwrap()),
+                service: crate::policy::Service::Any,
+                log: false,
+                schedule: None,
+                remark: String::new(),
+            },
+        };
+        assert_eq!(
+            edit_firewall(&mut fixture, &session, &csrf, deny),
+            Response::Done
+        );
+        assert_eq!(
+            fixture.service.handle(
+                Request::ApplyFirewall {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                },
+                MOMENT,
+            ),
+            Response::Done
+        );
+        let Response::WebAppsAccess { apps, .. } = fixture.service.handle(
+            Request::WebAppsAccess {
+                session: session.clone(),
+                resolved: Vec::new(),
+            },
+            MOMENT,
+        ) else {
+            panic!("the advisories were not given");
+        };
+        let rdp: Vec<&crate::protocol::AppAccess> = apps
+            .iter()
+            .filter(|app| app.name.starts_with(RDP_ACCESS))
+            .collect();
+        let keys: Vec<&str> = rdp.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(keys, ["rdp/finance", "rdp/named", "rdp/notepad"]);
+        assert_eq!(
+            rdp[1].unresolved.as_deref(),
+            Some("pc.lan was not resolved")
+        );
+        let notepad = rdp[2];
+        assert_eq!(notepad.advisories.len(), 1);
+        assert_eq!(notepad.advisories[0].who, Principal::User("sam".to_owned()));
+        assert!(notepad.advisories[0].fixes.iter().any(|fix| matches!(
+            fix,
+            AccessFix::NewRule {
+                port: crate::rdpdesktops::DEFAULT_PORT,
+                ..
+            }
+        )));
+
+        assert_eq!(
+            fixture.service.handle(
+                Request::FixWebAppAccess {
+                    session,
+                    csrf,
+                    app: format!("{RDP_ACCESS}notepad"),
+                    who: Principal::User("sam".to_owned()),
+                    choice: FixChoice::NewRule,
+                    resolved: Vec::new(),
+                },
+                MOMENT,
+            ),
+            Response::Done
+        );
+        let draft = fixture.service.firewall_policy.draft().unwrap();
+        assert!(
+            draft
+                .rules
+                .iter()
+                .any(|rule| rule.remark == "Remote app notepad")
+        );
+    }
+
+    #[test]
     fn restores_are_changes_a_replica_refuses_and_backups_are_not() {
         let session = String::new();
         let csrf = String::new();
@@ -16268,5 +22337,3103 @@ mod tests {
         ] {
             assert!(!request.changes(), "{request:?}");
         }
+    }
+
+    /// A stand-in provider's replies: a body for each path prefix, which a
+    /// test may change while the stand-in serves.
+    type Bodies = std::sync::Arc<crate::exclusive::Exclusive<Vec<(String, String)>>>;
+
+    /// A stand-in identity provider on a loopback port, and its address: it
+    /// serves `count` requests, each with the body `bodies` holds at that
+    /// moment for the first path prefix the request's path starts with.
+    fn provider_stand_in(count: usize, bodies: Bodies) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for _served in 0..count {
+                let (stream, _peer) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    request.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                request.push_str(&String::from_utf8(body).unwrap());
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                let found = bodies
+                    .claim()
+                    .unwrap()
+                    .iter()
+                    .find(|(prefix, _)| path.starts_with(prefix.as_str()))
+                    .map(|(_, body)| body.clone());
+                let (status, reply) = match found {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", "{}".to_owned()),
+                };
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        });
+        base
+    }
+
+    /// The identity provider at `base` as the sign-in option `staff`: its
+    /// `vpn-admins` group maps to Owner and `helpdesk` to Operator.
+    fn staff_provider(base: &str) -> crate::identities::Provider {
+        crate::identities::Provider {
+            id: "staff".to_owned(),
+            name: "Staff sign-in".to_owned(),
+            preset: crate::identities::Preset::Keycloak,
+            issuer: base.to_owned(),
+            client_id: "ocpanel".to_owned(),
+            client_secret: crate::alerts::Secret::new("s3cret-for-the-panel".to_owned()),
+            scopes: Vec::new(),
+            applies: crate::identities::Applies::Panel,
+            groups: crate::identities::GroupSource::Claim {
+                name: "groups".to_owned(),
+            },
+            allowed_domains: Vec::new(),
+            ca_certificate: None,
+            mappings: vec![
+                crate::identities::Mapping {
+                    group: "vpn-admins".to_owned(),
+                    role: Some(Role::Owner),
+                    vpn_group: None,
+                },
+                crate::identities::Mapping {
+                    group: "helpdesk".to_owned(),
+                    role: Some(Role::Operator),
+                    vpn_group: None,
+                },
+            ],
+            email_from: crate::identities::EmailFrom::FirstSignIn,
+        }
+    }
+
+    /// The value of the query parameter `name` in `url`.
+    fn query_value(url: &str, name: &str) -> String {
+        let (_, query) = url.split_once('?').unwrap();
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+            .unwrap()
+            .to_owned()
+    }
+
+    /// A stand-in provider's discovery document and keys, and its address.
+    fn provider_serving(keys: &SigningKeys, count: usize) -> (String, Bodies) {
+        let bodies: Bodies = std::sync::Arc::new(crate::exclusive::Exclusive::new(Vec::new()));
+        let base = provider_stand_in(count, bodies.clone());
+        let discovery = serde_json::json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/auth"),
+            "token_endpoint": format!("{base}/token"),
+            "jwks_uri": format!("{base}/certs"),
+        });
+        bodies.claim().unwrap().extend([
+            (
+                "/.well-known/openid-configuration".to_owned(),
+                discovery.to_string(),
+            ),
+            ("/certs".to_owned(), keys.jwks(MOMENT).to_string()),
+        ]);
+        (base, bodies)
+    }
+
+    /// The token endpoint's reply with an ID token `keys` signs for the
+    /// provider at `base`, naming `nonce` and the person's `groups`.
+    fn provider_tokens(
+        keys: &SigningKeys,
+        base: &str,
+        nonce: &str,
+        groups: &[&str],
+        now: u64,
+    ) -> (String, String) {
+        let claims = serde_json::json!({
+            "iss": base, "aud": "ocpanel", "sub": "sub-ida", "nonce": nonce,
+            "iat": now, "exp": now + 300, "preferred_username": "Ida",
+            "email": "ida@example.com", "groups": groups,
+        });
+        let token = keys.sign(None, &claims).unwrap();
+        let reply = serde_json::json!({
+            "id_token": token, "access_token": "access-1", "token_type": "Bearer",
+        });
+        ("/token".to_owned(), reply.to_string())
+    }
+
+    /// Starts a sign-in through `staff` from the LAN for `purpose`: the
+    /// provider's address and the browser's binding.
+    fn begin_staff(
+        fixture: &mut Fixture,
+        purpose: crate::protocol::ProviderPurpose,
+        now: u64,
+    ) -> (String, String) {
+        match fixture.service.handle(
+            Request::ProviderSignInBegin {
+                provider: "staff".to_owned(),
+                from: LAN.to_owned(),
+                purpose,
+            },
+            now,
+        ) {
+            Response::ProviderRedirect { url, binding } => (url, binding),
+            other => panic!("expected the provider's address, got {other:?}"),
+        }
+    }
+
+    /// The provider's redirect back for the sign-in started at `url`, in the
+    /// browser with `binding`, naming the issuer `iss`.
+    fn finish_staff(
+        fixture: &mut Fixture,
+        url: &str,
+        binding: &str,
+        iss: Option<&str>,
+        now: u64,
+    ) -> Response {
+        fixture.service.handle(
+            Request::ProviderSignInFinish {
+                state: query_value(url, "state"),
+                code: Some("the-code".to_owned()),
+                error: None,
+                iss: iss.map(str::to_owned),
+                binding: binding.to_owned(),
+                from: LAN.to_owned(),
+            },
+            now,
+        )
+    }
+
+    #[test]
+    fn a_first_provider_sign_in_from_a_mapped_group_makes_the_admin_and_later_ones_set_the_role() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let dir = TestDir::new();
+        let mut keys = SigningKeys::open(&dir.path().join("keys.json")).unwrap();
+        keys.ensure(MOMENT, 90).unwrap();
+        let (base, bodies) = provider_serving(&keys, 8);
+        fixture
+            .service
+            .identity_providers
+            .put(staff_provider(&base))
+            .unwrap();
+
+        let purpose = || crate::protocol::ProviderPurpose::SignIn;
+        let (url, binding) = begin_staff(&mut fixture, purpose(), MOMENT);
+        assert!(url.starts_with(&format!("{base}/auth?")), "{url}");
+        let nonce = query_value(&url, "nonce");
+        bodies.claim().unwrap().push(provider_tokens(
+            &keys,
+            &base,
+            &nonce,
+            &["vpn-admins"],
+            MOMENT,
+        ));
+        match finish_staff(&mut fixture, &url, &binding, Some(&base), MOMENT + 5) {
+            Response::SignedIn {
+                admin, role, scope, ..
+            } => assert_eq!(
+                (admin.as_str(), role, scope),
+                ("ida", Role::Owner, Scope::Full)
+            ),
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+        let ida = fixture.service.store.get("ida").cloned().unwrap();
+        assert_eq!(ida.role_from.as_deref(), Some("staff"));
+        assert_eq!(ida.identities.len(), 1);
+        assert!(ida.identities[0].is(&base, "sub-ida"));
+        assert_eq!(ida.identities[0].label.as_deref(), Some("ida@example.com"));
+        assert_eq!(ida.identities[0].last_used, Some(MOMENT + 5));
+        let audit = fixture.audit();
+        assert!(audit.contains("admin.add"), "{audit}");
+        assert!(
+            audit.contains("signed in through Staff sign-in as ida@example.com"),
+            "{audit}"
+        );
+        assert!(
+            matches!(
+                finish_staff(&mut fixture, &url, &binding, Some(&base), MOMENT + 6),
+                Response::ProviderRefused { .. }
+            ),
+            "a spent state is refused"
+        );
+
+        let (url, binding) = begin_staff(&mut fixture, purpose(), MOMENT + 10);
+        let nonce = query_value(&url, "nonce");
+        {
+            let mut bodies = bodies.claim().unwrap();
+            bodies.retain(|(prefix, _)| prefix != "/token");
+            bodies.push(provider_tokens(
+                &keys,
+                &base,
+                &nonce,
+                &["helpdesk"],
+                MOMENT + 10,
+            ));
+        }
+        match finish_staff(&mut fixture, &url, &binding, None, MOMENT + 15) {
+            Response::SignedIn { admin, role, .. } => {
+                assert_eq!((admin.as_str(), role), ("ida", Role::Operator));
+            }
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+        assert!(
+            fixture.audit().contains("changed ida's role from"),
+            "{}",
+            fixture.audit()
+        );
+        assert_eq!(fixture.service.store.list().len(), 2, "no second account");
+    }
+
+    #[test]
+    fn a_provider_reply_from_another_browser_or_naming_another_issuer_is_refused() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let dir = TestDir::new();
+        let mut keys = SigningKeys::open(&dir.path().join("keys.json")).unwrap();
+        keys.ensure(MOMENT, 90).unwrap();
+        let (base, _bodies) = provider_serving(&keys, 2);
+        fixture
+            .service
+            .identity_providers
+            .put(staff_provider(&base))
+            .unwrap();
+        let purpose = || crate::protocol::ProviderPurpose::SignIn;
+        let (url, binding) = begin_staff(&mut fixture, purpose(), MOMENT);
+        assert!(matches!(
+            finish_staff(
+                &mut fixture,
+                &url,
+                "another-browser",
+                Some(&base),
+                MOMENT + 1
+            ),
+            Response::ProviderRefused { .. }
+        ));
+        assert!(
+            matches!(
+                finish_staff(&mut fixture, &url, &binding, Some(&base), MOMENT + 2),
+                Response::ProviderRefused { .. }
+            ),
+            "a state tried from another browser is spent"
+        );
+        let (url, binding) = begin_staff(&mut fixture, purpose(), MOMENT + 3);
+        match finish_staff(
+            &mut fixture,
+            &url,
+            &binding,
+            Some("https://id.example.org"),
+            MOMENT + 4,
+        ) {
+            Response::ProviderRefused { message } => {
+                assert!(message.contains("another provider"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let audit = fixture.audit();
+        assert!(audit.contains("from another browser"), "{audit}");
+        assert!(
+            audit.contains("came back naming the issuer https://id.example.org"),
+            "{audit}"
+        );
+        assert!(fixture.service.store.get("ida").is_none());
+    }
+
+    #[test]
+    fn owners_only_password_sign_in_refuses_other_admins_once_a_provider_signs_admins_in() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (alex, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let add = AdminChange::Add {
+            name: "sam".to_owned(),
+            role: Role::Operator,
+        };
+        let password = one_time(change_admin(&mut fixture, &alex, &csrf, add));
+        let mut portal_only = staff_provider("https://id.example.com");
+        portal_only.id = "portal".to_owned();
+        portal_only.applies = crate::identities::Applies::Portal;
+        fixture.service.identity_providers.put(portal_only).unwrap();
+        let owners_only = Request::SetPasswordForm {
+            session: alex.clone(),
+            csrf: csrf.clone(),
+            form: crate::identities::PasswordForm::OwnersOnly,
+        };
+        assert_eq!(fixture.service.handle(owners_only, MOMENT), Response::Done);
+        signed_in(fixture.login("sam", &password, LAN, MOMENT + 1));
+
+        fixture
+            .service
+            .identity_providers
+            .put(staff_provider("https://id.example.com"))
+            .unwrap();
+        match fixture.service.handle(Request::SignInProviders, MOMENT + 2) {
+            Response::SignInProviders {
+                providers,
+                directories,
+                password_form,
+            } => {
+                let staff = crate::protocol::ProviderButton {
+                    id: "staff".to_owned(),
+                    name: "Staff sign-in".to_owned(),
+                    preset: crate::identities::Preset::Keycloak,
+                };
+                assert_eq!(providers, [staff], "only providers for the panel");
+                assert!(directories.is_empty(), "{directories:?}");
+                assert_eq!(password_form, crate::identities::PasswordForm::OwnersOnly);
+            }
+            other => panic!("expected the sign-in options, got {other:?}"),
+        }
+        match fixture.login("sam", &password, LAN, MOMENT + 3) {
+            Response::Invalid { message } => {
+                assert!(message.contains("identity provider"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT + 4));
+    }
+
+    #[test]
+    fn owners_add_edit_and_remove_providers_and_a_removed_one_no_longer_sets_roles() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (alex, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let put = |fixture: &mut Fixture, provider, adding| {
+            fixture.service.handle(
+                Request::PutIdentityProvider {
+                    session: alex.clone(),
+                    csrf: csrf.clone(),
+                    provider: Box::new(provider),
+                    adding,
+                },
+                MOMENT,
+            )
+        };
+        let issuer = "https://id.example.com";
+        assert_eq!(
+            put(&mut fixture, staff_provider(issuer), true),
+            Response::Done
+        );
+        assert!(matches!(
+            put(&mut fixture, staff_provider(issuer), true),
+            Response::Invalid { ref message } if message.contains("already set up")
+        ));
+        let mut unknown = staff_provider(issuer);
+        unknown.id = "other".to_owned();
+        assert!(matches!(
+            put(&mut fixture, unknown, false),
+            Response::Invalid { ref message } if message.contains("no identity provider")
+        ));
+        let mut edited = staff_provider("https://id.example.com/realms/staff");
+        edited.client_secret = crate::alerts::Secret::new(String::new());
+        assert_eq!(put(&mut fixture, edited, false), Response::Done);
+        let saved = fixture
+            .service
+            .identity_providers
+            .get("staff")
+            .cloned()
+            .unwrap();
+        assert_eq!(saved.issuer, "https://id.example.com/realms/staff");
+        assert_eq!(
+            saved.client_secret.expose(),
+            "s3cret-for-the-panel",
+            "an empty secret keeps the saved one"
+        );
+
+        fixture.service.store.get_mut("alex").unwrap().role_from = Some("staff".to_owned());
+        let remove = Request::RemoveIdentityProvider {
+            session: alex.clone(),
+            csrf: csrf.clone(),
+            id: "staff".to_owned(),
+        };
+        assert_eq!(fixture.service.handle(remove, MOMENT), Response::Done);
+        assert_eq!(fixture.stored().role_from, None);
+        assert!(
+            fixture
+                .audit()
+                .contains("whose groups no longer set the roles of alex")
+        );
+        let reopened =
+            crate::identities::Providers::open(&fixture.dir.path().join(crate::identities::FILE))
+                .unwrap();
+        assert!(reopened.list().is_empty());
+    }
+
+    #[test]
+    fn unlinking_the_last_account_from_a_provider_stops_its_groups_setting_the_role() {
+        let mut fixture = Fixture::new(|admin| {
+            admin.identities = vec![crate::identities::LinkedIdentity {
+                provider: "staff".to_owned(),
+                issuer: "https://id.example.com".to_owned(),
+                subject: "sub-alex".to_owned(),
+                label: None,
+                linked: 1,
+                last_used: None,
+            }];
+            admin.role_from = Some("staff".to_owned());
+        });
+        let (alex, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let add = AdminChange::Add {
+            name: "sam".to_owned(),
+            role: Role::Operator,
+        };
+        let password = one_time(change_admin(&mut fixture, &alex, &csrf, add));
+        let (sam, sam_csrf, _scope) = signed_in(fixture.login("sam", &password, LAN, MOMENT));
+        let unlink = |session: &str, csrf: &str| Request::UnlinkIdentity {
+            session: session.to_owned(),
+            csrf: csrf.to_owned(),
+            admin: "alex".to_owned(),
+            issuer: "https://id.example.com".to_owned(),
+            subject: "sub-alex".to_owned(),
+        };
+        match fixture.service.handle(unlink(&sam, &sam_csrf), MOMENT) {
+            Response::Invalid { message } => assert!(message.contains("only owners"), "{message}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            fixture.service.handle(unlink(&alex, &csrf), MOMENT),
+            Response::Done
+        );
+        let stored = fixture.stored();
+        assert!(stored.identities.is_empty());
+        assert_eq!(stored.role_from, None);
+        assert!(matches!(
+            fixture.service.handle(unlink(&alex, &csrf), MOMENT),
+            Response::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn a_link_invitation_is_an_owners_to_make_and_works_once() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (alex, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let add = AdminChange::Add {
+            name: "sam".to_owned(),
+            role: Role::Operator,
+        };
+        let password = one_time(change_admin(&mut fixture, &alex, &csrf, add));
+        let (sam, sam_csrf, _scope) = signed_in(fixture.login("sam", &password, LAN, MOMENT));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let unreachable = staff_provider(&format!("http://127.0.0.1:{closed}"));
+        fixture.service.identity_providers.put(unreachable).unwrap();
+        let invite = |session: &str, csrf: &str| Request::MakeLinkInvitation {
+            session: session.to_owned(),
+            csrf: csrf.to_owned(),
+            admin: "sam".to_owned(),
+            origin: "https://vpn.example.com:8443".to_owned(),
+        };
+        assert!(matches!(
+            fixture.service.handle(invite(&sam, &sam_csrf), MOMENT),
+            Response::Invalid { .. }
+        ));
+        let url = match fixture.service.handle(invite(&alex, &csrf), MOMENT) {
+            Response::LinkInvitation { url, expires } => {
+                assert_eq!(expires, MOMENT + 24 * 3600);
+                url
+            }
+            other => panic!("expected an invitation, got {other:?}"),
+        };
+        assert!(
+            url.starts_with("https://vpn.example.com:8443/signin/invitation?token="),
+            "{url}"
+        );
+        let token = query_value(&url, "token");
+        let begin = |fixture: &mut Fixture| {
+            fixture.service.handle(
+                Request::ProviderSignInBegin {
+                    provider: "staff".to_owned(),
+                    from: LAN.to_owned(),
+                    purpose: crate::protocol::ProviderPurpose::Invitation {
+                        token: token.clone(),
+                    },
+                },
+                MOMENT + 1,
+            )
+        };
+        match begin(&mut fixture) {
+            Response::ProviderRefused { message } => {
+                assert!(message.contains("cannot be reached"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        match begin(&mut fixture) {
+            Response::ProviderRefused { message } => {
+                assert!(message.contains("already used"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn identity_provider_requests_count_as_changes_only_where_they_change_something() {
+        let (session, csrf) = ("s".to_owned(), "c".to_owned());
+        for request in [
+            Request::PutIdentityProvider {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                provider: Box::new(staff_provider("https://id.example.com")),
+                adding: true,
+            },
+            Request::RemoveIdentityProvider {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id: "staff".to_owned(),
+            },
+            Request::SetPasswordForm {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                form: crate::identities::PasswordForm::Everyone,
+            },
+            Request::UnlinkIdentity {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                admin: "alex".to_owned(),
+                issuer: "https://id.example.com".to_owned(),
+                subject: "sub".to_owned(),
+            },
+            Request::MakeLinkInvitation {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                admin: "alex".to_owned(),
+                origin: "https://vpn.example.com:8443".to_owned(),
+            },
+            Request::PutDirectory {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                directory: Box::new(corp_directory("ldaps://dc1.corp.example.com")),
+                adding: true,
+            },
+            Request::RemoveDirectory {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id: "corp".to_owned(),
+            },
+        ] {
+            assert!(request.changes(), "{request:?}");
+        }
+        for request in [
+            Request::DirectorySignIn {
+                directory: "corp".to_owned(),
+                name: "ada".to_owned(),
+                password: "ada-password".to_owned(),
+                from: LAN.to_owned(),
+                purpose: crate::protocol::ProviderPurpose::SignIn,
+            },
+            Request::TestDirectory {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id: "corp".to_owned(),
+                name: "ada".to_owned(),
+                password: None,
+            },
+            Request::SignInProviders,
+            Request::ProviderSignInBegin {
+                provider: "staff".to_owned(),
+                from: LAN.to_owned(),
+                purpose: crate::protocol::ProviderPurpose::SignIn,
+            },
+            Request::ProviderSignInFinish {
+                state: "state".to_owned(),
+                code: None,
+                error: None,
+                iss: None,
+                binding: String::new(),
+                from: LAN.to_owned(),
+            },
+            Request::IdentityProviders {
+                session: session.clone(),
+            },
+            Request::TestIdentityProvider {
+                session,
+                csrf,
+                id: "staff".to_owned(),
+            },
+        ] {
+            assert!(!request.changes(), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn a_replica_takes_its_primarys_identity_providers_and_password_form() {
+        use crate::failover_fixtures as fixtures;
+        let mut primary = Fixture::new(|_| {});
+        in_cluster(&mut primary, "alpha");
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        let providers = &mut primary.service.identity_providers;
+        providers
+            .put(staff_provider("https://id.example.com"))
+            .unwrap();
+        providers.set_password_form(crate::identities::PasswordForm::OwnersOnly);
+        providers.save().unwrap();
+        let pull = next_exchange(&mut replica, MOMENT, is_pull);
+        let reply = deliver(&mut replica, &mut primary, fixtures::beta(), pull, MOMENT);
+        assert!(matches!(reply, crate::peer::Reply::Changes(_)), "{reply:?}");
+        match replica.service.handle(Request::SignInProviders, MOMENT) {
+            Response::SignInProviders {
+                providers,
+                directories,
+                password_form,
+            } => {
+                let ids: Vec<&str> = providers.iter().map(|button| button.id.as_str()).collect();
+                assert_eq!(ids, ["staff"]);
+                assert!(directories.is_empty(), "{directories:?}");
+                assert_eq!(password_form, crate::identities::PasswordForm::OwnersOnly);
+            }
+            other => panic!("expected the sign-in options, got {other:?}"),
+        }
+    }
+
+    /// The stand-in provider as the portal's sign-in option: its `vpn-staff`
+    /// group gives the VPN group staff.
+    fn portal_provider(base: &str) -> crate::identities::Provider {
+        let mut provider = staff_provider(base);
+        provider.applies = crate::identities::Applies::Portal;
+        provider.mappings = vec![crate::identities::Mapping {
+            group: "vpn-staff".to_owned(),
+            role: None,
+            vpn_group: Some("staff".to_owned()),
+        }];
+        provider
+    }
+
+    /// Starts a portal sign-in through `staff` from a VPN address for
+    /// `purpose`: the provider's address and the browser's binding.
+    fn begin_portal(
+        fixture: &mut Fixture,
+        purpose: crate::protocol::ProviderPurpose,
+    ) -> (String, String) {
+        let request = PortalRequest::ProviderSignInBegin {
+            provider: "staff".to_owned(),
+            from: VPN.to_owned(),
+            purpose,
+        };
+        match portal(fixture, request) {
+            PortalResponse::ProviderRedirect { url, binding } => (url, binding),
+            other => panic!("expected the provider's address, got {other:?}"),
+        }
+    }
+
+    /// The provider's redirect back to the portal for the sign-in started at
+    /// `url`, the provider vouching for Ida in `groups`.
+    fn finish_portal(
+        fixture: &mut Fixture,
+        (url, binding): (&str, &str),
+        (keys, base, bodies): (&SigningKeys, &str, &Bodies),
+        groups: &[&str],
+        now: u64,
+    ) -> PortalResponse {
+        let nonce = query_value(url, "nonce");
+        {
+            let mut bodies = bodies.claim().unwrap();
+            bodies.retain(|(prefix, _)| prefix != "/token");
+            bodies.push(provider_tokens(keys, base, &nonce, groups, now));
+        }
+        let request = PortalRequest::ProviderSignInFinish {
+            state: query_value(url, "state"),
+            code: Some("the-code".to_owned()),
+            error: None,
+            iss: None,
+            binding: binding.to_owned(),
+            from: VPN.to_owned(),
+        };
+        match fixture.service.handle(Request::Portal { request }, now) {
+            Response::Portal { response } => response,
+            other => panic!("expected a portal reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_first_portal_sign_in_from_a_group_mapped_to_a_vpn_group_makes_the_vpn_user() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let dir = TestDir::new();
+        let mut keys = SigningKeys::open(&dir.path().join("keys.json")).unwrap();
+        keys.ensure(MOMENT, 90).unwrap();
+        let (base, bodies) = provider_serving(&keys, 12);
+        fixture
+            .service
+            .identity_providers
+            .put(portal_provider(&base))
+            .unwrap();
+        let stand_in = (&keys, base.as_str(), &bodies);
+        let sign_in = || crate::protocol::ProviderPurpose::SignIn;
+
+        let (url, binding) = begin_portal(&mut fixture, sign_in());
+        assert!(url.starts_with(&format!("{base}/auth?")), "{url}");
+        assert!(
+            url.contains("redirect_uri=https%3A%2F%2Fvpn.example.com%3A8444%2F"),
+            "{url}"
+        );
+        match finish_portal(
+            &mut fixture,
+            (&url, &binding),
+            stand_in,
+            &["vpn-staff"],
+            MOMENT + 5,
+        ) {
+            PortalResponse::SignedIn {
+                user,
+                scope,
+                created,
+                ..
+            } => assert_eq!(
+                (user.as_str(), scope, created),
+                ("ida", PortalScope::Full, true)
+            ),
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+        let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let users = vpn_users(&mut fixture, &session);
+        let ida = users.iter().find(|user| user.name == "ida").unwrap();
+        assert_eq!(ida.groups, ["staff"]);
+        assert!(fixture.service.profiles.identities("ida")[0].is(&base, "sub-ida"));
+        assert_eq!(fixture.service.profiles.groups_from("ida"), Some("staff"));
+        assert_eq!(
+            fixture.service.profiles.email("ida"),
+            Some("ida@example.com")
+        );
+        let audit = fixture.audit();
+        assert!(audit.contains("vpn.user.add"), "{audit}");
+
+        let (url, binding) = begin_portal(&mut fixture, sign_in());
+        match finish_portal(
+            &mut fixture,
+            (&url, &binding),
+            stand_in,
+            &["vpn-staff"],
+            MOMENT + 10,
+        ) {
+            PortalResponse::SignedIn { user, created, .. } => {
+                assert_eq!((user.as_str(), created), ("ida", false));
+            }
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+        let (url, binding) = begin_portal(&mut fixture, sign_in());
+        assert!(matches!(
+            finish_portal(
+                &mut fixture,
+                (&url, &binding),
+                stand_in,
+                &["elsewhere"],
+                MOMENT + 15
+            ),
+            PortalResponse::ProviderRefused { .. }
+        ));
+        let named_ida = vpn_users(&mut fixture, &session)
+            .iter()
+            .filter(|user| user.name == "ida")
+            .count();
+        assert_eq!(named_ida, 1, "no second user");
+    }
+
+    #[test]
+    fn owners_can_leave_the_portal_to_provider_sign_in_alone() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let set = |form| Request::SetPortalPasswordForm {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            form,
+        };
+        let only = crate::identities::PortalPasswordForm::ProviderOnly;
+        assert_eq!(fixture.service.handle(set(only), MOMENT), Response::Done);
+        assert!(
+            matches!(
+                portal_login(&mut fixture, "sam", "sam-password", None, VPN),
+                PortalResponse::SignedIn { .. }
+            ),
+            "with no provider for the portal, the form still signs in"
+        );
+        fixture
+            .service
+            .identity_providers
+            .put(portal_provider("https://id.example.com"))
+            .unwrap();
+        assert_eq!(
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN),
+            PortalResponse::Invalid {
+                message: PROVIDER_ONLY.to_owned()
+            }
+        );
+        match portal(&mut fixture, PortalRequest::SignInProviders) {
+            PortalResponse::SignInProviders {
+                providers,
+                directories,
+                password_form,
+            } => {
+                assert_eq!(providers.len(), 1);
+                assert!(directories.is_empty(), "{directories:?}");
+                assert!(!password_form);
+            }
+            other => panic!("expected the sign-in options, got {other:?}"),
+        }
+        let everyone = crate::identities::PortalPasswordForm::Everyone;
+        assert_eq!(
+            fixture.service.handle(set(everyone), MOMENT),
+            Response::Done
+        );
+        assert!(matches!(
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN),
+            PortalResponse::SignedIn { .. }
+        ));
+        let audit = fixture.audit();
+        assert!(audit.contains("identity.portal_password_form"), "{audit}");
+    }
+
+    #[test]
+    fn a_vpn_link_invitation_links_the_users_provider_account_once_and_unlinking_ends_it() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let dir = TestDir::new();
+        let mut keys = SigningKeys::open(&dir.path().join("keys.json")).unwrap();
+        keys.ensure(MOMENT, 90).unwrap();
+        let (base, bodies) = provider_serving(&keys, 12);
+        fixture
+            .service
+            .identity_providers
+            .put(portal_provider(&base))
+            .unwrap();
+        let stand_in = (&keys, base.as_str(), &bodies);
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let invite = Request::MakeVpnLinkInvitation {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            user: "sam".to_owned(),
+        };
+        let Response::LinkInvitation { url, expires } = fixture.service.handle(invite, MOMENT)
+        else {
+            panic!("no link invitation for sam");
+        };
+        assert_eq!(expires, MOMENT + 24 * 3600);
+        let prefix = format!("{PORTAL_ORIGIN}{INVITATION_PATH}?token=");
+        let token = url.strip_prefix(&prefix).unwrap().to_owned();
+        let invitation = || crate::protocol::ProviderPurpose::Invitation {
+            token: token.clone(),
+        };
+        let (url, binding) = begin_portal(&mut fixture, invitation());
+        assert_eq!(
+            finish_portal(&mut fixture, (&url, &binding), stand_in, &[], MOMENT + 5),
+            PortalResponse::IdentityLinked {
+                user: "sam".to_owned(),
+                already: false
+            }
+        );
+        assert!(fixture.service.profiles.identities("sam")[0].is(&base, "sub-ida"));
+        assert!(matches!(
+            portal(
+                &mut fixture,
+                PortalRequest::ProviderSignInBegin {
+                    provider: "staff".to_owned(),
+                    from: VPN.to_owned(),
+                    purpose: invitation(),
+                }
+            ),
+            PortalResponse::ProviderRefused { .. }
+        ));
+        let (url, binding) = begin_portal(&mut fixture, crate::protocol::ProviderPurpose::SignIn);
+        match finish_portal(&mut fixture, (&url, &binding), stand_in, &[], MOMENT + 10) {
+            PortalResponse::SignedIn { user, created, .. } => {
+                assert_eq!((user.as_str(), created), ("sam", false));
+            }
+            other => panic!("expected sam's sign-in, got {other:?}"),
+        }
+        let unlink = Request::UnlinkVpnIdentity {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            user: "sam".to_owned(),
+            issuer: base.clone(),
+            subject: "sub-ida".to_owned(),
+        };
+        assert_eq!(fixture.service.handle(unlink, MOMENT + 20), Response::Done);
+        assert!(fixture.service.profiles.identities("sam").is_empty());
+        let audit = fixture.audit();
+        assert!(audit.contains("vpn.user.invitation"), "{audit}");
+        assert!(audit.contains("vpn.user.identity.unlink"), "{audit}");
+    }
+
+    #[test]
+    fn a_provider_session_sets_a_vpn_password_without_the_current_one() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let dir = TestDir::new();
+        let mut keys = SigningKeys::open(&dir.path().join("keys.json")).unwrap();
+        keys.ensure(MOMENT, 90).unwrap();
+        let (base, bodies) = provider_serving(&keys, 8);
+        fixture
+            .service
+            .identity_providers
+            .put(portal_provider(&base))
+            .unwrap();
+        let stand_in = (&keys, base.as_str(), &bodies);
+        let (url, binding) = begin_portal(&mut fixture, crate::protocol::ProviderPurpose::SignIn);
+        let PortalResponse::SignedIn { session, csrf, .. } = finish_portal(
+            &mut fixture,
+            (&url, &binding),
+            stand_in,
+            &["vpn-staff"],
+            MOMENT,
+        ) else {
+            panic!("ida was not signed in");
+        };
+        let home = PortalRequest::Home {
+            session: session.clone(),
+        };
+        match portal(&mut fixture, home) {
+            PortalResponse::Home {
+                provider,
+                vpn_password,
+                ..
+            } => {
+                assert_eq!(provider.as_deref(), Some("Staff sign-in"));
+                assert!(vpn_password);
+            }
+            other => panic!("expected the home page, got {other:?}"),
+        }
+        let change = PortalRequest::ChangePassword {
+            session,
+            csrf,
+            current: String::new(),
+            new: "ida's own long password".to_owned(),
+        };
+        assert_eq!(portal(&mut fixture, change), PortalResponse::Done);
+        assert!(matches!(
+            portal_login(&mut fixture, "ida", "ida's own long password", None, VPN),
+            PortalResponse::SignedIn { .. }
+        ));
+        let PortalResponse::SignedIn { session, csrf, .. } =
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        let without_current = PortalRequest::ChangePassword {
+            session,
+            csrf,
+            current: String::new(),
+            new: "sam's own long password".to_owned(),
+        };
+        assert!(matches!(
+            portal(&mut fixture, without_current),
+            PortalResponse::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn a_provider_session_is_offered_a_first_key_file_only_while_certificates_sign_in() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let dir = TestDir::new();
+        let mut keys = SigningKeys::open(&dir.path().join("keys.json")).unwrap();
+        keys.ensure(MOMENT, 90).unwrap();
+        let (base, bodies) = provider_serving(&keys, 8);
+        fixture
+            .service
+            .identity_providers
+            .put(portal_provider(&base))
+            .unwrap();
+        let stand_in = (&keys, base.as_str(), &bodies);
+        let (url, binding) = begin_portal(&mut fixture, crate::protocol::ProviderPurpose::SignIn);
+        let PortalResponse::SignedIn { session, .. } = finish_portal(
+            &mut fixture,
+            (&url, &binding),
+            stand_in,
+            &["vpn-staff"],
+            MOMENT,
+        ) else {
+            panic!("ida was not signed in");
+        };
+        let offer = |fixture: &mut Fixture| {
+            let home = PortalRequest::Home {
+                session: session.clone(),
+            };
+            match portal(fixture, home) {
+                PortalResponse::Home { key_file, .. } => key_file,
+                other => panic!("expected the home page, got {other:?}"),
+            }
+        };
+        assert_eq!(offer(&mut fixture), KeyFileOffer::Nothing);
+        let config = fixture.dir.path().join("ocserv.conf");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{text}enable-auth = \"certificate\"\n")).unwrap();
+        assert_eq!(offer(&mut fixture), KeyFileOffer::First);
+        let PortalResponse::SignedIn { session, .. } =
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        let home = PortalRequest::Home { session };
+        match portal(&mut fixture, home) {
+            PortalResponse::Home {
+                key_file,
+                provider,
+                vpn_password,
+                ..
+            } => {
+                assert_eq!(key_file, KeyFileOffer::Nothing, "a password sign-in");
+                assert_eq!(provider, None);
+                assert!(!vpn_password);
+            }
+            other => panic!("expected the home page, got {other:?}"),
+        }
+    }
+
+    /// Cloudflare Access's team and the AUD tags of its applications in the
+    /// tests.
+    const TEAM: &str = "https://team.cloudflareaccess.com";
+    const PANEL_AUD: &str = "aaaa1111";
+    const PORTAL_AUD: &str = "bbbb2222";
+
+    /// An address outside the fixture's LAN.
+    const OUTSIDE: &str = "203.0.113.9";
+
+    /// Puts Access in front of the fixture's panel and portal, with a tunnel
+    /// connector at 192.168.1.99, and returns keys to sign its tokens with,
+    /// stored in the fixture's folder as `file`.
+    fn with_access(fixture: &mut Fixture, file: &str) -> SigningKeys {
+        fixture
+            .service
+            .set_access(Some(crate::config::AccessSettings {
+                team: TEAM.to_owned(),
+                panel_aud: Some(PANEL_AUD.to_owned()),
+                portal_aud: Some(PORTAL_AUD.to_owned()),
+                connectors: net::parse_list("192.168.1.99/32").unwrap(),
+                proxied: false,
+            }));
+        access_keys(fixture, file)
+    }
+
+    /// Signing keys stored in the fixture's folder as `file`.
+    fn access_keys(fixture: &Fixture, file: &str) -> SigningKeys {
+        let mut keys = SigningKeys::open(&fixture.dir.path().join(file)).unwrap();
+        keys.ensure(MOMENT, 90).unwrap();
+        keys
+    }
+
+    /// The public keys of `keys`, as Access publishes its own.
+    fn published(keys: &SigningKeys) -> Vec<crate::oidcclient::Jwk> {
+        crate::oidcclient::parse_jwks(&keys.jwks(MOMENT).to_string()).unwrap()
+    }
+
+    /// An Access token for the application `aud`, naming the user ID `sub`
+    /// and, unless it is empty, the email `email`.
+    fn access_token(keys: &SigningKeys, aud: &str, sub: &str, email: &str) -> String {
+        let mut claims = serde_json::json!({
+            "aud": [aud], "exp": MOMENT + 60, "iat": MOMENT, "nbf": MOMENT,
+            "iss": TEAM, "type": "app", "sub": sub, "country": "US"
+        });
+        if !email.is_empty() {
+            claims["email"] = serde_json::json!(email);
+        }
+        keys.sign(None, &claims).unwrap()
+    }
+
+    /// The check of a request with `token` to `place` from `from`, which the
+    /// stored keys settle.
+    fn access_verdict(
+        fixture: &mut Fixture,
+        token: Option<&str>,
+        place: crate::protocol::AccessPlace,
+        from: &str,
+        service_tokens: bool,
+    ) -> crate::protocol::AccessVerdict {
+        let request = Request::AccessCheck {
+            token: token.map(str::to_owned),
+            place,
+            from: from.to_owned(),
+            service_tokens,
+        };
+        match fixture.service.begin(request, Prepared::default(), MOMENT) {
+            slow::Step::Ready(Response::AccessVerdict { verdict }) => verdict,
+            slow::Step::Ready(other) => panic!("expected a verdict, got {other:?}"),
+            slow::Step::Slow(_work) => panic!("expected a verdict from the stored keys"),
+            slow::Step::Prepare(_preparing) => panic!("expected no password work"),
+        }
+    }
+
+    #[test]
+    fn access_judges_a_request_by_its_token_and_its_address() {
+        use crate::protocol::{AccessPlace, AccessVerdict};
+        let mut fixture = Fixture::new(|_admin| {});
+        let keys = with_access(&mut fixture, "access-keys.json");
+        fixture.service.store_access_keys(published(&keys));
+        let refused = |verdict: AccessVerdict, needle: &str| match verdict {
+            AccessVerdict::Refused { reason } => {
+                assert!(reason.contains(needle), "{needle}: {reason}")
+            }
+            other => panic!("{needle}: expected a refusal, got {other:?}"),
+        };
+        let connector = "192.168.1.99";
+        assert_eq!(
+            access_verdict(&mut fixture, None, AccessPlace::Panel, LAN, false),
+            AccessVerdict::Open
+        );
+        refused(
+            access_verdict(&mut fixture, None, AccessPlace::Panel, OUTSIDE, false),
+            "from outside the LAN",
+        );
+        refused(
+            access_verdict(&mut fixture, None, AccessPlace::Portal, connector, false),
+            "Cloudflare Tunnel connector",
+        );
+        let ida = access_token(&keys, PANEL_AUD, "ida-sub", "ida@example.com");
+        for from in [LAN, OUTSIDE, connector] {
+            assert_eq!(
+                access_verdict(
+                    &mut fixture,
+                    Some(ida.as_str()),
+                    AccessPlace::Panel,
+                    from,
+                    false
+                ),
+                AccessVerdict::Unlinked {
+                    sub: "ida-sub".to_owned(),
+                    email: Some("ida@example.com".to_owned()),
+                },
+                "{from}"
+            );
+        }
+        refused(
+            access_verdict(
+                &mut fixture,
+                Some(ida.as_str()),
+                AccessPlace::Portal,
+                LAN,
+                false,
+            ),
+            "not the application",
+        );
+        refused(
+            access_verdict(
+                &mut fixture,
+                Some("not.a.token"),
+                AccessPlace::Panel,
+                LAN,
+                false,
+            ),
+            "the Access token",
+        );
+        let service = access_token(&keys, PANEL_AUD, "", "");
+        refused(
+            access_verdict(
+                &mut fixture,
+                Some(service.as_str()),
+                AccessPlace::Panel,
+                OUTSIDE,
+                false,
+            ),
+            "names no user",
+        );
+        assert_eq!(
+            access_verdict(
+                &mut fixture,
+                Some(service.as_str()),
+                AccessPlace::Panel,
+                OUTSIDE,
+                true
+            ),
+            AccessVerdict::Service
+        );
+    }
+
+    #[test]
+    fn access_reads_its_keys_when_a_token_needs_them_at_most_once_a_minute() {
+        use crate::protocol::{AccessPlace, AccessVerdict};
+        let mut fixture = Fixture::new(|_admin| {});
+        let keys = with_access(&mut fixture, "access-keys.json");
+        let ida = access_token(&keys, PANEL_AUD, "ida-sub", "ida@example.com");
+        let check = |token: &str| Request::AccessCheck {
+            token: Some(token.to_owned()),
+            place: AccessPlace::Panel,
+            from: LAN.to_owned(),
+            service_tokens: false,
+        };
+        let job = |step: slow::Step| match step {
+            slow::Step::Slow(work) => match work.slow {
+                slow::Slow::Access(job) => job,
+                _other => panic!("expected a job of Cloudflare Access"),
+            },
+            slow::Step::Ready(response) => panic!("expected slow work, got {response:?}"),
+            slow::Step::Prepare(_preparing) => panic!("expected no password work"),
+        };
+        let begin = |fixture: &mut Fixture, request: Request, now: u64| {
+            fixture.service.begin(request, Prepared::default(), now)
+        };
+        let verdict = |response: Response| match response {
+            Response::AccessVerdict { verdict } => verdict,
+            other => panic!("expected a verdict, got {other:?}"),
+        };
+        let unlinked = AccessVerdict::Unlinked {
+            sub: "ida-sub".to_owned(),
+            email: Some("ida@example.com".to_owned()),
+        };
+        let cloudflare_access::Job::Read { team, asked } =
+            job(begin(&mut fixture, check(&ida), MOMENT))
+        else {
+            panic!("expected a read of the keys");
+        };
+        assert_eq!(team, TEAM);
+        let cloudflare_access::Job::Wait { asked: waiting, .. } =
+            job(begin(&mut fixture, check(&ida), MOMENT))
+        else {
+            panic!("expected a wait for the running read");
+        };
+        let read = cloudflare_access::Done::Read {
+            read: Ok(published(&keys)),
+            asked,
+        };
+        assert_eq!(
+            verdict(fixture.service.finished_access(read, MOMENT + 1)),
+            unlinked
+        );
+        let waited = cloudflare_access::Done::Waited { asked: waiting };
+        assert_eq!(
+            verdict(fixture.service.finished_access(waited, MOMENT + 1)),
+            unlinked
+        );
+
+        let other = access_keys(&fixture, "other-keys.json");
+        let stranger = access_token(&other, PANEL_AUD, "ida-sub", "ida@example.com");
+        match begin(&mut fixture, check(&stranger), MOMENT + 30) {
+            slow::Step::Ready(Response::AccessVerdict {
+                verdict: AccessVerdict::Refused { reason },
+            }) => assert!(reason.contains("does not publish"), "{reason}"),
+            slow::Step::Ready(other) => panic!("expected a refusal, got {other:?}"),
+            slow::Step::Slow(_work) => panic!("expected no read within a minute of the last"),
+            slow::Step::Prepare(_preparing) => panic!("expected no password work"),
+        }
+        let cloudflare_access::Job::Read { asked, .. } =
+            job(begin(&mut fixture, check(&stranger), MOMENT + 61))
+        else {
+            panic!("expected a read a minute after the last");
+        };
+        let failed = cloudflare_access::Done::Read {
+            read: Err("the network is down".to_owned()),
+            asked,
+        };
+        match verdict(fixture.service.finished_access(failed, MOMENT + 62)) {
+            AccessVerdict::Refused { reason } => {
+                assert!(
+                    reason.contains("cannot be read: the network is down"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        match begin(&mut fixture, check(&stranger), MOMENT + 90) {
+            slow::Step::Ready(Response::AccessVerdict {
+                verdict: AccessVerdict::Refused { reason },
+            }) => assert!(reason.contains("cannot be read"), "{reason}"),
+            slow::Step::Ready(other) => panic!("expected a refusal, got {other:?}"),
+            slow::Step::Slow(_work) => panic!("expected no read within a minute of the last"),
+            slow::Step::Prepare(_preparing) => panic!("expected no password work"),
+        }
+        match begin(&mut fixture, check(&ida), MOMENT + 90) {
+            slow::Step::Ready(Response::AccessVerdict { verdict }) => assert_eq!(verdict, unlinked),
+            slow::Step::Ready(other) => panic!("expected a verdict, got {other:?}"),
+            slow::Step::Slow(_work) => panic!("expected the stored keys to settle it"),
+            slow::Step::Prepare(_preparing) => panic!("expected no password work"),
+        }
+    }
+
+    #[test]
+    fn an_admin_links_their_access_identity_and_signs_in_with_it() {
+        use crate::protocol::{AccessPlace, AccessVerdict, ProviderPurpose};
+        let mut fixture = Fixture::new(|_admin| {});
+        let keys = with_access(&mut fixture, "access-keys.json");
+        fixture.service.store_access_keys(published(&keys));
+        let ida = access_token(&keys, PANEL_AUD, "ida-sub", "ida@example.com");
+        let use_token = |fixture: &mut Fixture, token: &str, purpose: ProviderPurpose| {
+            let request = Request::AccessSignIn {
+                token: token.to_owned(),
+                purpose,
+                from: OUTSIDE.to_owned(),
+            };
+            fixture.service.handle(request, MOMENT)
+        };
+        match use_token(&mut fixture, &ida, ProviderPurpose::SignIn) {
+            Response::ProviderRefused { message } => {
+                assert!(
+                    message.contains("No ocpanel account is linked"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let link = ProviderPurpose::Link {
+            session: session.clone(),
+            csrf: csrf.clone(),
+        };
+        assert_eq!(
+            use_token(&mut fixture, &ida, link.clone()),
+            Response::IdentityLinked {
+                admin: "alex".to_owned(),
+                already: false,
+            }
+        );
+        assert_eq!(
+            use_token(&mut fixture, &ida, link),
+            Response::IdentityLinked {
+                admin: "alex".to_owned(),
+                already: true,
+            }
+        );
+        let alex = fixture.service.store.get("alex").unwrap();
+        assert!(
+            alex.identities.iter().any(|identity| {
+                identity.provider == crate::identities::ACCESS_PROVIDER
+                    && identity.is(TEAM, "ida-sub")
+                    && identity.label.as_deref() == Some("ida@example.com")
+            }),
+            "{:?}",
+            alex.identities
+        );
+        assert_eq!(
+            access_verdict(
+                &mut fixture,
+                Some(ida.as_str()),
+                AccessPlace::Panel,
+                OUTSIDE,
+                false
+            ),
+            AccessVerdict::Linked {
+                name: "alex".to_owned()
+            }
+        );
+        match use_token(&mut fixture, &ida, ProviderPurpose::SignIn) {
+            Response::SignedIn { admin, scope, .. } => {
+                assert_eq!(admin, "alex");
+                assert!(matches!(scope, Scope::Full));
+            }
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+        let audit = fixture.audit();
+        for detail in [
+            "linked the Cloudflare Access account ida@example.com",
+            "signed in through Cloudflare Access as ida@example.com",
+            "no admin is linked to the Cloudflare Access account ida@example.com",
+        ] {
+            assert!(audit.contains(detail), "{detail}: {audit}");
+        }
+
+        let unlink = Request::UnlinkIdentity {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            admin: "alex".to_owned(),
+            issuer: TEAM.to_owned(),
+            subject: "ida-sub".to_owned(),
+        };
+        assert_eq!(fixture.service.handle(unlink, MOMENT), Response::Done);
+        assert!(matches!(
+            access_verdict(
+                &mut fixture,
+                Some(ida.as_str()),
+                AccessPlace::Panel,
+                OUTSIDE,
+                false
+            ),
+            AccessVerdict::Unlinked { .. }
+        ));
+
+        let invite = Request::MakeLinkInvitation {
+            session,
+            csrf,
+            admin: "alex".to_owned(),
+            origin: "https://vpn.example.com:8443".to_owned(),
+        };
+        let url = match fixture.service.handle(invite, MOMENT) {
+            Response::LinkInvitation { url, .. } => url,
+            other => panic!("expected an invitation, got {other:?}"),
+        };
+        let invited = || ProviderPurpose::Invitation {
+            token: query_value(&url, "token"),
+        };
+        assert_eq!(
+            use_token(&mut fixture, &ida, invited()),
+            Response::IdentityLinked {
+                admin: "alex".to_owned(),
+                already: false,
+            }
+        );
+        let ben = access_token(&keys, PANEL_AUD, "ben-sub", "ben@example.com");
+        match use_token(&mut fixture, &ben, invited()) {
+            Response::ProviderRefused { message } => {
+                assert!(message.contains("already used"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_vpn_user_links_their_access_identity_and_signs_in_to_the_portal_with_it() {
+        use crate::protocol::{AccessPlace, AccessVerdict, ProviderPurpose};
+        let mut fixture = Fixture::new(|_admin| {});
+        let keys = with_access(&mut fixture, "access-keys.json");
+        fixture.service.store_access_keys(published(&keys));
+        let sam = access_token(&keys, PORTAL_AUD, "sam-sub", "sam@example.com");
+        let use_token = |fixture: &mut Fixture, purpose: ProviderPurpose| {
+            let request = PortalRequest::AccessSignIn {
+                token: sam.clone(),
+                purpose,
+                from: OUTSIDE.to_owned(),
+            };
+            portal(fixture, request)
+        };
+        match use_token(&mut fixture, ProviderPurpose::SignIn) {
+            PortalResponse::ProviderRefused { message } => {
+                assert!(message.contains("No VPN account is linked"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let PortalResponse::SignedIn { session, csrf, .. } =
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN)
+        else {
+            panic!("sam was not signed in");
+        };
+        assert_eq!(
+            use_token(&mut fixture, ProviderPurpose::Link { session, csrf }),
+            PortalResponse::IdentityLinked {
+                user: "sam".to_owned(),
+                already: false,
+            }
+        );
+        assert_eq!(
+            access_verdict(
+                &mut fixture,
+                Some(sam.as_str()),
+                AccessPlace::Portal,
+                OUTSIDE,
+                false
+            ),
+            AccessVerdict::Linked {
+                name: "sam".to_owned()
+            }
+        );
+        match use_token(&mut fixture, ProviderPurpose::SignIn) {
+            PortalResponse::SignedIn { user, scope, .. } => {
+                assert_eq!(user, "sam");
+                assert_eq!(scope, PortalScope::Full);
+            }
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+        let audit = fixture.audit();
+        assert!(
+            audit.contains("linked the Cloudflare Access account sam@example.com"),
+            "{audit}"
+        );
+    }
+
+    #[test]
+    fn a_directory_provisions_locks_maps_and_removes_vpn_users_over_scim() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (okta, token) = fixture.service.scim.add("Okta", "owner", 10).unwrap();
+        fixture
+            .service
+            .scim
+            .set_mappings(
+                okta.id,
+                vec![crate::scimdirs::Mapping {
+                    group: "Staff".to_owned(),
+                    vpn_group: "employees".to_owned(),
+                }],
+            )
+            .unwrap();
+        let call = |fixture: &mut Fixture,
+                    token: &str,
+                    method: &str,
+                    path: &str,
+                    params: Vec<(String, String)>,
+                    body: serde_json::Value| {
+            let request = Request::Scim {
+                token: token.to_owned(),
+                method: method.to_owned(),
+                path: path.to_owned(),
+                params,
+                body: body.to_string(),
+            };
+            match fixture.service.handle(request, 20) {
+                Response::Scim { code, body } if body.is_empty() => (code, serde_json::Value::Null),
+                Response::Scim { code, body } => (code, serde_json::from_str(&body).unwrap()),
+                other => panic!("expected a SCIM reply, got {other:?}"),
+            }
+        };
+        let (status, _body) = call(
+            &mut fixture,
+            "nope",
+            "GET",
+            "/Users",
+            Vec::new(),
+            serde_json::Value::Null,
+        );
+        assert_eq!(status, 401);
+        let jordan = serde_json::json!({
+            "userName": "jordan",
+            "emails": [{"value": "jordan@example.com", "type": "work", "primary": true}]
+        });
+        let (status, created) = call(&mut fixture, &token, "POST", "/Users", Vec::new(), jordan);
+        assert_eq!(status, 201, "{created}");
+        let id = created["id"].as_str().unwrap().to_owned();
+        let user = |fixture: &mut Fixture| {
+            fixture
+                .service
+                .users
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|user| user.name == "jordan")
+        };
+        assert!(!user(&mut fixture).unwrap().locked);
+        let filter = vec![("filter".to_owned(), r#"userName eq "Jordan""#.to_owned())];
+        let (status, found) = call(
+            &mut fixture,
+            &token,
+            "GET",
+            "/Users",
+            filter,
+            serde_json::Value::Null,
+        );
+        assert_eq!((status, found["totalResults"].as_u64()), (200, Some(1)));
+        let deactivate = serde_json::json!({"Operations": [{"op": "Replace", "path": "active", "value": false}]});
+        let (status, _body) = call(
+            &mut fixture,
+            &token,
+            "PATCH",
+            &format!("/Users/{id}"),
+            Vec::new(),
+            deactivate,
+        );
+        assert_eq!(status, 200);
+        assert!(user(&mut fixture).unwrap().locked);
+        let reactivate =
+            serde_json::json!({"Operations": [{"op": "replace", "value": {"active": true}}]});
+        call(
+            &mut fixture,
+            &token,
+            "PATCH",
+            &format!("/Users/{id}"),
+            Vec::new(),
+            reactivate,
+        );
+        assert!(!user(&mut fixture).unwrap().locked);
+        let staff = serde_json::json!({"displayName": "Staff", "members": [{"value": id}]});
+        let (status, _body) = call(&mut fixture, &token, "POST", "/Groups", Vec::new(), staff);
+        assert_eq!(status, 201);
+        assert_eq!(user(&mut fixture).unwrap().groups, ["employees"]);
+        set_vpn_password(&mut fixture.service, "sam", &[], "made-by-an-admin");
+        let (status, clash) = call(
+            &mut fixture,
+            &token,
+            "POST",
+            "/Users",
+            Vec::new(),
+            serde_json::json!({"userName": "sam"}),
+        );
+        assert_eq!(status, 409, "{clash}");
+        assert!(fixture.service.scim.pending().contains_key("sam"));
+        let (status, _body) = call(
+            &mut fixture,
+            &token,
+            "DELETE",
+            &format!("/Users/{id}"),
+            Vec::new(),
+            serde_json::Value::Null,
+        );
+        assert_eq!(status, 204);
+        assert!(user(&mut fixture).is_none());
+        let audit = fixture.audit();
+        for line in [
+            "added jordan",
+            "sent jordan no setup link: no mail server is set",
+            "locked jordan",
+            "unlocked jordan",
+            "set jordan's groups to employees",
+            "removed jordan",
+        ] {
+            assert!(audit.contains(line), "{line}: {audit}");
+        }
+    }
+
+    #[test]
+    fn a_change_to_several_vpn_users_is_made_and_audited_for_each() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let bulk = |fixture: &mut Fixture, names: &[&str], change: BulkChange| {
+            fixture.service.handle(
+                Request::ChangeVpnUsers {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    names: names.iter().map(|name| (*name).to_owned()).collect(),
+                    change,
+                },
+                MOMENT,
+            )
+        };
+        let owned = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(
+            bulk(
+                &mut fixture,
+                &["sam", "riley", "nobody"],
+                BulkChange::SetGroups {
+                    groups: "staff, contractors".to_owned()
+                }
+            ),
+            Response::UsersChanged {
+                changed: owned(&["sam", "riley"]),
+                refused: vec![(
+                    "nobody".to_owned(),
+                    "there is no user named nobody".to_owned()
+                )],
+            }
+        );
+        let groups_of = |fixture: &mut Fixture, name: &str| {
+            vpn_users(fixture, &session)
+                .into_iter()
+                .find(|user| user.name == name)
+                .map(|user| (user.groups, user.locked))
+        };
+        assert_eq!(
+            groups_of(&mut fixture, "sam"),
+            Some((owned(&["staff", "contractors"]), false))
+        );
+        assert_eq!(
+            bulk(&mut fixture, &["sam"], BulkChange::Lock),
+            Response::UsersChanged {
+                changed: owned(&["sam"]),
+                refused: Vec::new(),
+            }
+        );
+        assert_eq!(
+            groups_of(&mut fixture, "sam"),
+            Some((owned(&["staff", "contractors"]), true))
+        );
+        assert_eq!(
+            bulk(&mut fixture, &["sam", "riley"], BulkChange::Remove),
+            Response::UsersChanged {
+                changed: owned(&["sam", "riley"]),
+                refused: Vec::new(),
+            }
+        );
+        assert_eq!(groups_of(&mut fixture, "sam"), None);
+        assert_eq!(groups_of(&mut fixture, "riley"), None);
+        assert_eq!(
+            bulk(&mut fixture, &[], BulkChange::Unlock),
+            Response::Invalid {
+                message: "select one or more users first".to_owned()
+            }
+        );
+        let audit = fixture.audit();
+        for line in [
+            "set the groups of sam to staff, contractors",
+            "set the groups of riley to staff, contractors",
+            "locked sam",
+            "removed sam",
+            "removed riley",
+        ] {
+            assert!(audit.contains(line), "{line}: {audit}");
+        }
+    }
+
+    #[test]
+    fn a_google_workspace_pull_adds_links_locks_and_unlocks_vpn_users() {
+        use crate::googlepull::{Person, Pulled};
+        use crate::identities::{
+            Applies, EmailFrom, GroupSource, LinkedIdentity, Mapping, Preset, Provider,
+        };
+        let mut fixture = Fixture::new(|_admin| {});
+        mail_server(&mut fixture);
+        mailed();
+        let account = serde_json::json!({
+            "type": "service_account",
+            "client_email": "ocpanel@project.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n",
+        })
+        .to_string();
+        let issuer = "https://accounts.google.com";
+        fixture
+            .service
+            .identity_providers
+            .put(Provider {
+                id: "google".to_owned(),
+                name: "Google".to_owned(),
+                preset: Preset::Google,
+                issuer: issuer.to_owned(),
+                client_id: "ocpanel".to_owned(),
+                client_secret: crate::alerts::Secret::new("a-long-client-secret".to_owned()),
+                scopes: Vec::new(),
+                applies: Applies::Portal,
+                groups: GroupSource::GoogleAdmin {
+                    service_account: crate::alerts::Secret::new(account),
+                    admin: "groups-reader@example.com".to_owned(),
+                },
+                allowed_domains: Vec::new(),
+                ca_certificate: None,
+                mappings: vec![Mapping {
+                    group: "staff@example.com".to_owned(),
+                    role: None,
+                    vpn_group: Some("employees".to_owned()),
+                }],
+                email_from: EmailFrom::FirstSignIn,
+            })
+            .unwrap();
+        let pull = fixture
+            .service
+            .scim
+            .add_pull("google", "Google", "alex", MOMENT)
+            .unwrap();
+        assert_eq!(fixture.service.pull_jobs(MOMENT).len(), 1);
+        let employees = vec!["employees".to_owned()];
+        let kim = |suspended| Person {
+            id: "111".to_owned(),
+            email: "kim@example.com".to_owned(),
+            suspended,
+            vpn_groups: vec!["employees".to_owned()],
+        };
+        let sam = Person {
+            id: "222".to_owned(),
+            email: "sam@example.com".to_owned(),
+            suspended: false,
+            vpn_groups: vec!["employees".to_owned()],
+        };
+        fixture
+            .service
+            .profiles
+            .link(
+                "sam",
+                LinkedIdentity {
+                    provider: "google".to_owned(),
+                    issuer: issuer.to_owned(),
+                    subject: "222".to_owned(),
+                    label: None,
+                    linked: MOMENT,
+                    last_used: None,
+                },
+            )
+            .unwrap();
+        let pass = |fixture: &mut Fixture, people: Vec<Person>| {
+            let pulled = vec![Pulled {
+                directory: pull.id,
+                people: Ok(people),
+                unchecked: None,
+            }];
+            let mut prepared = Prepared::default();
+            let mut rounds = 0;
+            let (work, failures) = loop {
+                let pass = pulled.clone();
+                let ran = fixture
+                    .service
+                    .with_prepared(prepared, |service| service.record_pulls(MOMENT, pass));
+                match ran {
+                    Ran::Done(recorded) => break recorded.unwrap(),
+                    Ran::Lacking(lacking) => {
+                        rounds += 1;
+                        prepared = lacking.prepare_here();
+                    }
+                }
+            };
+            assert!(rounds <= 1, "a pass took {rounds} rounds of password work");
+            assert!(failures.is_empty(), "{failures:?}");
+            if let Some(work) = work {
+                let done = work.run();
+                let finished = fixture.service.finish(done, Prepared::default(), MOMENT);
+                assert!(
+                    matches!(finished, slow::Step::Ready(Response::Done)),
+                    "the pull's setup links were not recorded"
+                );
+            }
+        };
+        let state = |fixture: &mut Fixture, name: &str| {
+            fixture
+                .service
+                .users
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|user| user.name == name)
+                .map(|user| (user.groups, user.locked))
+        };
+        pass(&mut fixture, vec![kim(false), sam.clone()]);
+        assert_eq!(
+            state(&mut fixture, "kim@example.com"),
+            Some((employees.clone(), false))
+        );
+        assert_eq!(state(&mut fixture, "sam"), Some((employees.clone(), false)));
+        assert_eq!(
+            fixture.service.profiles.linked_user(issuer, "111"),
+            Some("kim@example.com")
+        );
+        let sent = mailed();
+        let [(address, subject, _text)] = &sent[..] else {
+            panic!("expected one email, got {sent:?}");
+        };
+        assert_eq!(
+            (address.as_str(), subject.as_str()),
+            ("kim@example.com", "Set up your VPN account")
+        );
+        pass(&mut fixture, vec![sam.clone()]);
+        assert_eq!(
+            state(&mut fixture, "kim@example.com"),
+            Some((employees.clone(), true))
+        );
+        pass(&mut fixture, vec![kim(false), sam.clone()]);
+        assert_eq!(
+            state(&mut fixture, "kim@example.com"),
+            Some((employees.clone(), false))
+        );
+        fixture.service.users.lock("sam").unwrap();
+        pass(&mut fixture, vec![kim(true)]);
+        assert_eq!(
+            state(&mut fixture, "kim@example.com"),
+            Some((employees.clone(), true))
+        );
+        pass(&mut fixture, vec![kim(false), sam.clone()]);
+        assert_eq!(
+            state(&mut fixture, "kim@example.com"),
+            Some((employees.clone(), false))
+        );
+        assert_eq!(
+            state(&mut fixture, "sam"),
+            Some((employees.clone(), true)),
+            "an admin's lock stays"
+        );
+        assert_eq!(
+            fixture
+                .service
+                .pulled_user_with_email("google", "Kim@example.com"),
+            Some("kim@example.com".to_owned())
+        );
+        let audit = fixture.audit();
+        for line in [
+            "added kim@example.com in employees",
+            "kim@example.com: emailing a setup link to kim@example.com",
+            "set sam's groups to employees",
+            "locked kim@example.com, as they left every mapped group",
+            "locked kim@example.com, as they are suspended in Google Workspace",
+            "unlocked kim@example.com, whom the pull finds in a mapped group again",
+        ] {
+            assert!(audit.contains(line), "{line}: {audit}");
+        }
+    }
+
+    #[test]
+    fn log_streaming_sends_audit_lines_and_stops_a_destination_that_refuses() {
+        use std::io::{BufRead, BufReader, Read, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/events", listener.local_addr().unwrap());
+        let collector = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for status in ["200 OK", "401 Unauthorized"] {
+                let (stream, _peer) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                bodies.push(String::from_utf8(body).unwrap());
+                let reply = "{\"error\":\"bad token\"}";
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            bodies
+        });
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let form = crate::siemdests::Form {
+            target: "json".to_owned(),
+            address: url,
+            kinds: crate::siem::Kind::defaults(),
+            ..crate::siemdests::Form::default()
+        };
+        let added = fixture.service.handle(
+            Request::AddLogDestination {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                form,
+                history: false,
+            },
+            MOMENT,
+        );
+        assert_eq!(added, Response::Done);
+        let (jobs, _next) = fixture.service.streaming_jobs(MOMENT);
+        assert_eq!(jobs.len(), 1, "the audit line of the addition waits");
+        let done: Vec<_> = jobs.into_iter().map(|job| job.run()).collect();
+        fixture.service.record_streaming(MOMENT, done).unwrap();
+        fixture
+            .service
+            .audit
+            .record(
+                MOMENT,
+                "alex",
+                "192.168.1.5",
+                "vpn.user.add",
+                Outcome::Allowed,
+                "a second line",
+            )
+            .unwrap();
+        let (jobs, _next) = fixture.service.streaming_jobs(MOMENT + 1);
+        let done: Vec<_> = jobs.into_iter().map(|job| job.run()).collect();
+        fixture.service.record_streaming(MOMENT + 1, done).unwrap();
+        let bodies = collector.join().unwrap();
+        assert!(
+            bodies[0].contains("\"action\":\"log.destination.add\""),
+            "{}",
+            bodies[0]
+        );
+        assert!(bodies[1].contains("a second line"), "{}", bodies[1]);
+        let Response::LogStreaming { view } = fixture
+            .service
+            .handle(Request::LogStreaming { session }, MOMENT + 2)
+        else {
+            panic!("expected the Log streaming page");
+        };
+        let destination = &view.destinations[0];
+        let stopped = destination.stopped.as_ref().unwrap();
+        assert!(
+            stopped
+                .why
+                .contains("replied with status 401: {\"error\":\"bad token\"}"),
+            "{}",
+            stopped.why
+        );
+        assert!(destination.waiting.as_ref().is_ok_and(|bytes| *bytes > 0));
+        assert!(
+            fixture
+                .service
+                .streaming_concerns()
+                .iter()
+                .any(|concern| matches!(concern, Concern::LogDestinationStopped { .. }))
+        );
+        let (jobs, _next) = fixture.service.streaming_jobs(MOMENT + 3);
+        assert!(jobs.is_empty(), "a stopped destination gets nothing");
+    }
+
+    #[test]
+    fn owners_add_map_approve_refuse_and_remove_scim_directories() {
+        use crate::scimdirs::{AfterRemoval, Clash};
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        mail_server(&mut fixture);
+        mailed();
+        let Response::ScimTokenShown {
+            name,
+            token: ShownToken(token),
+        } = fixture.service.handle(
+            Request::AddScimDirectory {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                name: "Entra ID".to_owned(),
+            },
+            MOMENT,
+        )
+        else {
+            panic!("expected the new directory's token");
+        };
+        assert_eq!(name, "Entra ID");
+        let Response::ScimDirectories { view } = fixture.service.handle(
+            Request::ScimDirectories {
+                session: session.clone(),
+            },
+            MOMENT,
+        ) else {
+            panic!("expected the directories");
+        };
+        assert_eq!(
+            view.base_url,
+            Some(format!("{PORTAL_ORIGIN}/scim/v2")),
+            "{view:?}"
+        );
+        let id = view.directories[0].id;
+        let mapped = fixture.service.handle(
+            Request::SetScimDirectory {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id,
+                mappings: vec![
+                    ("Staff".to_owned(), "employees".to_owned()),
+                    (String::new(), String::new()),
+                ],
+                clash: Clash::Approve,
+            },
+            MOMENT,
+        );
+        assert_eq!(mapped, Response::Done);
+        let push = |fixture: &mut Fixture, body: serde_json::Value| {
+            let request = Request::Scim {
+                token: token.clone(),
+                method: "POST".to_owned(),
+                path: "/Users".to_owned(),
+                params: Vec::new(),
+                body: body.to_string(),
+            };
+            match fixture.service.handle(request, MOMENT) {
+                Response::Scim { code, .. } => code,
+                other => panic!("expected a SCIM reply, got {other:?}"),
+            }
+        };
+        let kim = serde_json::json!({
+            "userName": "kim",
+            "emails": [{"value": "kim@example.com", "primary": true}]
+        });
+        assert_eq!(push(&mut fixture, kim), 201);
+        let sent = mailed();
+        let [(address, subject, _text)] = &sent[..] else {
+            panic!("expected one email, got {sent:?}");
+        };
+        assert_eq!(
+            (address.as_str(), subject.as_str()),
+            ("kim@example.com", "Set up your VPN account")
+        );
+        assert_eq!(
+            push(&mut fixture, serde_json::json!({"userName": "sam"})),
+            409
+        );
+        let (concerns, _waiting) = fixture.service.concerns(MOMENT).unwrap();
+        assert!(
+            concerns.iter().any(|(concern, audience)| {
+                *concern == Concern::ScimTakeoversWaiting { users: 1 }
+                    && *audience == Audience::Owners
+            }),
+            "{concerns:?}"
+        );
+        let decide = |fixture: &mut Fixture, user: &str, approve| {
+            fixture.service.handle(
+                Request::DecideScimAdoption {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    user: user.to_owned(),
+                    approve,
+                },
+                MOMENT,
+            )
+        };
+        assert_eq!(decide(&mut fixture, "sam", true), Response::Done);
+        assert!(fixture.service.scim.by_vpn_user("sam").is_some());
+        assert!(fixture.service.scim.pending().is_empty());
+        let groups = |fixture: &mut Fixture, name: &str| {
+            fixture
+                .service
+                .users
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|user| user.name == name)
+                .map(|user| (user.groups, user.locked))
+        };
+        assert_eq!(groups(&mut fixture, "sam"), Some((Vec::new(), false)));
+        assert_eq!(
+            push(&mut fixture, serde_json::json!({"userName": "riley"})),
+            409
+        );
+        assert_eq!(decide(&mut fixture, "riley", false), Response::Done);
+        assert_eq!(
+            push(&mut fixture, serde_json::json!({"userName": "riley"})),
+            409
+        );
+        assert!(fixture.service.scim.pending().is_empty());
+        assert!(fixture.service.scim.is_refused(id, "riley"));
+        let allowed = fixture.service.handle(
+            Request::AllowScimAdoption {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                directory: id,
+                user: "riley".to_owned(),
+            },
+            MOMENT,
+        );
+        assert_eq!(allowed, Response::Done);
+        assert_eq!(
+            push(&mut fixture, serde_json::json!({"userName": "riley"})),
+            409
+        );
+        assert!(fixture.service.scim.pending().contains_key("riley"));
+        let Response::ScimTokenShown {
+            token: ShownToken(renewed),
+            ..
+        } = fixture.service.handle(
+            Request::NewScimToken {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id,
+            },
+            MOMENT,
+        )
+        else {
+            panic!("expected the directory's new token");
+        };
+        assert_eq!(
+            push(&mut fixture, serde_json::json!({"userName": "lee"})),
+            401
+        );
+        let list_with = |fixture: &mut Fixture, token: &str| {
+            let request = Request::Scim {
+                token: token.to_owned(),
+                method: "GET".to_owned(),
+                path: "/Users".to_owned(),
+                params: Vec::new(),
+                body: String::new(),
+            };
+            match fixture.service.handle(request, MOMENT) {
+                Response::Scim { code, .. } => code,
+                other => panic!("expected a SCIM reply, got {other:?}"),
+            }
+        };
+        assert_eq!(list_with(&mut fixture, &renewed), 200);
+        let removed = fixture.service.handle(
+            Request::RemoveScimDirectory {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id,
+                users: AfterRemoval::Lock,
+            },
+            MOMENT,
+        );
+        assert_eq!(removed, Response::Done);
+        assert_eq!(groups(&mut fixture, "kim"), Some((Vec::new(), true)));
+        assert_eq!(groups(&mut fixture, "sam"), Some((Vec::new(), true)));
+        assert_eq!(
+            groups(&mut fixture, "riley"),
+            Some((vec!["contractors".to_owned()], true))
+        );
+        let sources = fixture.service.scim.sources();
+        assert_eq!(
+            sources
+                .get("kim")
+                .map(|source| (source.directory.as_str(), source.removed)),
+            Some(("Entra ID", Some(MOMENT)))
+        );
+        assert!(fixture.service.scim.pending().is_empty());
+        assert_eq!(list_with(&mut fixture, &renewed), 401);
+        let audit = fixture.audit();
+        for line in [
+            "added the SCIM directory Entra ID",
+            "gave the SCIM directory Entra ID a new token",
+            "set the SCIM directory Entra ID to map Staff to employees",
+            "kim: emailing a setup link to kim@example.com",
+            "let SCIM Entra ID take over the VPN user sam",
+            "refused SCIM Entra ID taking over the VPN user riley",
+            "let SCIM Entra ID ask again to take over the VPN user riley",
+            "locked kim",
+            "removed the SCIM directory Entra ID and locked 2 of the 2 VPN users it provided",
+        ] {
+            assert!(audit.contains(line), "{line}: {audit}");
+        }
+    }
+
+    /// What the helper answers a REST API request with: the status code,
+    /// the body and the headers.
+    type ApiAnswer = (u16, Option<serde_json::Value>, Vec<(String, String)>);
+
+    /// The answer to a REST API request with `token` and the query
+    /// `params`, from the LAN.
+    fn api_with(
+        fixture: &mut Fixture,
+        token: &str,
+        method: &str,
+        path: &str,
+        params: &[(&str, &str)],
+        body: &str,
+    ) -> ApiAnswer {
+        let request = Request::Api {
+            token: token.to_owned(),
+            from: LAN.to_owned(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+            params: params
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            body: body.to_owned(),
+        };
+        match fixture.service.handle(request, MOMENT) {
+            Response::Api {
+                code,
+                body,
+                headers,
+                ..
+            } => (code, body, headers),
+            other => panic!("not an API answer: {other:?}"),
+        }
+    }
+
+    /// The answer to a REST API request with `token`.
+    fn api(fixture: &mut Fixture, token: &str, method: &str, path: &str, body: &str) -> ApiAnswer {
+        api_with(fixture, token, method, path, &[], body)
+    }
+
+    /// A token the session's admin made: their own, or with `role` a
+    /// service token.
+    fn api_token(
+        fixture: &mut Fixture,
+        session: &str,
+        csrf: &str,
+        name: &str,
+        role: Option<Role>,
+    ) -> String {
+        let made = fixture.service.handle(
+            Request::AddApiToken {
+                session: session.to_owned(),
+                csrf: csrf.to_owned(),
+                name: name.to_owned(),
+                role,
+                expires: None,
+            },
+            MOMENT,
+        );
+        match made {
+            Response::ApiTokenAdded { token, .. } => token.0,
+            other => panic!("no token was made: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_tokens_are_made_listed_and_removed_on_the_pages() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let deploy = api_token(&mut fixture, &session, &csrf, "deploy", None);
+        assert!(deploy.starts_with(crate::apitokens::PREFIX), "{deploy}");
+        let terraform = api_token(
+            &mut fixture,
+            &session,
+            &csrf,
+            "terraform",
+            Some(Role::Operator),
+        );
+        assert_eq!(api(&mut fixture, &terraform, "GET", "/status", "").0, 200);
+        let listed = fixture.service.handle(
+            Request::ApiTokens {
+                session: session.clone(),
+            },
+            MOMENT,
+        );
+        let Response::ApiTokens { view } = listed else {
+            panic!("the tokens were not listed: {listed:?}");
+        };
+        let names = |tokens: &[crate::protocol::ApiTokenView]| -> Vec<String> {
+            tokens.iter().map(|token| token.name.clone()).collect()
+        };
+        assert_eq!(names(&view.personal), ["deploy"]);
+        let service = view.service.unwrap();
+        assert_eq!(names(&service), ["terraform"]);
+        assert_eq!(
+            (service[0].role, service[0].last_used),
+            (Some(Role::Operator), Some(MOMENT))
+        );
+        let removed = fixture.service.handle(
+            Request::RemoveApiToken {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id: service[0].id,
+            },
+            MOMENT,
+        );
+        assert_eq!(removed, Response::Done);
+        let (code, _body, headers) = api(&mut fixture, &terraform, "GET", "/status", "");
+        assert_eq!(code, 401);
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "www-authenticate"
+                    && value.starts_with("Bearer error=\"invalid_token\"")),
+            "{headers:?}"
+        );
+        let late = fixture.service.handle(
+            Request::AddApiToken {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                name: "late".to_owned(),
+                role: None,
+                expires: None,
+            },
+            MOMENT + 600,
+        );
+        assert_eq!(
+            late,
+            Response::Invalid {
+                message: "sign in again before you make an API token".to_owned()
+            }
+        );
+        let audit = fixture.audit();
+        for line in [
+            "made the API token deploy",
+            "made the service token terraform with the operator role",
+            "removed the service token terraform",
+        ] {
+            assert!(audit.contains(line), "{line}: {audit}");
+        }
+    }
+
+    #[test]
+    fn only_owners_make_and_see_service_tokens() {
+        let mut fixture = Fixture::new(|admin| admin.role = Role::Operator);
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let refused = fixture.service.handle(
+            Request::AddApiToken {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                name: "terraform".to_owned(),
+                role: Some(Role::Viewer),
+                expires: None,
+            },
+            MOMENT,
+        );
+        assert_eq!(
+            refused,
+            Response::Invalid {
+                message: "only owners can manage service tokens".to_owned()
+            }
+        );
+        api_token(&mut fixture, &session, &csrf, "deploy", None);
+        let listed = fixture
+            .service
+            .handle(Request::ApiTokens { session }, MOMENT);
+        let Response::ApiTokens { view } = listed else {
+            panic!("the tokens were not listed: {listed:?}");
+        };
+        assert_eq!(view.personal.len(), 1);
+        assert_eq!(view.service, None);
+    }
+
+    #[test]
+    fn the_api_manages_vpn_users_as_its_tokens_role_allows() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let owner = api_token(&mut fixture, &session, &csrf, "deploy", None);
+        let viewer = api_token(&mut fixture, &session, &csrf, "monitor", Some(Role::Viewer));
+        let (code, body, _headers) = api(&mut fixture, &viewer, "GET", "/users", "");
+        assert_eq!(code, 200);
+        let body = body.unwrap();
+        let names: Vec<&str> = body["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| user["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alex", "sam", "riley"]);
+        assert_eq!(body["users"][0]["authenticator"], true);
+        let (code, _body, headers) =
+            api(&mut fixture, &viewer, "POST", "/users", r#"{"name":"kim"}"#);
+        assert_eq!(code, 403);
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "www-authenticate"
+                    && value.contains("error=\"insufficient_scope\"")),
+            "{headers:?}"
+        );
+        let (code, body, headers) = api(
+            &mut fixture,
+            &owner,
+            "POST",
+            "/users",
+            r#"{"name":"kim","groups":["staff"]}"#,
+        );
+        assert_eq!(code, 201, "{body:?}");
+        assert!(
+            headers.contains(&("location".to_owned(), "/api/v1/users/kim".to_owned())),
+            "{headers:?}"
+        );
+        let kit = body.unwrap();
+        assert_eq!(kit["user"], "kim");
+        assert!(
+            kit["password"]
+                .as_str()
+                .is_some_and(|password| !password.is_empty()),
+            "{kit}"
+        );
+        let again = api(&mut fixture, &owner, "POST", "/users", r#"{"name":"kim"}"#);
+        assert_eq!(again.0, 409);
+        let (code, body, _headers) = api(
+            &mut fixture,
+            &owner,
+            "PATCH",
+            "/users/kim",
+            r#"{"groups":["contractors"]}"#,
+        );
+        assert_eq!(code, 200, "{body:?}");
+        assert_eq!(body.unwrap()["groups"], serde_json::json!(["contractors"]));
+        assert_eq!(
+            api(&mut fixture, &owner, "POST", "/users/kim/lock", "").0,
+            204
+        );
+        let kim = api(&mut fixture, &viewer, "GET", "/users/kim", "")
+            .1
+            .unwrap();
+        assert_eq!(kim["locked"], true);
+        assert_eq!(
+            api(&mut fixture, &owner, "DELETE", "/users/nobody", "").0,
+            404
+        );
+        assert_eq!(api(&mut fixture, &owner, "DELETE", "/users/kim", "").0, 204);
+        assert_eq!(api(&mut fixture, &owner, "GET", "/users/kim", "").0, 404);
+        let (code, _body, headers) = api(&mut fixture, &owner, "PUT", "/users", "{}");
+        assert_eq!(code, 405);
+        assert!(
+            headers.contains(&("allow".to_owned(), "GET, POST".to_owned())),
+            "{headers:?}"
+        );
+        assert_eq!(api(&mut fixture, &owner, "GET", "/admins", "").0, 404);
+        assert_eq!(api(&mut fixture, &owner, "POST", "/users", "{").0, 400);
+        assert_eq!(api(&mut fixture, "ocp_guess", "GET", "/users", "").0, 401);
+        assert_eq!(
+            fixture
+                .service
+                .sessions
+                .others_of("alex via token deploy", "", MOMENT),
+            0,
+            "each request's session ends with it"
+        );
+        let audit = fixture.audit();
+        for actor in ["alex via token deploy", "token monitor"] {
+            assert!(audit.contains(actor), "{actor}: {audit}");
+        }
+    }
+
+    #[test]
+    fn the_api_reads_the_audit_log_for_owner_tokens_a_page_at_a_time() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let owner = api_token(&mut fixture, &session, &csrf, "deploy", None);
+        let viewer = api_token(&mut fixture, &session, &csrf, "monitor", Some(Role::Viewer));
+        assert_eq!(api(&mut fixture, &viewer, "GET", "/audit", "").0, 403);
+        let (code, body, _headers) =
+            api_with(&mut fixture, &owner, "GET", "/audit", &[("count", "1")], "");
+        assert_eq!(code, 200, "{body:?}");
+        let body = body.unwrap();
+        let records = body["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["action"], "api.request");
+        let older = body["older"].as_u64().unwrap().to_string();
+        let (code, body, _headers) = api_with(
+            &mut fixture,
+            &owner,
+            "GET",
+            "/audit",
+            &[("before", older.as_str()), ("action", "api.token.add")],
+            "",
+        );
+        assert_eq!(code, 200, "{body:?}");
+        let body = body.unwrap();
+        let details: Vec<&str> = body["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["detail"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            details,
+            [
+                "made the service token monitor with the viewer role",
+                "made the API token deploy"
+            ]
+        );
+        assert_eq!(body["older"], serde_json::Value::Null);
+        for params in [[("count", "0")], [("sort", "up")]] {
+            assert_eq!(
+                api_with(&mut fixture, &owner, "GET", "/audit", &params, "").0,
+                400
+            );
+        }
+    }
+
+    #[test]
+    fn the_api_changes_groups_firewall_rules_sessions_and_blocks() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let token = api_token(&mut fixture, &session, &csrf, "deploy", None);
+
+        let (code, body, headers) =
+            api(&mut fixture, &token, "POST", "/groups", r#"{"name":"lab"}"#);
+        assert_eq!(code, 201, "{body:?}");
+        assert!(
+            headers.contains(&("location".to_owned(), "/api/v1/groups/lab".to_owned())),
+            "{headers:?}"
+        );
+        let again = api(&mut fixture, &token, "POST", "/groups", r#"{"name":"lab"}"#);
+        assert_eq!(again.0, 409);
+        let (code, body, _headers) = api(
+            &mut fixture,
+            &token,
+            "PATCH",
+            "/groups/lab",
+            r#"{"routes":["10.20.0.0/16"],"restrict":true}"#,
+        );
+        assert_eq!(code, 200, "{body:?}");
+        let lab = body.unwrap();
+        assert_eq!(
+            lab["settings"]["routes"],
+            serde_json::json!(["10.20.0.0/16"])
+        );
+        assert_eq!(lab["settings"]["restrict"], true);
+        assert_eq!(
+            api(&mut fixture, &token, "PATCH", "/groups/nowhere", "{}").0,
+            404
+        );
+        assert_eq!(
+            api(&mut fixture, &token, "DELETE", "/groups/lab", "").0,
+            204
+        );
+        assert_eq!(
+            api(&mut fixture, &token, "DELETE", "/groups/lab", "").0,
+            404
+        );
+
+        let (code, body, _headers) = api(&mut fixture, &token, "GET", "/sessions", "");
+        assert_eq!(code, 200);
+        assert_eq!(body.unwrap()["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            api(&mut fixture, &token, "DELETE", "/sessions/999", "").0,
+            404
+        );
+        assert_eq!(
+            api(&mut fixture, &token, "DELETE", "/sessions/abc", "").0,
+            404
+        );
+        assert_eq!(
+            api(&mut fixture, &token, "DELETE", "/sessions/246", "").0,
+            204
+        );
+
+        let (code, body, headers) = api(
+            &mut fixture,
+            &token,
+            "POST",
+            "/blocks",
+            r#"{"network":"198.51.100.9/24","hours":2}"#,
+        );
+        assert_eq!(code, 201, "{body:?}");
+        assert!(
+            headers.contains(&(
+                "location".to_owned(),
+                "/api/v1/blocks/198.51.100.0/24".to_owned()
+            )),
+            "{headers:?}"
+        );
+        let blocked = |fixture: &mut Fixture| -> bool {
+            let listed = api(fixture, &token, "GET", "/blocks", "").1.unwrap();
+            listed["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block["network"] == "198.51.100.0/24")
+        };
+        assert!(blocked(&mut fixture));
+        assert_eq!(
+            api(
+                &mut fixture,
+                &token,
+                "DELETE",
+                "/blocks/198.51.100.0/24",
+                ""
+            )
+            .0,
+            204
+        );
+        assert!(!blocked(&mut fixture));
+
+        let rule = r#"{"rule":{"action":"allow","from":{"user":"sam"},
+            "to":{"network":"10.20.0.0/16"},"service":"any","log":false,
+            "schedule":null,"remark":"From the API"}}"#;
+        let (code, body, headers) = api(&mut fixture, &token, "POST", "/firewall/rules", rule);
+        assert_eq!(code, 201, "{body:?}");
+        let added = body.unwrap();
+        let id = added["id"].as_u64().unwrap();
+        assert!(
+            headers.contains(&(
+                "location".to_owned(),
+                format!("/api/v1/firewall/rules/{id}")
+            )),
+            "{headers:?}"
+        );
+        assert_eq!(added["by"], "alex via token deploy");
+        let (code, body, _headers) = api(
+            &mut fixture,
+            &token,
+            "PATCH",
+            &format!("/firewall/rules/{id}"),
+            r#"{"enabled":false}"#,
+        );
+        assert_eq!(code, 200, "{body:?}");
+        assert_eq!(body.unwrap()["enabled"], false);
+        assert_eq!(
+            api(&mut fixture, &token, "POST", "/firewall/apply", "").0,
+            204
+        );
+        let firewall = api(&mut fixture, &token, "GET", "/firewall", "").1.unwrap();
+        assert!(
+            firewall["applied"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| rule["id"] == id),
+            "{firewall}"
+        );
+        assert_eq!(firewall["draft"], serde_json::Value::Null);
+        assert_eq!(
+            api(&mut fixture, &token, "DELETE", "/firewall/rules/9999", "").0,
+            404
+        );
+    }
+
+    /// An LDAP directory at `url` for the panel and the portal, whose
+    /// vpn-admins group, by DN, makes owners, whose helpdesk groups, by name,
+    /// make operators, and whose staff groups give the VPN group staff.
+    fn corp_directory(url: &str) -> crate::ldapdirs::Directory {
+        crate::ldapdirs::Directory {
+            id: "corp".to_owned(),
+            name: "Corp".to_owned(),
+            url: url.to_owned(),
+            starttls: false,
+            ca_certificate: None,
+            bind: crate::ldapdirs::Bind::Search {
+                service_dn: "CN=ocpanel,OU=Service,DC=corp,DC=example,DC=com".to_owned(),
+                service_password: crate::alerts::Secret::new("service-password".to_owned()),
+                base: "DC=corp,DC=example,DC=com".to_owned(),
+                attribute: "sAMAccountName".to_owned(),
+            },
+            groups: crate::ldapdirs::Groups::ActiveDirectory {
+                base: "DC=corp,DC=example,DC=com".to_owned(),
+            },
+            stable_id: "objectGUID".to_owned(),
+            email_attribute: "mail".to_owned(),
+            email_from: crate::identities::EmailFrom::FirstSignIn,
+            applies: crate::identities::Applies::Both,
+            mappings: vec![
+                crate::identities::Mapping {
+                    group: "CN=vpn-admins,OU=Groups,DC=corp,DC=example,DC=com".to_owned(),
+                    role: Some(Role::Owner),
+                    vpn_group: None,
+                },
+                crate::identities::Mapping {
+                    group: "helpdesk".to_owned(),
+                    role: Some(Role::Operator),
+                    vpn_group: None,
+                },
+                crate::identities::Mapping {
+                    group: "staff".to_owned(),
+                    role: None,
+                    vpn_group: Some("staff".to_owned()),
+                },
+            ],
+        }
+    }
+
+    /// The stable ID the corp directory gives ada.
+    const ADA_GUID: &str = "5b6d1f9a-0c2e-4f3b-9a7d-2e8c1b4f6a90";
+
+    /// The person the corp directory finds for "ada", in the groups whose
+    /// DNs are `groups`.
+    fn ada(groups: &[&str]) -> crate::ldapclient::Person {
+        crate::ldapclient::Person {
+            dn: "CN=Ada,OU=Staff,DC=corp,DC=example,DC=com".to_owned(),
+            stable_id: ADA_GUID.to_owned(),
+            email: Some("ada@corp.example.com".to_owned()),
+            groups: groups
+                .iter()
+                .map(|dn| crate::ldapdirs::Group::of(dn))
+                .collect(),
+        }
+    }
+
+    /// What a sign-in as ada through the corp directory comes to for
+    /// `purpose` from `from`, once the directory has answered `read`;
+    /// `invitation` is the digest of the link invitation it spends.
+    fn directory_done(
+        fixture: &mut Fixture,
+        read: Result<crate::ldapclient::Person, crate::ldapclient::Failure>,
+        purpose: crate::signin::Purpose,
+        invitation: Option<[u8; 32]>,
+        from: &str,
+        now: u64,
+    ) -> Response {
+        let directory = fixture
+            .service
+            .identity_providers
+            .directory("corp")
+            .cloned()
+            .unwrap();
+        let done = directories::Done::SignIn {
+            directory,
+            name: "ada".to_owned(),
+            read,
+            purpose,
+            invitation,
+            address: from.parse().unwrap(),
+        };
+        let mut prepared = Prepared::default();
+        loop {
+            let again = done.clone();
+            let ran = fixture.service.with_prepared(prepared, |service| {
+                service.finished_directory(again, "", "", now)
+            });
+            match ran {
+                Ran::Done(response) => return response.unwrap(),
+                Ran::Lacking(lacking) => prepared = lacking.prepare_here(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_directory_sign_in_from_a_mapped_group_makes_the_admin_and_the_second_factor_follows()
+    {
+        let mut fixture = Fixture::new(|_admin| {});
+        fixture
+            .service
+            .identity_providers
+            .put_directory(corp_directory("ldaps://dc1.corp.example.com"))
+            .unwrap();
+        let owners = ["CN=VPN-Admins, OU=Groups, DC=corp, DC=example, DC=com"];
+        let sign_in = crate::signin::Purpose::SignIn;
+        match directory_done(
+            &mut fixture,
+            Ok(ada(&owners)),
+            sign_in.clone(),
+            None,
+            OUTSIDE,
+            MOMENT,
+        ) {
+            Response::SignedIn {
+                admin, role, scope, ..
+            } => assert_eq!(
+                (admin.as_str(), role, scope),
+                ("ada", Role::Owner, Scope::Enrollment)
+            ),
+            other => panic!("expected a session that sets up a second factor, got {other:?}"),
+        }
+        let made = fixture.service.store.get("ada").cloned().unwrap();
+        assert!(made.enrollment_open);
+        assert_eq!(made.role_from.as_deref(), Some("corp"));
+        assert!(made.identities[0].is("ldap:corp", ADA_GUID));
+        assert_eq!(
+            made.identities[0].label.as_deref(),
+            Some("ada@corp.example.com")
+        );
+
+        let helpdesk = ["CN=helpdesk,OU=Elsewhere,DC=corp,DC=example,DC=com"];
+        match directory_done(
+            &mut fixture,
+            Ok(ada(&helpdesk)),
+            sign_in,
+            None,
+            LAN,
+            MOMENT + 10,
+        ) {
+            Response::SignedIn {
+                admin, role, scope, ..
+            } => assert_eq!(
+                (admin.as_str(), role, scope),
+                ("ada", Role::Operator, Scope::Full)
+            ),
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+        assert_eq!(fixture.service.store.list().len(), 2, "no second account");
+        let audit = fixture.audit();
+        assert!(audit.contains("\"action\":\"login.directory\""), "{audit}");
+        assert!(
+            audit.contains("Corp directory password accepted; the session may only set up"),
+            "{audit}"
+        );
+        assert!(audit.contains("changed ada's role from"), "{audit}");
+    }
+
+    #[test]
+    fn a_directory_refusal_counts_against_the_address_and_keeps_a_link_invitation() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (alex, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        fixture
+            .service
+            .identity_providers
+            .put_directory(corp_directory("ldaps://127.0.0.1:9"))
+            .unwrap();
+        let wrong = crate::ldapclient::Failure::Refused("a wrong password for CN=Ada".to_owned());
+        match directory_done(
+            &mut fixture,
+            Err(wrong),
+            crate::signin::Purpose::SignIn,
+            None,
+            OUTSIDE,
+            MOMENT,
+        ) {
+            Response::ProviderRefused { message } => {
+                assert!(message.contains("did not accept"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let invite = Request::MakeLinkInvitation {
+            session: alex,
+            csrf,
+            admin: "alex".to_owned(),
+            origin: "https://vpn.example.com:8443".to_owned(),
+        };
+        let url = match fixture.service.handle(invite, MOMENT) {
+            Response::LinkInvitation { url, .. } => url,
+            other => panic!("expected an invitation, got {other:?}"),
+        };
+        let token = query_value(&url, "token");
+        let unreachable = Request::DirectorySignIn {
+            directory: "corp".to_owned(),
+            name: "ada".to_owned(),
+            password: "ada-password".to_owned(),
+            from: OUTSIDE.to_owned(),
+            purpose: crate::protocol::ProviderPurpose::Invitation {
+                token: token.clone(),
+            },
+        };
+        match fixture.service.handle(unreachable, MOMENT + 1) {
+            Response::ProviderRefused { message } => {
+                assert!(message.contains("cannot check passwords"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let digest = crate::secret::digest(&token);
+        let link = || crate::signin::Purpose::Link {
+            admin: "alex".to_owned(),
+        };
+        match directory_done(
+            &mut fixture,
+            Ok(ada(&[])),
+            link(),
+            Some(digest),
+            OUTSIDE,
+            MOMENT + 2,
+        ) {
+            Response::IdentityLinked { admin, already } => {
+                assert_eq!((admin.as_str(), already), ("alex", false));
+            }
+            other => panic!("expected a link, got {other:?}"),
+        }
+        match directory_done(
+            &mut fixture,
+            Ok(ada(&[])),
+            link(),
+            Some(digest),
+            OUTSIDE,
+            MOMENT + 3,
+        ) {
+            Response::ProviderRefused { message } => {
+                assert!(message.contains("already used"), "{message}");
+            }
+            other => panic!("expected the spent invitation's refusal, got {other:?}"),
+        }
+        let alex = fixture.service.store.get("alex").cloned().unwrap();
+        assert!(
+            alex.identities
+                .iter()
+                .any(|linked| linked.is("ldap:corp", ADA_GUID))
+        );
+        let audit = fixture.audit();
+        assert!(
+            audit.contains("Corp refused the sign-in: a wrong password"),
+            "{audit}"
+        );
+        assert!(
+            audit.contains("Corp could not check the sign-in"),
+            "{audit}"
+        );
+        assert!(!audit.contains("ada-password"), "{audit}");
+    }
+
+    #[test]
+    fn a_portal_directory_sign_in_makes_the_vpn_user_and_asks_a_linked_user_for_the_code() {
+        let mut fixture = Fixture::new(|_admin| {});
+        fixture.codes_on();
+        fixture
+            .service
+            .identity_providers
+            .put_directory(corp_directory("ldaps://dc1.corp.example.com"))
+            .unwrap();
+        let staff = ["CN=staff,OU=Groups,DC=corp,DC=example,DC=com"];
+        let portal_done = |fixture: &mut Fixture, person, purpose| match directory_done(
+            fixture,
+            Ok(person),
+            purpose,
+            None,
+            VPN,
+            MOMENT,
+        ) {
+            Response::Portal { response } => response,
+            other => panic!("expected a portal reply, got {other:?}"),
+        };
+        match portal_done(
+            &mut fixture,
+            ada(&staff),
+            crate::signin::Purpose::PortalSignIn,
+        ) {
+            PortalResponse::SignedIn {
+                user,
+                scope,
+                created,
+                ..
+            } => assert_eq!(
+                (user.as_str(), scope, created),
+                ("ada", PortalScope::EnrollKey, true)
+            ),
+            other => panic!("expected a session that sets up a key, got {other:?}"),
+        }
+        let mut alex = ada(&staff);
+        alex.stable_id = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0".to_owned();
+        let link = crate::signin::Purpose::PortalLink {
+            user: "alex".to_owned(),
+        };
+        match portal_done(&mut fixture, alex.clone(), link) {
+            PortalResponse::IdentityLinked { user, already } => {
+                assert_eq!((user.as_str(), already), ("alex", false));
+            }
+            other => panic!("expected a link, got {other:?}"),
+        }
+        assert!(matches!(
+            portal_done(&mut fixture, alex, crate::signin::Purpose::PortalSignIn),
+            PortalResponse::CodeRequired { .. }
+        ));
+        let audit = fixture.audit();
+        assert!(
+            audit.contains("Corp directory password; the session may only set up a key"),
+            "{audit}"
+        );
+        assert!(audit.contains("\"action\":\"vpn.user.add\""), "{audit}");
+    }
+
+    #[test]
+    fn owners_add_change_test_and_remove_directories() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (alex, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let put = |fixture: &mut Fixture, directory, adding| {
+            fixture.service.handle(
+                Request::PutDirectory {
+                    session: alex.clone(),
+                    csrf: csrf.clone(),
+                    directory: Box::new(directory),
+                    adding,
+                },
+                MOMENT,
+            )
+        };
+        let unreachable = "ldaps://127.0.0.1:9";
+        assert_eq!(
+            put(&mut fixture, corp_directory(unreachable), true),
+            Response::Done
+        );
+        assert!(
+            matches!(
+                put(&mut fixture, corp_directory(unreachable), true),
+                Response::Invalid { .. }
+            ),
+            "the ID is taken"
+        );
+        let mut changed = corp_directory(unreachable);
+        changed.name = "Corp AD".to_owned();
+        if let crate::ldapdirs::Bind::Search {
+            service_password, ..
+        } = &mut changed.bind
+        {
+            *service_password = crate::alerts::Secret::new(String::new());
+        }
+        assert_eq!(put(&mut fixture, changed, false), Response::Done);
+        let saved = fixture
+            .service
+            .identity_providers
+            .directory("corp")
+            .cloned()
+            .unwrap();
+        assert_eq!(saved.name, "Corp AD");
+        assert!(
+            matches!(
+                &saved.bind,
+                crate::ldapdirs::Bind::Search { service_password, .. }
+                    if service_password.expose() == "service-password"
+            ),
+            "an empty password keeps the saved one"
+        );
+        let mut people = corp_directory(unreachable);
+        people.id = "people".to_owned();
+        people.bind = crate::ldapdirs::Bind::Pattern {
+            pattern: "uid={user},ou=people,dc=example,dc=com".to_owned(),
+        };
+        assert_eq!(put(&mut fixture, people, true), Response::Done);
+        let mut clash = staff_provider("https://id.example.com");
+        clash.id = "corp".to_owned();
+        assert!(fixture.service.identity_providers.put(clash).is_err());
+
+        match fixture.service.handle(
+            Request::IdentityProviders {
+                session: alex.clone(),
+            },
+            MOMENT,
+        ) {
+            Response::IdentityProviders { directories, .. } => {
+                assert_eq!(directories.len(), 2);
+                let shown = serde_json::to_string(&directories).unwrap();
+                assert!(!shown.contains("service-password"), "{shown}");
+            }
+            other => panic!("expected the providers, got {other:?}"),
+        }
+        let test = |id: &str| Request::TestDirectory {
+            session: alex.clone(),
+            csrf: csrf.clone(),
+            id: id.to_owned(),
+            name: "ada".to_owned(),
+            password: None,
+        };
+        match fixture.service.handle(test("corp"), MOMENT) {
+            Response::Invalid { message } => {
+                assert!(message.contains("could not be reached"), "{message}");
+            }
+            other => panic!("expected the test's refusal, got {other:?}"),
+        }
+        match fixture.service.handle(test("people"), MOMENT) {
+            Response::Invalid { message } => {
+                assert!(message.contains("needs the person's password"), "{message}");
+            }
+            other => panic!("expected the test's refusal, got {other:?}"),
+        }
+        let remove = Request::RemoveDirectory {
+            session: alex.clone(),
+            csrf: csrf.clone(),
+            id: "corp".to_owned(),
+        };
+        assert_eq!(fixture.service.handle(remove, MOMENT), Response::Done);
+        let left: Vec<&str> = fixture
+            .service
+            .identity_providers
+            .directories()
+            .iter()
+            .map(|directory| directory.id.as_str())
+            .collect();
+        assert_eq!(left, ["people"]);
+        let audit = fixture.audit();
+        for action in [
+            "identity.directory.put",
+            "identity.directory.test",
+            "identity.directory.remove",
+        ] {
+            assert!(audit.contains(action), "{action}: {audit}");
+        }
+        assert!(!audit.contains("service-password"), "{audit}");
     }
 }

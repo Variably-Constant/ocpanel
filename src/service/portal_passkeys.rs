@@ -32,7 +32,7 @@ pub(super) struct PortalChallenge {
     state: PasskeyAuthentication,
     /// How many passkeys the state contains: none for a name without any or
     /// no such user, which no response passes.
-    held: usize,
+    passkey_count: usize,
     created: u64,
 }
 
@@ -52,6 +52,19 @@ impl Service {
             .parse::<IpAddr>()
             .map_err(|error| format!("'{from}' is not an IP address: {error}"))?
             .to_canonical();
+        if self.identity_providers.portal_password_refused() {
+            self.audit.record(
+                now,
+                name,
+                &address.to_string(),
+                "portal.login",
+                Outcome::Denied,
+                "the portal takes sign-ins only through an identity provider",
+            )?;
+            return Ok(PortalResponse::Invalid {
+                message: PROVIDER_ONLY.to_owned(),
+            });
+        }
         let blocked = match self.portal_limiter.blocked(address, now) {
             Some(retry_after) => Some(retry_after),
             None => self.portal_lockout.locked(name, now),
@@ -104,7 +117,7 @@ impl Service {
                 name: name.to_owned(),
                 from: address,
                 state,
-                held: passkeys.len(),
+                passkey_count: passkeys.len(),
                 created: now,
             },
         );
@@ -135,7 +148,7 @@ impl Service {
             name,
             from: address,
             state,
-            held,
+            passkey_count,
             created,
         } = challenge;
         let from = address.to_string();
@@ -147,7 +160,7 @@ impl Service {
             .list()?
             .into_iter()
             .find(|user| user.name == name);
-        let refusal = match (&user, held) {
+        let refusal = match (&user, passkey_count) {
             (None, _) => Some("no VPN user of that name".to_owned()),
             (Some(_), 0) => Some("the user has no passkey".to_owned()),
             (Some(user), _) if user.locked => Some("the VPN user is locked".to_owned()),
@@ -208,6 +221,7 @@ impl Service {
             &name,
             address,
             PortalScope::Full,
+            true,
             &format!("passkey '{used}'"),
             now,
         )

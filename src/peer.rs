@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::failover::{Ask, Kind, Member, Term};
+use crate::failover::{Ask, Kind, Member, Replacement, Stage, Term};
 use crate::outbox::Entry;
 use crate::replication::{Change, Have, LogChange, Position};
 use crate::secret;
@@ -38,7 +38,7 @@ pub const MEMBER_NAME: &str = "member.failover.invalid";
 pub const DEFAULT_PORT: u16 = 8445;
 
 /// The panel version this member runs. Members sync only on the same
-/// version: a pull or a join carries it, and a primary on another version
+/// version: a pull or a join includes it, and a primary on another version
 /// takes neither.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -73,8 +73,8 @@ pub fn set_image_version(version: &str) -> Result<(), String> {
     }
 }
 
-/// A member's versions, as a pull or a join carries them: the panel's,
-/// which decides whether two members sync, and the image's, which messages
+/// A member's versions, as a pull or a join includes them: the panel's,
+/// which determines whether two members sync, and the image's, which messages
 /// name beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Versions {
@@ -107,7 +107,7 @@ impl std::fmt::Display for Versions {
 
 /// What a read reports when the far end closes the connection without
 /// sending anything. A primary on an older panel, which cannot read a
-/// request that carries a version, does this with a pull or a join.
+/// request that includes a version, does this with a pull or a join.
 pub const SENT_NOTHING: &str = "the far end closed the connection without sending anything";
 
 /// Orders two dotted versions part by part, a part with more digits being
@@ -134,12 +134,28 @@ pub fn primary_version_words(primary: &str, theirs: &Versions) -> String {
     )
 }
 
+/// What a primary that closed the connection without replying runs: an
+/// older image in the image, and on a plain host an older version, of which
+/// this server knows only that it is older.
+fn older_than(in_image: bool) -> &'static str {
+    match in_image {
+        true => "an image older than",
+        false => "an older version than",
+    }
+}
+
 /// On a replica: why syncing waits when `primary` closed the connection
-/// without answering a pull, as a primary on an older version does.
+/// without replying to a pull, as a primary on an older version does.
 pub fn older_primary_words(primary: &str) -> String {
+    older_primary_words_in(primary, !image_version().is_empty())
+}
+
+/// [`older_primary_words`], in the image when `in_image`.
+fn older_primary_words_in(primary: &str, in_image: bool) -> String {
     format!(
-        "syncing waits because {primary} runs an image older than this server's {}: \
-         upgrade {primary}, or promote this server first",
+        "syncing waits because {primary} runs {} this server's {}: upgrade {primary}, or \
+         promote this server first",
+        older_than(in_image),
         Versions::own()
     )
 }
@@ -162,11 +178,21 @@ pub fn join_version_words(primary: &str, theirs: &Versions) -> String {
 }
 
 /// On a server joining `primary`: why it cannot join when `primary` closed
-/// the connection without answering, as a primary on an older version does.
+/// the connection without replying, as a primary on an older version does.
 pub fn older_primary_join_words(primary: &str) -> String {
+    older_primary_join_words_in(primary, !image_version().is_empty())
+}
+
+/// [`older_primary_join_words`], in the image when `in_image`.
+fn older_primary_join_words_in(primary: &str, in_image: bool) -> String {
+    let start = match in_image {
+        true => format!("start this server on the image {primary} runs to join"),
+        false => format!("install the version {primary} runs on this server to join"),
+    };
     format!(
-        "{primary} runs an image older than this server's {}, so this server cannot join: \
-         start this server on the image {primary} runs to join, or upgrade {primary}",
+        "{primary} runs {} this server's {}, so this server cannot join: {start}, or upgrade \
+         {primary}",
+        older_than(in_image),
         Versions::own()
     )
 }
@@ -229,6 +255,16 @@ pub enum Request {
     /// automatic promotion replaced, requesting its role back, when
     /// `failback` is set, or else one an owner promoted on its panel.
     HandOver { failback: bool },
+    /// The primary replacing the cluster's CA, every beat until every
+    /// member took the new CA as the cluster's: the term it knows, the
+    /// replacement, the receiver's certificate from the new CA once signed,
+    /// and what the receiver does now.
+    Renew {
+        term: Term,
+        replacement: Replacement,
+        certificate: Option<String>,
+        stage: Stage,
+    },
 }
 
 /// What a replica sends its primary each beat.
@@ -290,7 +326,7 @@ pub struct Changes {
 /// A member's reply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Answer {
+pub enum Reply {
     /// The join is taken: the new member's certificate, the cluster's CA,
     /// the members and the current term.
     Joined {
@@ -315,6 +351,17 @@ pub enum Answer {
     /// The primary takes no more changes and hands its role back once the
     /// requesting server is in step.
     HandingOver,
+    /// Where the receiver stands in a replacement of the cluster's CA: a
+    /// request for a certificate from the new CA while it has none that
+    /// fits its new key, the digest of the replacement it keeps, whether it
+    /// presents its certificate from the new CA, and whether it took the new
+    /// CA as the cluster's.
+    Renewing {
+        request: Option<String>,
+        replacement_digest: Option<String>,
+        switched: bool,
+        settled: bool,
+    },
     /// The request was refused, and why.
     Refused { reason: String },
     /// The receiver runs another panel version, `version`, in the image
@@ -327,11 +374,11 @@ pub enum Answer {
     },
 }
 
-impl Answer {
-    /// The answer of a member on another panel version: this member's own
+impl Reply {
+    /// The reply of a member on another panel version: this member's own
     /// versions.
-    pub fn other_version() -> Answer {
-        Answer::OtherVersion {
+    pub fn other_version() -> Reply {
+        Reply::OtherVersion {
             version: VERSION.to_owned(),
             image: Some(image_version().to_owned()),
         }
@@ -346,7 +393,7 @@ pub struct Identity {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider()
 }
 
 /// Every certificate in a PEM text, in order; none is an error.
@@ -371,8 +418,7 @@ fn roots(ca: &str) -> Result<Arc<RootCertStore>, String> {
 }
 
 fn key(identity: &Identity) -> Result<PrivateKeyDer<'static>, String> {
-    PrivateKeyDer::from_pem_slice(identity.key.as_bytes())
-        .map_err(|error| format!("the failover key is not valid PEM: {error}"))
+    crate::private_key::private_key(&identity.key, "the failover key")
 }
 
 /// `host:port`, with an IPv6 address in brackets.
@@ -392,6 +438,19 @@ pub fn fingerprint(certificate: &CertificateDer<'_>) -> String {
 /// The fingerprint of the first certificate in `pem`.
 pub fn fingerprint_of(pem: &str) -> Result<String, String> {
     Ok(fingerprint(&certificates(pem, "the certificate")?[0]))
+}
+
+/// Whether `certificate` is for the private key `key`, both PEM.
+pub fn fits(certificate: &str, key: &str) -> Result<bool, String> {
+    let chain = certificates(certificate, "the certificate")?;
+    let key = crate::private_key::private_key(key, "the key")?;
+    match rustls::sign::CertifiedKey::from_der(chain, key, &provider()) {
+        Ok(_certified) => Ok(true),
+        Err(rustls::Error::InconsistentKeys(_mismatch)) => Ok(false),
+        Err(error) => Err(format!(
+            "the certificate and its key could not be read: {error}"
+        )),
+    }
 }
 
 /// The pin a join token contains for the certificate `pem`: its digest.
@@ -444,24 +503,39 @@ pub fn member_config(identity: &Identity) -> Result<Arc<ClientConfig>, String> {
 }
 
 /// The settings a new member joins with: TLS 1.3, no certificate of its
-/// own, and the far end's certificate held to `pin`, from the join token.
+/// own, and the far end's certificate checked against `pin`, from the join token.
 pub fn join_config(pin: [u8; 32]) -> Result<Arc<ClientConfig>, String> {
     let provider = provider();
     let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| format!("TLS could not be set up: {error}"))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned { pin, provider }))
+        .with_custom_certificate_verifier(Arc::new(Pinned::new(
+            pin,
+            provider,
+            "the far end's certificate is not the one the join token pins",
+        )))
         .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
-/// Accepts the one certificate whose digest is `pin`, and checks the
-/// handshake's signatures as rustls does.
+/// Accepts the one certificate whose SHA-256 is `pin`, refusing any other
+/// with `refusal`, and checks the handshake's signatures as rustls does.
 #[derive(Debug)]
-struct Pinned {
+pub struct Pinned {
     pin: [u8; 32],
     provider: Arc<CryptoProvider>,
+    refusal: &'static str,
+}
+
+impl Pinned {
+    pub fn new(pin: [u8; 32], provider: Arc<CryptoProvider>, refusal: &'static str) -> Pinned {
+        Pinned {
+            pin,
+            provider,
+            refusal,
+        }
+    }
 }
 
 impl ServerCertVerifier for Pinned {
@@ -475,9 +549,7 @@ impl ServerCertVerifier for Pinned {
     ) -> Result<ServerCertVerified, rustls::Error> {
         match secret::equal(&Sha256::digest(end_entity.as_ref()), &self.pin) {
             true => Ok(ServerCertVerified::assertion()),
-            false => Err(rustls::Error::General(
-                "the far end's certificate is not the one the join token pins".to_owned(),
-            )),
+            false => Err(rustls::Error::General(self.refusal.to_owned())),
         }
     }
 
@@ -559,9 +631,9 @@ impl Incoming {
             .map_err(|error| format!("the request is not one this panel reads: {error}"))
     }
 
-    /// Writes `answer` and closes the connection.
-    pub fn answer(mut self, answer: &Answer) -> Result<(), String> {
-        write_line(&mut self.tls, answer)?;
+    /// Writes `reply` and closes the connection.
+    pub fn reply(mut self, reply: &Reply) -> Result<(), String> {
+        write_line(&mut self.tls, reply)?;
         self.tls.conn.send_close_notify();
         self.tls
             .flush()
@@ -571,14 +643,14 @@ impl Incoming {
 
 /// Sends `request` to the member at `address`, `host:port`, and reads its
 /// reply, waiting as a beat of `beat` seconds allows. With `expect`, the
-/// member there must have that fingerprint.
+/// member there must have one of those fingerprints.
 pub fn exchange(
     config: &Arc<ClientConfig>,
     address: &str,
-    expect: Option<&str>,
+    expect: Option<&[String]>,
     request: &Request,
     beat: u64,
-) -> Result<Answer, String> {
+) -> Result<Reply, String> {
     let stream = connect(address, beat)?;
     let name = ServerName::try_from(MEMBER_NAME)
         .map_err(|error| format!("{MEMBER_NAME} is not a usable name: {error}"))?;
@@ -592,7 +664,8 @@ pub fn exchange(
             .peer_certificates()
             .and_then(|certificates| certificates.first())
             .map(fingerprint);
-        if found.as_deref() != Some(expect) {
+        let known = found.is_some_and(|found| expect.contains(&found));
+        if !known {
             return Err(format!(
                 "{address} replied with a certificate other than the member's it should have"
             ));
@@ -730,7 +803,7 @@ mod tests {
             let result = Incoming::accept(&config, stream, BEAT).and_then(|mut incoming| {
                 let peer = incoming.fingerprint();
                 let request = incoming.request()?;
-                incoming.answer(&Answer::HandingOver)?;
+                incoming.reply(&Reply::HandingOver)?;
                 Ok((peer, request))
             });
             found.send(result).unwrap();
@@ -757,11 +830,92 @@ mod tests {
         let address = listen_without_reply(identity(fixtures::alpha(), fixtures::alpha_key()));
         let config = member_config(&identity(fixtures::beta(), fixtures::beta_key())).unwrap();
         let alpha = fingerprint_of(fixtures::alpha()).unwrap();
-        let error = exchange(&config, &address, Some(&alpha), &HANDOVER, BEAT).unwrap_err();
+        let expect = Some(std::slice::from_ref(&alpha));
+        let error = exchange(&config, &address, expect, &HANDOVER, BEAT).unwrap_err();
         assert_eq!(error, format!("{address}: {SENT_NOTHING}"));
         assert_eq!(read_line(&mut &b""[..], None).unwrap_err(), SENT_NOTHING);
         let cut = read_line(&mut &b"{\"hand"[..], None).unwrap_err();
         assert_eq!(cut, "the connection closed before a whole line came");
+    }
+
+    #[test]
+    fn a_primary_that_sends_no_reply_is_older_by_its_image_or_on_a_host_by_its_version() {
+        let own = Versions::own();
+        assert_eq!(
+            older_primary_words_in("alpha", true),
+            format!(
+                "syncing waits because alpha runs an image older than this server's {own}: \
+                 upgrade alpha, or promote this server first"
+            )
+        );
+        assert_eq!(
+            older_primary_words_in("alpha", false),
+            format!(
+                "syncing waits because alpha runs an older version than this server's {own}: \
+                 upgrade alpha, or promote this server first"
+            )
+        );
+        assert_eq!(
+            older_primary_join_words_in("alpha", true),
+            format!(
+                "alpha runs an image older than this server's {own}, so this server cannot \
+                 join: start this server on the image alpha runs to join, or upgrade alpha"
+            )
+        );
+        assert_eq!(
+            older_primary_join_words_in("alpha", false),
+            format!(
+                "alpha runs an older version than this server's {own}, so this server cannot \
+                 join: install the version alpha runs on this server to join, or upgrade alpha"
+            )
+        );
+    }
+
+    #[test]
+    fn a_member_key_with_a_zero_before_its_private_value_still_forms_a_pair() {
+        let pair = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec![MEMBER_NAME.to_owned()])
+            .unwrap()
+            .self_signed(&pair)
+            .unwrap()
+            .pem();
+        let member = identity(
+            &certificate,
+            &crate::private_key::tests::padded_p256_pem(&pair),
+        );
+        listener_config(&member).unwrap();
+        member_config(&member).unwrap();
+    }
+
+    #[test]
+    fn members_agree_on_the_hybrid_post_quantum_key_exchange() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = listener_config(&identity(fixtures::alpha(), fixtures::alpha_key())).unwrap();
+        let accepted = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut connection = rustls::ServerConnection::new(config).unwrap();
+            while connection.is_handshaking() {
+                connection.complete_io(&mut stream).unwrap();
+            }
+            connection
+                .negotiated_key_exchange_group()
+                .map(|group| group.name())
+        });
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        let mut connection = rustls::ClientConnection::new(
+            member_config(&identity(fixtures::beta(), fixtures::beta_key())).unwrap(),
+            ServerName::try_from(MEMBER_NAME).unwrap(),
+        )
+        .unwrap();
+        while connection.is_handshaking() {
+            connection.complete_io(&mut stream).unwrap();
+        }
+        let group = connection
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(accepted.join().unwrap(), group);
     }
 
     #[test]
@@ -828,8 +982,9 @@ mod tests {
         let (address, seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
         let config = member_config(&identity(fixtures::beta(), fixtures::beta_key())).unwrap();
         let alpha = fingerprint_of(fixtures::alpha()).unwrap();
-        let answer = exchange(&config, &address, Some(&alpha), &HANDOVER, BEAT).unwrap();
-        assert_eq!(answer, Answer::HandingOver);
+        let expect = Some(std::slice::from_ref(&alpha));
+        let reply = exchange(&config, &address, expect, &HANDOVER, BEAT).unwrap();
+        assert_eq!(reply, Reply::HandingOver);
         let (peer, request) = seen.recv().unwrap().unwrap();
         assert_eq!(peer, Some(fingerprint_of(fixtures::beta()).unwrap()));
         assert_eq!(request, HANDOVER);
@@ -840,7 +995,8 @@ mod tests {
         let (address, _seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
         let config = member_config(&identity(fixtures::beta(), fixtures::beta_key())).unwrap();
         let witness = fingerprint_of(fixtures::witness()).unwrap();
-        let error = exchange(&config, &address, Some(&witness), &HANDOVER, BEAT).unwrap_err();
+        let expect = Some(std::slice::from_ref(&witness));
+        let error = exchange(&config, &address, expect, &HANDOVER, BEAT).unwrap_err();
         assert!(error.contains("certificate other than"), "{error}");
     }
 
@@ -875,7 +1031,7 @@ mod tests {
         };
         assert_eq!(
             exchange(&pinned, &address, None, &join, BEAT).unwrap(),
-            Answer::HandingOver
+            Reply::HandingOver
         );
         let (peer, request) = seen.recv().unwrap().unwrap();
         assert_eq!(peer, None);

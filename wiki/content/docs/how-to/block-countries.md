@@ -9,7 +9,7 @@ ocpanel's firewall can drop new connections by the country they come from: from 
 
 ### In the admin panel
 
-On **Bans**, the **Countries** card has the rule and the list. Choose **Block the listed countries** or **Allow only the listed countries**, add countries with **Add a country**, clear one to take it off the list, and select **Save and apply**. The firewall loads the rule at once. Only owners change it.
+On the **Bans** page's **Countries** tab, the **Countries** card has the rule and the list. Choose **Block the listed countries** or **Allow only the listed countries**, add countries with **Add a country**, clear one to take it off the list, and select **Save and apply**. The firewall loads the rule at once. Only owners change it.
 
 ![The Countries card on the Bans page blocking Russia, with China suggested, beside the failed sign-ins of the last 24 hours by country](/images/panel/countries.png)
 
@@ -40,7 +40,7 @@ MaxMind's GeoLite2 Country is free with a MaxMind account. Create a license key 
 
 ### In the admin panel
 
-On **Bans**, the **Country database** card names the database in use and takes the key. **Save and download** fetches GeoLite2 with it and keeps the key once MaxMind accepts it; reload the page to see how the download ended. **Remove the key** goes back to DB-IP Lite.
+On the same tab, the **Country database** card names the database in use and takes the key. **Save and download** fetches GeoLite2 with it and keeps the key once MaxMind accepts it; reload the page to see how the download ended. **Remove the key** goes back to DB-IP Lite.
 
 ![The Country database card on the Bans page, with DB-IP Lite in use and fields for a MaxMind account ID and license key](/images/panel/country-database.png)
 

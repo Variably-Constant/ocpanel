@@ -1,6 +1,11 @@
 //! Who may reach the panel: loopback, the Docker host in the image, the VPN
 //! pools unless PANEL_ALLOW_VPN=false, PANEL_ALLOWED_NETWORKS and
-//! PANEL_LAN_NETWORKS. The web process drops every other address before any
+//! PANEL_LAN_NETWORKS; and the portal and its web apps: PANEL_PORTAL_NETWORKS,
+//! every address when it names none. With Cloudflare Access in front of the
+//! panel, or of the portal, that port admits loopback, the Docker host,
+//! PANEL_LAN_NETWORKS and the tunnel connectors alone, and Cloudflare's
+//! published ranges besides when PANEL_ACCESS_PROXIED says it sits behind
+//! Cloudflare's proxy. The web process drops every other address before any
 //! TLS.
 
 use std::net::Ipv4Addr;
@@ -122,22 +127,81 @@ pub fn host_pools(ocserv_config: &Path) -> Result<Vec<Network>, String> {
     Ok(pools)
 }
 
-/// The networks the web process admits, as the settings and the container's
-/// own network define them.
+/// The networks the web process admits to the panel, as the settings and
+/// the container's own network define them. Cloudflare's ranges, which
+/// change, are added apart.
 pub fn allowed(
     settings: &Settings,
     gateway: Option<Ipv4Addr>,
     vpn_pools: &[Network],
 ) -> Result<Vec<Network>, String> {
+    let mut networks = local(gateway)?;
+    match settings
+        .access
+        .as_ref()
+        .filter(|access| access.panel_aud.is_some())
+    {
+        Some(access) => {
+            networks.extend(settings.lan_networks.iter().copied());
+            networks.extend(access.connectors.iter().copied());
+        }
+        None => {
+            if settings.allow_vpn {
+                networks.extend(vpn_pools.iter().copied());
+            }
+            networks.extend(settings.allowed_networks.iter().copied());
+            networks.extend(settings.lan_networks.iter().copied());
+        }
+    }
+    Ok(networks)
+}
+
+/// The networks the web process admits to the portal and its web apps:
+/// with Cloudflare Access in front of the portal, loopback, the Docker
+/// host, PANEL_LAN_NETWORKS and the tunnel connectors; otherwise
+/// PANEL_PORTAL_NETWORKS, where none means every address. Cloudflare's
+/// ranges, which change, are added apart.
+pub fn portal_allowed(
+    settings: &Settings,
+    gateway: Option<Ipv4Addr>,
+) -> Result<Vec<Network>, String> {
+    let Some(portal) = &settings.portal else {
+        return Ok(Vec::new());
+    };
+    match settings
+        .access
+        .as_ref()
+        .filter(|access| access.portal_aud.is_some())
+    {
+        Some(access) => {
+            let mut networks = local(gateway)?;
+            networks.extend(settings.lan_networks.iter().copied());
+            networks.extend(access.connectors.iter().copied());
+            Ok(networks)
+        }
+        None => Ok(portal.networks.clone()),
+    }
+}
+
+/// [`portal_allowed`] on this host: with the Docker host from
+/// /proc/net/route in the image, and none on a plain host.
+pub fn portal_on_this_host(settings: &Settings) -> Result<Vec<Network>, String> {
+    let gateway = match settings.plain_host {
+        true => None,
+        false => default_gateway(
+            &std::fs::read_to_string("/proc/net/route")
+                .map_err(|error| format!("/proc/net/route: {error}"))?,
+        )?,
+    };
+    portal_allowed(settings, gateway)
+}
+
+/// Loopback, and the Docker host when the container has one.
+fn local(gateway: Option<Ipv4Addr>) -> Result<Vec<Network>, String> {
     let mut networks = vec![Network::parse("127.0.0.0/8")?, Network::parse("::1/128")?];
     if let Some(gateway) = gateway {
         networks.push(Network::parse(&gateway.to_string())?);
     }
-    if settings.allow_vpn {
-        networks.extend(vpn_pools.iter().cloned());
-    }
-    networks.extend(settings.allowed_networks.iter().cloned());
-    networks.extend(settings.lan_networks.iter().cloned());
     Ok(networks)
 }
 
@@ -179,6 +243,90 @@ mod tests {
         assert_eq!(default_gateway(table).unwrap(), None);
         let direct = "header\neth0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n";
         assert_eq!(default_gateway(direct).unwrap(), None);
+    }
+
+    /// The image's settings with `pairs` set.
+    fn image_settings(pairs: &[(&str, &str)]) -> Settings {
+        let mut all = vec![("PANEL_HOSTNAME", "vpn.example.com")];
+        all.extend_from_slice(pairs);
+        Settings::from_env(|name: &str| {
+            all.iter()
+                .find(|(key, _value)| *key == name)
+                .map(|(_key, value)| std::ffi::OsString::from(*value))
+        })
+        .unwrap()
+    }
+
+    fn texts(networks: Vec<Network>) -> Vec<String> {
+        networks.iter().map(ToString::to_string).collect()
+    }
+
+    const ACCESS: [(&str, &str); 2] = [
+        ("PANEL_ACCESS_TEAM_DOMAIN", "team.cloudflareaccess.com"),
+        ("PANEL_ACCESS_CONNECTORS", "192.0.2.9/32"),
+    ];
+
+    #[test]
+    fn access_in_front_of_the_panel_admits_the_lan_and_the_connectors_alone() {
+        let gateway = Some(Ipv4Addr::new(172, 17, 0, 1));
+        let pool = [Network::parse("10.10.0.0/24").unwrap()];
+        let listed = [
+            ("PANEL_LAN_NETWORKS", "192.168.1.0/24"),
+            ("PANEL_ALLOWED_NETWORKS", "198.51.100.0/24"),
+        ];
+        assert_eq!(
+            texts(allowed(&image_settings(&listed), gateway, &pool).unwrap()),
+            [
+                "127.0.0.0/8",
+                "::1/128",
+                "172.17.0.1/32",
+                "10.10.0.0/24",
+                "198.51.100.0/24",
+                "192.168.1.0/24"
+            ]
+        );
+        let mut gated = listed.to_vec();
+        gated.extend(ACCESS);
+        gated.push(("PANEL_ACCESS_AUD", "aaaa"));
+        assert_eq!(
+            texts(allowed(&image_settings(&gated), gateway, &pool).unwrap()),
+            [
+                "127.0.0.0/8",
+                "::1/128",
+                "172.17.0.1/32",
+                "192.168.1.0/24",
+                "192.0.2.9/32"
+            ]
+        );
+    }
+
+    #[test]
+    fn access_in_front_of_the_portal_narrows_it_and_leaves_the_panel_as_it_was() {
+        let gateway = Some(Ipv4Addr::new(172, 17, 0, 1));
+        let portal = [
+            ("PANEL_PORTAL_ENABLED", "true"),
+            ("PANEL_LAN_NETWORKS", "192.168.1.0/24"),
+        ];
+        let open = image_settings(&portal);
+        assert!(portal_allowed(&open, gateway).unwrap().is_empty());
+        let mut gated = portal.to_vec();
+        gated.extend(ACCESS);
+        gated.push(("PANEL_PORTAL_ACCESS_AUD", "bbbb"));
+        let gated = image_settings(&gated);
+        assert_eq!(
+            texts(portal_allowed(&gated, gateway).unwrap()),
+            [
+                "127.0.0.0/8",
+                "::1/128",
+                "172.17.0.1/32",
+                "192.168.1.0/24",
+                "192.0.2.9/32"
+            ]
+        );
+        assert_eq!(
+            texts(allowed(&gated, gateway, &[]).unwrap()),
+            ["127.0.0.0/8", "::1/128", "172.17.0.1/32", "192.168.1.0/24"]
+        );
     }
 
     #[test]

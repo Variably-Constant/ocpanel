@@ -1,5 +1,5 @@
 //! Numbers as pages and messages write them: byte amounts with their unit
-//! symbols, and counts with their thousands marked.
+//! symbols, counts with their thousands marked, and spans of time.
 
 /// A byte count with its decimal unit symbol, with one decimal below ten:
 /// "912 MB", "3.1 MB", "512 B".
@@ -36,9 +36,37 @@ pub fn count(number: u64) -> String {
     text
 }
 
+/// A span of `seconds` in its two largest units: "under 1 min", "12 min",
+/// "3 h 5 min", "2 d 4 h".
+pub fn span(seconds: u64) -> String {
+    let (days, hours, minutes) = (
+        seconds / 86_400,
+        seconds % 86_400 / 3600,
+        seconds % 3600 / 60,
+    );
+    match (days, hours, minutes) {
+        (0, 0, 0) => "under 1 min".to_owned(),
+        (0, 0, minutes) => format!("{minutes} min"),
+        (0, hours, 0) => format!("{hours} h"),
+        (0, hours, minutes) => format!("{hours} h {minutes} min"),
+        (days, 0, _minutes) => format!("{days} d"),
+        (days, hours, _minutes) => format!("{days} d {hours} h"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spans_show_their_two_largest_units() {
+        assert_eq!(span(59), "under 1 min");
+        assert_eq!(span(720), "12 min");
+        assert_eq!(span(3 * 3600), "3 h");
+        assert_eq!(span(3 * 3600 + 300), "3 h 5 min");
+        assert_eq!(span(2 * 86_400 + 600), "2 d");
+        assert_eq!(span(2 * 86_400 + 4 * 3600 + 600), "2 d 4 h");
+    }
 
     #[test]
     fn amounts_show_their_unit() {

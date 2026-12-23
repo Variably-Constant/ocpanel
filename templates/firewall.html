@@ -17,14 +17,15 @@
 <div class="card-b"><ol class="steps">{% for rule in protected %}<li>{{ rule }}</li>{% endfor %}</ol></div>
 </section>
 <section class="card" aria-labelledby="rules-title">
-<div class="card-h"><h2 class="card-t" id="rules-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>Rules</h2><span class="act-row"><span class="pill pill-info">First match decides</span>{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="add-rule-dialog" command="show-modal" aria-label="Add a rule" data-tip="Add a rule"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
+<div class="card-h"><h2 class="card-t" id="rules-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>Rules</h2><span class="act-row"><span class="pill pill-info">First match applies</span>{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="add-rule-dialog" command="show-modal" aria-label="Add a rule" data-tip="Add a rule"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
 <div class="table-wrap">
-<table class="t">
-<thead><tr><th scope="col">#</th><th scope="col">Rule</th><th scope="col">Hits</th><th scope="col">State</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<table class="t" data-rules-table data-up="{{ crate::icons::CARET_UP }}" data-down="{{ crate::icons::CARET_DOWN }}">
+<thead><tr><th scope="col" data-sort="order" aria-sort="ascending">Order</th><th scope="col" data-sort="id">ID</th><th scope="col" data-sort="rule">Rule</th><th scope="col" data-sort="hits">Hits</th><th scope="col" data-sort="state">State</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for rule in rules %}
-<tr id="rule:{{ rule.id }}">
-<td class="pos">{{ rule.id }}</td>
+<tr id="rule:{{ rule.id }}" data-rule-row data-order="{{ rule.index + 1 }}" data-id="{{ rule.id }}" data-hits="{{ rule.count }}" data-state="{% if rule.on %}1{% else %}0{% endif %}">
+<td class="pos" data-label="Order">{% if can_operate %}<span class="drag-handle" aria-hidden="true" hidden><svg viewBox="0 0 256 256"><path d="{{ crate::icons::DOTS_SIX_VERTICAL }}"></path></svg></span>{% endif %}{{ rule.index + 1 }}</td>
+<td class="mono" data-label="ID">{{ rule.id }}</td>
 <td class="wrap"><div>{% if rule.allow %}<span class="pill pill-ok">Allow</span>{% else %}<span class="pill pill-bad">Deny</span>{% endif %} {{ rule.text }}</div>{% if !rule.remark.is_empty() %}<div class="cell-sub">{{ rule.remark }}</div>{% endif %}{% if rule.log %}<div class="cell-sub">Logs each match</div>{% endif %}{% if rule.kept %}<div class="cell-sub">Set by CLIENT_TO_CLIENT in the environment</div>{% endif %}</td>
 <td class="mono" data-label="Hits">{{ rule.count }}</td>
 <td data-label="State">{% if rule.on %}<span class="pill pill-ok">On</span>{% else %}<span class="pill pill-mute">Off</span>{% endif %}</td>
@@ -44,8 +45,9 @@
 </div></td>{% endif %}
 </tr>
 {% endfor %}
-<tr>
+<tr data-rule-end>
 <td class="pos">End</td>
+<td></td>
 <td class="wrap"><div><span class="pill pill-bad">Deny</span> Everything no rule above allows</div></td>
 <td class="mono" data-label="Hits">{{ end_count }}</td>
 <td data-label="State"><span class="pill pill-mute">Always</span></td>
@@ -53,6 +55,7 @@
 </tr>
 </tbody>
 </table>
+{% if can_operate %}<form id="rule-drop" method="post" action="/firewall/rules/change" hidden><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value=""><input type="hidden" name="change" value="move"><input type="hidden" name="to" value=""></form>{% endif %}
 </div>
 <p class="card-b hint">{% if started %}The starting policy, made by the panel on{% else %}Applied by {{ applied_by }} on{% endif %} <time datetime="{{ applied_at.iso }}" data-local-time="date">{{ applied_at.text }} UTC</time>.</p>
 </section>
@@ -67,7 +70,7 @@
 <div class="card-b stack">
 <p>{{ scan.network }}: {{ scan.probed }} of {{ scan.total }} addresses probed, {{ scan.found.len() }} found. Started by {{ scan.by }} on <time datetime="{{ scan.started.iso }}" data-local-time="date">{{ scan.started.text }} UTC</time>.</p>
 {% if let Some(failure) = scan.failure %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ failure }}</span></div>{% endif %}
-{% if scan.problems > 0 %}<p class="hint">{{ scan.problems }} answers or queries went wrong{% if let Some(first) = scan.first_problem %}, the first: {{ first }}{% endif %} The container log lists each.</p>{% endif %}
+{% if scan.problems > 0 %}<p class="hint">{{ scan.problems }} replies or queries went wrong{% if let Some(first) = scan.first_problem %}, the first: {{ first }}{% endif %} The container log lists each.</p>{% endif %}
 {% if scan.running %}<p class="hint">Reload the page to see more.</p>{% endif %}
 </div>
 {% if !scan.found.is_empty() %}
@@ -81,7 +84,7 @@
 {% if can_operate %}<td>{% if row.named.is_none() %}<input type="checkbox" name="address" value="{{ row.address }}" checked aria-label="Add {{ row.address }}">{% endif %}</td>{% endif %}
 <td class="mono">{{ row.address }}</td>
 <td class="wrap" data-label="Names">{% for name in row.names %}<div>{{ name }}</div>{% endfor %}{% if row.names.is_empty() %}<span class="cell-sub">None</span>{% endif %}</td>
-<td class="wrap" data-label="Open ports"><div class="mono">{% if row.open.is_empty() %}None{% else %}{{ row.open }}{% endif %}</div>{% if row.pinged %}<div class="cell-sub">Answers ping</div>{% endif %}</td>
+<td class="wrap" data-label="Open ports"><div class="mono">{% if row.open.is_empty() %}None{% else %}{{ row.open }}{% endif %}</div>{% if row.pinged %}<div class="cell-sub">Replies to ping</div>{% endif %}</td>
 <td class="mono" data-label="Hardware address">{{ row.mac }}</td>
 <td data-label="Device">{% if let Some(name) = row.named %}{{ name }}{% else %}<span class="cell-sub">None yet</span>{% endif %}</td>
 </tr>
@@ -92,7 +95,7 @@
 {% if can_operate && scan.addable %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="add-found-dialog" command="show-modal" aria-label="Add the checked hosts to the draft" data-tip="Add to the draft"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
 <dialog class="card modal" id="add-found-dialog" aria-labelledby="add-found-title">
 <div class="card-h"><h2 class="card-t" id="add-found-title">Add the checked hosts</h2></div>
-<div class="card-b stack"><div class="field"><label class="label" for="add-found-group">Address group</label><input class="input" id="add-found-group" name="group" value="{{ scan.group }}" maxlength="64" autocomplete="off" spellcheck="false"></div><p class="hint">Each checked host becomes a device, and the group holds them all.</p></div>
+<div class="card-b stack"><div class="field"><label class="label" for="add-found-group">Address group</label><input class="input" id="add-found-group" name="group" value="{{ scan.group }}" maxlength="64" autocomplete="off" spellcheck="false"></div><p class="hint">Each checked host becomes a device in the group.</p></div>
 <div class="card-f"><button class="btn" type="button" commandfor="add-found-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add to the draft</button></div>
 </dialog>{% endif %}
 </form>
@@ -105,7 +108,7 @@
 <dialog class="card modal" id="scan-dialog" aria-labelledby="scan-dialog-title">
 <form method="post" action="/firewall/scan/start"><input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="card-h"><h2 class="card-t" id="scan-dialog-title">Scan a network</h2></div>
-<div class="card-b stack"><div class="field"><label class="label" for="scan-network">Network</label><input class="input mono" id="scan-network" name="network" placeholder="10.20.0.0/24" autocomplete="off" spellcheck="false" required></div><p class="hint">Each address gets a ping and a connection to each scan port. A /24 holds 254 addresses; a /16, 65,534.</p></div>
+<div class="card-b stack"><div class="field"><label class="label" for="scan-network">Network</label><input class="input mono" id="scan-network" name="network" placeholder="10.20.0.0/24" autocomplete="off" spellcheck="false" required></div><p class="hint">Each address gets a ping and a connection to each scan port. A /24 has 254 addresses; a /16, 65,534.</p></div>
 <div class="card-f"><button class="btn" type="button" commandfor="scan-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Start the scan</button></div>
 </form>
 </dialog>
@@ -115,8 +118,8 @@
 <div class="card-b stack">
 <div class="field"><label class="label" for="scan-rate">Probes a second</label><input class="input" id="scan-rate" name="rate" value="{{ scan_form.rate }}" inputmode="numeric" placeholder="No limit" autocomplete="off"></div>
 <div class="field"><label class="label" for="scan-ports">TCP ports</label><input class="input mono" id="scan-ports" name="ports" value="{{ scan_form.ports }}" autocomplete="off" spellcheck="false"></div>
-<div class="field"><label class="label" for="scan-wait">Wait for each answer, in s</label><input class="input" id="scan-wait" name="wait" value="{{ scan_form.wait }}" inputmode="numeric" autocomplete="off"></div>
-<p class="hint">An empty rate sends as fast as the server can. A host answering later than the wait is not listed.</p>
+<div class="field"><label class="label" for="scan-wait">Wait for each reply, in s</label><input class="input" id="scan-wait" name="wait" value="{{ scan_form.wait }}" inputmode="numeric" autocomplete="off"></div>
+<p class="hint">An empty rate sends as fast as the server can. A host replying later than the wait is not listed.</p>
 </div>
 <div class="card-f"><button class="btn" type="button" commandfor="scan-settings-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
 </form>
@@ -143,7 +146,7 @@
 </table>
 </div>
 {% endif %}
-<p class="card-b hint">Addresses on the server's own networks that answered it.</p>
+<p class="card-b hint">Addresses on the server's own networks that replied to it.</p>
 </section>
 <section class="card" aria-labelledby="clients-title">
 <div class="card-h"><h2 class="card-t" id="clients-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS }}"></path></svg>Connected VPN clients</h2>{% if clients.is_empty() %}<span class="pill pill-mute">None</span>{% else %}<span class="pill pill-info">{{ clients.len() }}</span>{% endif %}</div>
@@ -176,13 +179,13 @@
 {% else %}
 <div class="table-wrap">
 <table class="t">
-<thead><tr><th scope="col">Name</th><th scope="col">{{ card.holds }}</th><th scope="col">Used by</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<thead><tr><th scope="col">Name</th><th scope="col">{{ card.contents_label }}</th><th scope="col">Used by</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for row in card.rows %}
 <tr id="{{ crate::search::anchor(card.kind, row.name.as_str()) }}">
 <td><div>{{ row.name }}</div>{% if !row.note.is_empty() %}<div class="cell-sub">{{ row.note }}</div>{% endif %}</td>
-<td class="wrap" data-label="{{ card.holds }}">{% for item in row.contents %}<div{% if card.mono %} class="mono"{% endif %}>{{ item }}</div>{% endfor %}</td>
-<td class="wrap" data-label="Used by">{% if row.used_by.is_empty() %}<span class="cell-sub">Nothing</span>{% else %}{{ row.used_by }}{% endif %}</td>
+<td class="wrap" data-label="{{ card.contents_label }}">{% for item in row.contents %}<div{% if card.mono %} class="mono"{% endif %}>{{ item }}</div>{% endfor %}</td>
+<td class="wrap" data-label="Used by">{% if row.used_by.is_empty() && !row.unused %}<span class="cell-sub">Nothing</span>{% else %}{{ row.used_by }}{% endif %}{% if row.unused %}<div><span class="pill pill-warn" data-tip="No rule uses it, directly or through a group">Unused</span></div>{% endif %}</td>
 {% if can_operate %}<td class="actions"><div class="act-row">
 <button class="btn btn-sm btn-icon" type="button" commandfor="{{ row.key }}-dialog" command="show-modal" aria-label="Change {{ row.name }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
 {% if row.used_by.is_empty() %}<button class="btn btn-sm btn-icon" type="button" commandfor="remove-{{ row.key }}-dialog" command="show-modal" aria-label="Remove {{ row.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>

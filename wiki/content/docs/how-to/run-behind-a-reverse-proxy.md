@@ -52,7 +52,7 @@ backend vpn
 
 ## The UDP channel
 
-The proxy carries only TCP. Let clients reach ocserv's UDP port directly so they can use the faster UDP channel; without it they stay on TCP. TCP and UDP ports are separate, so ocserv can take UDP port 443 while the proxy holds TCP port 443:
+The proxy passes only TCP. Let clients reach ocserv's UDP port directly so they can use the faster UDP channel; without it they stay on TCP. TCP and UDP ports are separate, so ocserv can take UDP port 443 while the proxy uses TCP port 443:
 
 ```text
 tcp-port = 4443

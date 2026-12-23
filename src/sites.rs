@@ -172,7 +172,7 @@ impl Sites {
         Ok(id)
     }
 
-    /// Drops every rule and saves; the firewall policy holds them since it
+    /// Drops every rule and saves; the firewall policy has them since it
     /// started from them.
     pub fn clear_rules(&mut self) -> Result<(), String> {
         if self.saved.rules.is_empty() {
@@ -344,7 +344,7 @@ impl Plan {
         checked: bool,
         utc_offset: i32,
     ) -> Plan {
-        let mut held: Vec<Member> = sessions.to_vec();
+        let mut members: Vec<Member> = sessions.to_vec();
         if let Some(event) = event {
             let (gone, came) = match event {
                 Event::Connect {
@@ -361,13 +361,13 @@ impl Plan {
                 ),
                 Event::Disconnect { addresses } => (addresses, None),
             };
-            for member in &mut held {
+            for member in &mut members {
                 member.addresses.retain(|address| !gone.contains(address));
             }
-            held.extend(came);
+            members.extend(came);
         }
         let mut by = Sessions::default();
-        for member in held.iter().filter(|member| !member.addresses.is_empty()) {
+        for member in members.iter().filter(|member| !member.addresses.is_empty()) {
             by.users
                 .entry(member.user.clone())
                 .or_default()
@@ -471,7 +471,7 @@ fn add_elements(commands: &mut String, table: &str, set: &str, elements: &[Strin
 /// The iptables-restore input that makes the site and policy chains of one
 /// family match `plan`, for `iptables-legacy-restore --noflush`, which
 /// empties each chain it names before filling it, and the ipset sets the
-/// policy's rules read, which must hold their networks before it runs.
+/// policy's rules read, which must contain their networks before it runs.
 pub fn iptables_input(plan: &Plan, v4: bool) -> (String, policy_firewall::IpsetSets) {
     let mut input = String::from("*filter\n:VPN_SITES_CLOSED - [0:0]\n:VPN_POLICY - [0:0]\n");
     for network in of_family(&plan.closed, v4) {

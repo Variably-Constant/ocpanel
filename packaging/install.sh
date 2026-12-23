@@ -231,23 +231,45 @@ write_env() {
     say "wrote $env_file"
 }
 
-# Installs ocpanel's service, with the binary's path in it, unless the
-# package already has, then enables and starts it.
+# Whether the env file turns failover on, so ocpanel-failover runs before
+# ocserv.
+failover_on() {
+    grep -q -E "^FAILOVER_ENABLED='?true'?$" "$env_file"
+}
+
+# Installs ocpanel's service and its failover start, with the binary's path
+# in them, unless the package already has, then enables and starts the
+# service, and with failover on, the failover start first.
 start_service() {
     case $init in
         systemd)
             if [ "$packaged" != true ]; then
-                sed "s|/usr/bin/ocpanel|$bin|g" "$here/ocpanel.service" >/etc/systemd/system/ocpanel.service
-                chmod 0644 /etc/systemd/system/ocpanel.service
+                for unit in ocpanel ocpanel-failover; do
+                    sed "s|/usr/bin/ocpanel|$bin|g" "$here/$unit.service" >"/etc/systemd/system/$unit.service"
+                    chmod 0644 "/etc/systemd/system/$unit.service"
+                done
             fi
             systemctl daemon-reload
+            # ocserv restarts after the failover start, so it runs with every
+            # setting that wrote, those a reload leaves for a restart too.
+            if failover_on; then
+                systemctl enable ocpanel-failover.service
+                systemctl restart ocpanel-failover.service
+                systemctl restart "$service"
+            fi
             systemctl enable ocpanel.service
             systemctl restart ocpanel.service
             ;;
         openrc)
             if [ "$packaged" != true ]; then
                 sed "s|/usr/bin/ocpanel|$bin|g" "$here/ocpanel.openrc" >/etc/init.d/ocpanel
-                chmod 0755 /etc/init.d/ocpanel
+                sed "s|/usr/bin/ocpanel|$bin|g" "$here/ocpanel-failover.openrc" >/etc/init.d/ocpanel-failover
+                chmod 0755 /etc/init.d/ocpanel /etc/init.d/ocpanel-failover
+            fi
+            if failover_on; then
+                rc-update add ocpanel-failover default
+                rc-service ocpanel-failover restart
+                rc-service "$service" restart
             fi
             rc-update add ocpanel default
             rc-service ocpanel restart
@@ -263,15 +285,25 @@ reload_ocserv() {
     fi
 }
 
+# Whether the env file contains a witness's role, which belongs on a host
+# without ocserv, in the ocpanel-witness package's settings.
+witness_on() {
+    [ -f "$env_file" ] && grep -q -E "^FAILOVER_ROLE='?witness'?$" "$env_file"
+}
+
 install_ocpanel() {
     if [ "$packaged" = true ]; then
         for file in "$bin" "$hook"; do
             [ -x "$file" ] || die "$file is missing; reinstall ocpanel's package"
         done
     else
-        for file in ocpanel session-hook ocpanel.service ocpanel.openrc; do
+        for file in ocpanel session-hook ocpanel.service ocpanel.openrc ocpanel-failover.service \
+            ocpanel-failover.openrc; do
             [ -f "$here/$file" ] || die "$here/$file is missing; run this from ocpanel's release archive"
         done
+    fi
+    if witness_on; then
+        die "FAILOVER_ROLE=witness in $env_file is a witness's setting; a witness runs on a host without ocserv, from the ocpanel-witness package, with its settings in $env_dir/witness.env"
     fi
     [ -f "$conf" ] || die "$conf does not exist; name ocserv's configuration with --config"
     command -v occtl >/dev/null 2>&1 || die "occtl is not installed; ocpanel reads ocserv's sessions with it"
@@ -303,6 +335,7 @@ install_ocpanel() {
     fi
     (
         set -a
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         set +a
         "$bin" check-config
@@ -322,10 +355,11 @@ install_ocpanel() {
     esac
     reload_ocserv "run ocpanel's session hook"
     address=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf 'https://%s:%s' "$PANEL_HOSTNAME" "${PANEL_PORT:-8443}"
     )
-    say "installed; the panel answers at $address once this host's firewall lets its port in"
+    say "installed; the panel is reachable at $address once this host's firewall lets its port in"
     case $init in
         systemd) say "the first admin's one-time password: journalctl -u ocpanel | grep 'one-time password'" ;;
         openrc) say "the first admin's one-time password: grep 'one-time password' /var/log/messages" ;;
@@ -351,14 +385,17 @@ uninstall_ocpanel() {
         die "$env_file does not exist; ocpanel is not installed here"
     fi
     connect=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf '%s' "${OCPANEL_CONNECT_SCRIPT:-}"
     )
     disconnect=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf '%s' "${OCPANEL_DISCONNECT_SCRIPT:-}"
     )
     conf=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf '%s' "$OCSERV_CONFIG"
     )
@@ -373,10 +410,14 @@ uninstall_ocpanel() {
     case $init in
         systemd)
             if [ "$packaged" = true ]; then
-                systemctl disable --now ocpanel.service
-            elif [ -f /etc/systemd/system/ocpanel.service ]; then
-                systemctl disable --now ocpanel.service
-                rm -f /etc/systemd/system/ocpanel.service
+                systemctl disable --now ocpanel.service ocpanel-failover.service
+            else
+                for unit in ocpanel ocpanel-failover; do
+                    if [ -f "/etc/systemd/system/$unit.service" ]; then
+                        systemctl disable --now "$unit.service"
+                        rm -f "/etc/systemd/system/$unit.service"
+                    fi
+                done
                 systemctl daemon-reload
             fi
             ;;
@@ -390,10 +431,22 @@ uninstall_ocpanel() {
                     rm -f /etc/init.d/ocpanel
                 fi
             fi
+            if [ -f /etc/init.d/ocpanel-failover ]; then
+                if rc-service ocpanel-failover status >/dev/null 2>&1; then
+                    rc-service ocpanel-failover stop
+                fi
+                if rc-update show default | grep -q -w ocpanel-failover; then
+                    rc-update del ocpanel-failover default
+                fi
+                if [ "$packaged" != true ]; then
+                    rm -f /etc/init.d/ocpanel-failover
+                fi
+            fi
             ;;
     esac
     if ! (
         set -a
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         set +a
         "$bin" host-firewall --remove
@@ -405,7 +458,12 @@ uninstall_ocpanel() {
         rmdir "$libexec"
     fi
     if [ "$purge" = true ]; then
-        rm -rf "$env_dir" "$data_dir"
+        rm -rf "$data_dir"
+        rm -f "$env_file"
+        # The ocpanel-witness package's witness.env stays beside it.
+        if [ -z "$(ls -A "$env_dir")" ]; then
+            rmdir "$env_dir"
+        fi
         say "removed ocpanel, its settings and its data"
     else
         say "removed ocpanel; its settings stay in $env_dir and its data in $data_dir"

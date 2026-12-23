@@ -1,0 +1,157 @@
+{% extends "shell.html" %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">Identity providers</h1><p class="sub">Sign-in to this panel{% if portal_redirect_uri.is_some() %} and the user portal{% endif %} through Microsoft Entra ID, Google Workspace, other OpenID Connect providers and LDAP directories</p></div>{% if shell.accepts_changes() && room %}<button class="btn btn-primary btn-icon" type="button" commandfor="provider-new-dialog" command="show-modal" aria-label="Add a provider" data-tip="Add a provider"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</div>
+{% if let Some(notice) = notice %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endif %}
+{% if let Some(tested) = tested %}
+<section class="card" aria-labelledby="tested-title">
+<div class="card-h"><h2 class="card-t" id="tested-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg>Test of {{ tested.directory }}</h2><span class="pill pill-ok">{% if tested.password_checked %}Password accepted{% else %}Found{% endif %}</span></div>
+<div class="card-b stack">
+<dl class="kv">
+<dt>DN</dt><dd><span class="mono">{{ tested.dn }}</span></dd>
+<dt>Stable ID</dt><dd><span class="mono">{{ tested.stable_id }}</span></dd>
+<dt>Email</dt><dd>{% if let Some(email) = tested.email %}{{ email }}{% else %}<span class="cell-sub">None</span>{% endif %}</dd>
+<dt>Admin role</dt><dd>{% if let Some(role) = tested.role %}{{ role }}{% else %}<span class="cell-sub">None</span>{% endif %}</dd>
+<dt>VPN groups</dt><dd>{% if tested.vpn_groups.is_empty() %}<span class="cell-sub">None</span>{% else %}{{ tested.vpn_groups }}{% endif %}</dd>
+</dl>
+{% if tested.groups.is_empty() %}<p class="empty">In no groups.</p>{% else %}
+<div class="table-wrap"><table class="t"><thead><tr><th scope="col">Group</th><th scope="col">DN</th></tr></thead><tbody>
+{% for (dn, name) in tested.groups %}<tr><td>{{ name }}</td><td data-label="DN"><span class="mono">{{ dn }}</span></td></tr>
+{% endfor %}</tbody></table></div>
+<p class="hint">A mapping matches a group by its full DN, or by name in any OU.</p>{% endif %}
+</div>
+</section>
+{% endif %}
+<section class="card" aria-labelledby="redirect-title">
+<div class="card-h"><h2 class="card-t" id="redirect-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg>Redirect URI</h2></div>
+<div class="card-b stack">
+{% if let Some(portal_uri) = portal_redirect_uri %}
+<p class="empty">Register the address of each place a provider signs people in to.</p>
+<dl class="kv">
+<dt>Admin panel</dt><dd><div class="copy-row"><span class="mono" id="redirect-uri">{{ redirect_uri }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="redirect-uri" aria-label="Copy the panel's address" data-tip="Copy the address" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></div></dd>
+<dt>User portal</dt><dd><div class="copy-row"><span class="mono" id="portal-redirect-uri">{{ portal_uri }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="portal-redirect-uri" aria-label="Copy the portal's address" data-tip="Copy the address" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></div></dd>
+</dl>
+{% else %}
+<p class="empty">Register this address with each provider.</p>
+<div class="copy-row"><span class="mono" id="redirect-uri">{{ redirect_uri }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="redirect-uri" aria-label="Copy the address" data-tip="Copy the address" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></div>
+{% endif %}
+</div>
+</section>
+<section class="card" aria-labelledby="providers-title">
+<div class="card-h"><h2 class="card-t" id="providers-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ID_CARD }}"></path></svg>Providers</h2><span class="pill {% if rows.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if rows.is_empty() %}None{% else %}{{ rows.len() }}{% endif %}</span></div>
+{% if rows.is_empty() %}
+<p class="card-b empty">None yet. Each provider adds a button to the sign-in page.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Provider</th><th scope="col">Issuer</th><th scope="col">Groups</th><th scope="col">Mappings</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td><div>{{ row.name }}</div><div class="cell-sub">{{ row.preset }}</div></td>
+<td data-label="Issuer"><span class="mono">{{ row.issuer }}</span></td>
+<td data-label="Groups">{{ row.groups }}</td>
+<td data-label="Mappings">{{ row.mappings }}</td>
+{% if shell.accepts_changes() %}<td class="actions"><div class="row-actions">
+<form method="post" action="/identity-providers/test"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Test {{ row.name }}" data-tip="Test"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg></button></form>
+<button class="btn btn-sm btn-icon" type="button" commandfor="provider-{{ row.form.key }}-dialog" command="show-modal" aria-label="Edit {{ row.name }}" data-tip="Edit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="remove-{{ row.form.key }}-dialog" command="show-modal" aria-label="Remove {{ row.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="remove-{{ row.form.key }}-dialog" aria-labelledby="remove-{{ row.form.key }}-title">
+<form method="post" action="/identity-providers/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="remove-{{ row.form.key }}-title">Remove {{ row.name }}?</h2></div>
+<p class="card-b empty">Its button leaves the sign-in page. Accounts linked through it stay linked, and its groups no longer set roles.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-{{ row.form.key }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove {{ row.name }}</button></div>
+</form>
+</dialog>
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+{% if !room %}<p class="card-b empty">This server takes at most {{ max_providers }} providers.</p>{% endif %}
+</section>
+<section class="card" aria-labelledby="ldap-title">
+<div class="card-h"><h2 class="card-t" id="ldap-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TREE_STRUCTURE }}"></path></svg>LDAP directories</h2><span class="pill {% if ldap_rows.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if ldap_rows.is_empty() %}None{% else %}{{ ldap_rows.len() }}{% endif %}</span>{% if shell.accepts_changes() %}<button class="btn btn-sm btn-icon" type="button" commandfor="ldap-new-dialog" command="show-modal" aria-label="Add an LDAP directory" data-tip="Add an LDAP directory"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</div>
+{% if ldap_rows.is_empty() %}
+<p class="card-b empty">None yet. Each adds itself under Password from on the sign-in forms.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Directory</th><th scope="col">Address</th><th scope="col">Passwords</th><th scope="col">Groups</th><th scope="col">Mappings</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for row in ldap_rows %}
+<tr>
+<td>{{ row.name }}</td>
+<td data-label="Address"><span class="mono">{{ row.url }}</span></td>
+<td data-label="Passwords">{{ row.checks }}</td>
+<td data-label="Groups">{{ row.groups }}</td>
+<td data-label="Mappings">{{ row.mappings }}</td>
+{% if shell.accepts_changes() %}<td class="actions"><div class="row-actions">
+<button class="btn btn-sm btn-icon" type="button" commandfor="test-{{ row.form.key }}-dialog" command="show-modal" aria-label="Test {{ row.name }}" data-tip="Test"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg></button>
+<dialog class="card modal" id="test-{{ row.form.key }}-dialog" aria-labelledby="test-{{ row.form.key }}-title">
+<form method="post" action="/identity-providers/ldap/test"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="test-{{ row.form.key }}-title">Test {{ row.name }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="test-{{ row.form.key }}-name">User name</label><input class="input" id="test-{{ row.form.key }}-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="test-{{ row.form.key }}-password">Password</label><input class="input" id="test-{{ row.form.key }}-password" name="password" type="password" autocomplete="off"{% if row.test_needs_password %} required{% endif %}><p class="hint">{% if row.test_needs_password %}A DN pattern needs it.{% else %}Empty looks the person up without it.{% endif %}</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="test-{{ row.form.key }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Test</button></div>
+</form>
+</dialog>
+<button class="btn btn-sm btn-icon" type="button" commandfor="ldap-{{ row.form.key }}-dialog" command="show-modal" aria-label="Edit {{ row.name }}" data-tip="Edit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="remove-{{ row.form.key }}-dialog" command="show-modal" aria-label="Remove {{ row.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="remove-{{ row.form.key }}-dialog" aria-labelledby="remove-{{ row.form.key }}-title">
+<form method="post" action="/identity-providers/ldap/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
+<div class="card-h"><h2 class="card-t" id="remove-{{ row.form.key }}-title">Remove {{ row.name }}?</h2></div>
+<p class="card-b empty">It leaves the sign-in forms. Accounts linked through it stay linked, and its groups no longer set roles.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-{{ row.form.key }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove {{ row.name }}</button></div>
+</form>
+</dialog>
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+{% include "scim_directories.html" %}
+<section class="card" aria-labelledby="password-form-title">
+<div class="card-h"><h2 class="card-t" id="password-form-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PASSWORD }}"></path></svg>Password sign-in</h2><span class="pill pill-info">{% if owners_only %}Owners only{% else %}Every admin{% endif %}</span></div>
+<div class="card-b stack">
+<p class="empty">Owners always keep the password form, so a provider outage locks no one out.</p>
+{% if shell.accepts_changes() %}
+<form class="rule-form" method="post" action="/identity-providers/password-form">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field field-wide"><label class="label" for="password-form">Who signs in with a password</label><select class="input" id="password-form" name="form"><option value="everyone"{% if !owners_only %} selected{% endif %}>Every admin</option><option value="owners_only"{% if owners_only %} selected{% endif %}>Owners only</option></select></div>
+<div class="field"><button class="btn btn-primary btn-icon" type="submit" aria-label="Save" data-tip="Save"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FLOPPY_DISK }}"></path></svg></button></div>
+</form>
+{% endif %}
+</div>
+</section>
+{% if portal_redirect_uri.is_some() %}
+<section class="card" aria-labelledby="portal-password-form-title">
+<div class="card-h"><h2 class="card-t" id="portal-password-form-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PASSWORD }}"></path></svg>Portal password sign-in</h2><span class="pill pill-info">{% if portal_provider_only %}Providers only{% else %}Everyone{% endif %}</span></div>
+<div class="card-b stack">
+<p class="empty">Applies while a provider signs VPN users in to the portal. The VPN's own sign-in does not change.</p>
+{% if shell.accepts_changes() %}
+<form class="rule-form" method="post" action="/identity-providers/portal-password-form">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field field-wide"><label class="label" for="portal-password-form">Who signs in to the portal with a password</label><select class="input" id="portal-password-form" name="form"><option value="everyone"{% if !portal_provider_only %} selected{% endif %}>Everyone</option><option value="provider_only"{% if portal_provider_only %} selected{% endif %}>No one: providers only</option></select></div>
+<div class="field"><button class="btn btn-primary btn-icon" type="submit" aria-label="Save" data-tip="Save"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FLOPPY_DISK }}"></path></svg></button></div>
+</form>
+{% endif %}
+</div>
+</section>
+{% endif %}
+{% if shell.accepts_changes() %}
+{% if room %}{% let form = new_form %}{% include "provider_form.html" %}{% endif %}
+{% for row in rows %}{% let form = row.form %}{% include "provider_form.html" %}{% endfor %}
+{% let form = new_directory %}{% include "directory_form.html" %}
+{% for row in ldap_rows %}{% let form = row.form %}{% include "directory_form.html" %}{% endfor %}
+{% endif %}
+<p class="hint">A provider sign-in skips this panel's second factor; the provider's own counts. A directory password is a password: the second factor still follows. A first sign-in from a mapped group makes the admin account. Groups set the role at every sign-in.{% if portal_redirect_uri.is_some() %} On the portal, a first sign-in from a group mapped to a VPN group makes the VPN user, and groups set the VPN group at every sign-in.{% endif %}</p>
+{% endblock %}
