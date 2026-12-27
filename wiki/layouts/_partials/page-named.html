@@ -1,0 +1,14 @@
+{{- /* A list with the one page whose file is called "name". When none or
+several are, the build stops and names "from", the page with the link. */ -}}
+{{- $found := slice -}}
+{{- range site.Pages -}}
+  {{- if .File -}}
+    {{- if eq .File.ContentBaseName $.name -}}
+      {{- $found = $found | append . -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne (len $found) 1 -}}
+  {{- errorf "%s names the page %q, and %d pages are called that" $.from $.name (len $found) -}}
+{{- end -}}
+{{- return first 1 $found -}}

@@ -1,8 +1,9 @@
 ---
 title: Tutorial
-weight: 1
+layout: redirect
+to: get-started
+sidebar:
+  exclude: true
+build:
+  list: never
 ---
-
-{{< cards >}}
-  {{< card link="getting-started/" title="Getting Started" subtitle="Run the server, add a user, connect a client and check that all traffic goes through the VPN." >}}
-{{< /cards >}}

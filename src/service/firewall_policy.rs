@@ -3,11 +3,12 @@
 //! the draft to the firewall, and dropping it; and for its Devices tab, the
 //! VPN clients and the neighbors the server has seen.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
+use crate::exclusive::Exclusive;
 use crate::net::Network;
 use crate::policy::{
     Address, AddressGroup, Device as PolicyDevice, Keeper, Policy, Rule as PolicyRule,
@@ -15,16 +16,49 @@ use crate::policy::{
 };
 use crate::protocol::{FirewallEdit, FirewallView, RuleForm};
 use crate::scan;
+use crate::webapps;
+
+/// What the audit log calls the end of a firewall rule whose last day has
+/// passed, and of the open connections it let through.
+pub(super) const RULE_END: &str = "firewall.rule.end";
+
+/// What the firewall's rules were last built for, and what came after.
+#[derive(Debug, Default)]
+pub(super) struct RuleTimes {
+    /// The server's date and its time zone's offset, in minutes east of
+    /// UTC; none has the next check build the rules.
+    built: Option<(String, i32)>,
+    /// Whether the next check goes through the open connections, since a
+    /// client connected or the last check could not end them.
+    came: bool,
+    /// Whether the routes of a rule that ended are still to be taken back.
+    routes: bool,
+    /// Why the last check failed, until one succeeds.
+    failed: Option<String>,
+}
+
+impl RuleTimes {
+    /// Has the next check build the rules, as after a change to them.
+    pub(super) fn rules_changed(&mut self) {
+        self.built = None;
+    }
+
+    /// Has the next check go through the open connections, since a client
+    /// connected.
+    pub(super) fn client_came(&mut self) {
+        self.came = true;
+    }
+}
 
 /// Whether CLIENT_TO_CLIENT in the environment keeps the isolation rule,
 /// as firewall.sh passes it to the helper.
-fn isolation_kept() -> bool {
+pub(super) fn isolation_kept() -> bool {
     std::env::var_os("PANEL_CLIENT_TO_CLIENT_SET").is_some_and(|value| value == "true")
 }
 
 /// A device name for `found`: its NetBIOS name, else the first label of its
 /// reverse DNS name, else its address. A character a name does not allow
-/// becomes a hyphen, and the name keeps to 56 characters, leaving room for a
+/// becomes a hyphen, and the name stays within 56 characters, leaving room for a
 /// number after it.
 fn found_name(found: &scan::Found) -> String {
     let label = found
@@ -80,6 +114,7 @@ impl Service {
             return Ok(Response::Denied);
         }
         let counts = self.firewall.policy_counts()?;
+        let today = self.server_time(now)?.today;
         let file = &self.firewall_policy;
         let changes = match file.draft() {
             Some(draft) => crate::policy::changes(file.applied(), draft),
@@ -97,8 +132,148 @@ impl Service {
                 applied_at: at,
                 checked: self.source_check,
                 iptables: self.firewall.backend() == Backend::Iptables,
+                names: self.domains_view(now, &today),
+                today,
             }),
         })
+    }
+
+    /// The last days that have passed at `now` for the rules that are on:
+    /// for each, the key its alert is kept by and the alert's text.
+    pub(super) fn ended_rules(&self, now: u64) -> Result<Vec<(String, String)>, String> {
+        let today = self.server_time(now)?.today;
+        let rules = &self.firewall_policy.applied().rules;
+        Ok(rules
+            .iter()
+            .filter(|rule| rule.enabled && rule.ended(&today))
+            .filter_map(|rule| {
+                let last_day = rule.last_day.as_deref()?;
+                Some((
+                    quota::expired_key(&format!("rule/{}", rule.id), last_day),
+                    format!("firewall rule {} has ended: {}", rule.id, rule.describe()),
+                ))
+            })
+            .collect())
+    }
+
+    /// Applies the rules' last days and hours at `now`, as
+    /// `check_rule_times` does, and records a failure in the audit log. The
+    /// same failure is recorded and returned once, until a check succeeds.
+    pub fn keep_rule_times(&mut self, now: u64) -> Result<(), String> {
+        let failed = match self.check_rule_times(now) {
+            Ok(true) => None,
+            Ok(false) => return Ok(()),
+            Err(error) => Some(error),
+        };
+        if failed == self.rule_times.failed {
+            return Ok(());
+        }
+        self.rule_times.failed.clone_from(&failed);
+        let Some(error) = failed else {
+            return Ok(());
+        };
+        self.audit.record(
+            now,
+            blocklist::AUTOMATIC,
+            LOCAL,
+            RULE_END,
+            Outcome::Denied,
+            &error,
+        )?;
+        Err(error)
+    }
+
+    /// Builds the firewall's rules once the server's date or its offset from
+    /// UTC is another than they were built for, while a rule that is on has
+    /// a last day or hours. While one of them is past its last day, also
+    /// ends the open connections it let through, then and after each client
+    /// that connects, since a client can come back to the address and the
+    /// connections it had. The next check tries again what failed. Whether
+    /// the rules in the firewall are those for `now`: false while the VPN
+    /// server is down, when a later check builds them.
+    fn check_rule_times(&mut self, now: u64) -> Result<bool, String> {
+        let time = self.server_time(now)?;
+        let mut on = self
+            .firewall_policy
+            .applied()
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled);
+        let ended = on.clone().any(|rule| rule.ended(&time.today));
+        let timed = on.any(|rule| rule.last_day.is_some() || rule.schedule.is_some());
+        let built_for = (time.today, time.moment.offset);
+        let due = timed && self.rule_times.built.as_ref() != Some(&built_for);
+        let routes_due = due || self.rule_times.routes;
+        if !due && !(ended && (self.rule_times.came || self.rule_times.routes)) {
+            self.rule_times.came = false;
+            self.rule_times.routes = false;
+            return Ok(true);
+        }
+        if !matches!(self.control.status()?, VpnStatus::Online { .. }) {
+            return Ok(false);
+        }
+        let plan = self.sync_sites(now).map_err(|error| {
+            format!("the rules could not be built for {}: {error}", built_for.0)
+        })?;
+        self.rule_times.built = Some(built_for);
+        self.rule_times.came = false;
+        self.rule_times.routes = false;
+        if !ended {
+            return Ok(true);
+        }
+        let connections = self
+            .end_connections(&plan, now)
+            .map_err(|error| format!("the connections of a rule that ended stay open: {error}"));
+        self.rule_times.came = connections.is_err();
+        let routes = match routes_due {
+            true => self.sync_site_routes(now).map_err(|error| {
+                format!("the routes of a rule that ended could not be taken back: {error}")
+            }),
+            false => Ok(()),
+        };
+        self.rule_times.routes = routes.is_err();
+        match (connections, routes) {
+            (Ok(()), Ok(())) => Ok(true),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+        }
+    }
+
+    /// Ends the open connections that the allow rules of `plan` past their
+    /// last day let through, and records how many for each of those rules in
+    /// the audit log.
+    fn end_connections(&mut self, plan: &Plan, now: u64) -> Result<(), String> {
+        let names = self.domain_names.view();
+        let Some(rules) = plan.ended_rules(webapps::own_addresses()?, &names.table) else {
+            return Ok(());
+        };
+        let counts = self
+            .firewall
+            .end_connections(&|connection| rules.over(connection))?;
+        for (id, count) in counts {
+            let connections = match count {
+                1 => "1 open connection".to_owned(),
+                count => format!("{count} open connections"),
+            };
+            self.audit.record(
+                now,
+                blocklist::AUTOMATIC,
+                LOCAL,
+                RULE_END,
+                Outcome::Allowed,
+                &format!("ended {connections} that rule {id} let through until its last day"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The Needs attention problem after a check of the rules' last days and
+    /// hours that failed, until one succeeds.
+    pub(super) fn rule_times_concern(&self) -> Option<Concern> {
+        self.rule_times
+            .failed
+            .clone()
+            .map(|why| Concern::RuleTimesNotApplied { why })
     }
 
     /// The Devices tab's VPN sessions and neighbor table, with why either
@@ -142,10 +317,10 @@ impl Service {
     pub(super) fn scan_progress(&self) -> Result<Option<scan::Progress>, String> {
         match &self.scan {
             None => Ok(None),
-            Some(running) => match running.progress.lock() {
+            Some(running) => match running.progress.claim() {
                 Ok(progress) => Ok(Some(progress.clone())),
-                Err(poisoned) => Err(format!(
-                    "the scan's progress is unusable after a failure: {poisoned}"
+                Err(broken) => Err(format!(
+                    "the scan's progress is unusable after a failure: {broken}"
                 )),
             },
         }
@@ -179,7 +354,7 @@ impl Service {
             });
         }
         let settings = scan::Settings::open(&self.scan_settings)?;
-        let progress = Arc::new(Mutex::new(scan::Progress::start(
+        let progress = Arc::new(Exclusive::new(scan::Progress::start(
             network,
             &session.admin,
             now,
@@ -274,7 +449,7 @@ impl Service {
             "firewall.scan",
             Outcome::Allowed,
             &format!(
-                "set scans to {rate}, ports {}, and {} s for each probe's answer",
+                "set scans to {rate}, ports {}, and {} s for each probe's reply",
                 ports.join(", "),
                 settings.wait_seconds
             ),
@@ -284,7 +459,7 @@ impl Service {
 
     /// Puts the hosts at `addresses` the last scan found into the draft:
     /// each as a device, unless a device has its address already, and an
-    /// address group `group` holding them all. Needs an owner or operator.
+    /// address group `group` containing them all. Needs an owner or operator.
     pub(super) fn add_found(
         &mut self,
         token: &str,
@@ -374,7 +549,7 @@ impl Service {
             };
             Ok(format!(
                 "added to the draft {devices} the scan of {network} found, and the address group \
-                 {group} holding {hosts}{unread}"
+                 {group} containing {hosts}{unread}"
             ))
         });
         match made {
@@ -449,18 +624,22 @@ impl Service {
         let (by, at) = self.firewall_policy.applied_by();
         let (by, at) = (by.to_owned(), at);
         let previous = self.firewall_policy.apply(&session.admin, now)?;
-        if let Err(error) = self.sync_sites().and_then(|()| self.sync_site_routes()) {
+        let loaded = self
+            .sync_sites(now)
+            .and_then(|_plan| self.sync_site_routes(now));
+        if let Err(error) = loaded {
             let put_back = self
                 .firewall_policy
                 .restore(previous, by, at)
-                .and_then(|()| self.sync_sites());
+                .and_then(|()| self.sync_sites(now));
             return Err(match put_back {
-                Ok(()) => error,
+                Ok(_plan) => error,
                 Err(undo) => {
                     format!("{error}; the policy before could not be put back either: {undo}")
                 }
             });
         }
+        self.rule_times.rules_changed();
         self.audit.record(
             now,
             &session.admin,
@@ -508,6 +687,7 @@ fn rule_of(id: u64, form: &RuleForm, by: &str, created: u64) -> PolicyRule {
         enabled: true,
         log: form.log,
         schedule: form.schedule.clone(),
+        last_day: form.last_day.clone(),
         remark: form.remark.trim().to_owned(),
         kept: None,
         by: by.to_owned(),
@@ -515,10 +695,33 @@ fn rule_of(id: u64, form: &RuleForm, by: &str, created: u64) -> PolicyRule {
     }
 }
 
+/// The text of `edit` an admin words freely, and what it is called: a rule's
+/// remark or an object's note.
+fn free_text(edit: &FirewallEdit) -> Option<(&'static str, &str)> {
+    match edit {
+        FirewallEdit::AddRule { rule, .. } | FirewallEdit::UpdateRule { rule, .. } => {
+            Some(("remark", &rule.remark))
+        }
+        FirewallEdit::PutNetwork { object, .. } => Some(("note", &object.note)),
+        FirewallEdit::PutDevice { object, .. } => Some(("note", &object.note)),
+        FirewallEdit::PutService { object, .. } => Some(("note", &object.note)),
+        FirewallEdit::PutAddressGroup { object, .. } => Some(("note", &object.note)),
+        FirewallEdit::PutServiceGroup { object, .. } => Some(("note", &object.note)),
+        FirewallEdit::MoveRule { .. }
+        | FirewallEdit::SetRuleOn { .. }
+        | FirewallEdit::RemoveRule { .. }
+        | FirewallEdit::RemoveNetwork { .. }
+        | FirewallEdit::RemoveDevice { .. }
+        | FirewallEdit::RemoveService { .. }
+        | FirewallEdit::RemoveAddressGroup { .. }
+        | FirewallEdit::RemoveServiceGroup { .. } => None,
+    }
+}
+
 /// Makes `edit` in `draft`, whose applied policy is `applied`, for `admin`
 /// at `now`; what it did, for the audit log. While `kept`, the isolation
 /// rule is CLIENT_TO_CLIENT's to set, and only its place can change.
-fn change_draft(
+pub(super) fn change_draft(
     draft: &mut Policy,
     applied: &Policy,
     edit: &FirewallEdit,
@@ -537,6 +740,13 @@ fn change_draft(
             .position(|rule| rule.id == id)
             .ok_or_else(|| format!("there is no rule {id}"))
     };
+    if let Some((what, text)) = free_text(edit)
+        && text.trim().chars().any(char::is_control)
+    {
+        return Err(format!(
+            "a {what} cannot contain tabs, line breaks or other control characters"
+        ));
+    }
     match edit {
         FirewallEdit::AddRule { at, rule } => {
             let id = draft.next_id(applied);

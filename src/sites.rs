@@ -1,10 +1,10 @@
-//! Site-to-site access: which networks VPN users publish behind them reach
+//! Site-to-site access: which networks VPN users publish behind them connect
 //! beyond the VPN, and the part of the container firewall that changes as
 //! sessions come and go.
 //!
 //! A VPN user publishes the networks of a site whose router signs in as
-//! that user. Who reaches those networks is the firewall policy's to say; a
-//! site's networks reach beyond the VPN only while its egress is on. Rules
+//! that user. Who connects to those networks is the firewall policy's to say; a
+//! site's networks connect beyond the VPN only while its egress is on. Rules
 //! found in the file are read once, when the policy starts from them, and
 //! then cleared.
 //!
@@ -24,13 +24,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::domains::Table;
 use crate::files;
 use crate::firewall::TABLE;
+use crate::ipsec::Tunnel;
 use crate::net::Network;
 use crate::occtl::Session;
 use crate::overrides::Owner;
 use crate::policy::Policy;
-use crate::policy_firewall::{self, Input, Sessions};
+use crate::policy_firewall::{self, EndedRules, Input, ServerTime, Sessions};
 use crate::vpnusers;
 
 /// One end of a rule.
@@ -43,7 +45,7 @@ pub enum End {
     /// The sessions of a group.
     Group(String),
     /// A network, kept in CIDR form.
-    Network(#[serde(with = "network_text")] Network),
+    Network(Network),
     /// The sessions of a user, as a source of the firewall policy's rules.
     User(String),
 }
@@ -58,22 +60,6 @@ impl End {
             End::Group(name) => format!("group {name}"),
             End::Network(network) => network.to_string(),
         }
-    }
-}
-
-/// A network end as the text `Network` reads and writes.
-mod network_text {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    use crate::net::Network;
-
-    pub fn serialize<S: Serializer>(network: &Network, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(network)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Network::parse(&text).map_err(serde::de::Error::custom)
     }
 }
 
@@ -95,7 +81,7 @@ pub struct Rule {
 #[serde(deny_unknown_fields)]
 struct Saved {
     rules: Vec<Rule>,
-    /// The users whose published networks reach beyond the VPN.
+    /// The users whose published networks connect beyond the VPN.
     egress: BTreeSet<String>,
 }
 
@@ -130,7 +116,7 @@ impl Sites {
         &self.saved.rules
     }
 
-    /// Whether the networks `user` publishes reach beyond the VPN.
+    /// Whether the networks `user` publishes connect beyond the VPN.
     pub fn egress(&self, user: &str) -> bool {
         self.saved.egress.contains(user)
     }
@@ -172,7 +158,7 @@ impl Sites {
         Ok(id)
     }
 
-    /// Drops every rule and saves; the firewall policy holds them since it
+    /// Drops every rule and saves; the firewall policy has them since it
     /// started from them.
     pub fn clear_rules(&mut self) -> Result<(), String> {
         if self.saved.rules.is_empty() {
@@ -186,7 +172,7 @@ impl Sites {
         Ok(())
     }
 
-    /// Lets the networks `user` publishes reach beyond the VPN, or keeps
+    /// Lets the networks `user` publishes connect beyond the VPN, or keeps
     /// them inside it, and saves; whether that changed anything.
     pub fn set_egress(&mut self, user: &str, on: bool) -> Result<bool, String> {
         let changed = if on {
@@ -312,39 +298,78 @@ impl Member {
     }
 }
 
-/// What the firewall's site and policy parts contain at one moment.
+/// The networks behind VPN users, groups and IPsec tunnels, by whether they
+/// connect beyond the VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteNetworks {
+    /// Those that stay inside the VPN.
+    pub closed: Vec<Network>,
+    /// Those that connect beyond it.
+    pub open: Vec<Network>,
+}
+
+impl SiteNetworks {
+    /// The networks in `published`, each with its user or group, by the
+    /// egress choices of `sites`, and those behind the `tunnels` that are on.
+    pub fn of(
+        sites: &Sites,
+        published: &[(Owner, String, Network)],
+        tunnels: &[Tunnel],
+    ) -> SiteNetworks {
+        let users = published.iter().map(|(owner, name, network)| {
+            let out = *owner == Owner::User && sites.egress(name);
+            (out, *network)
+        });
+        let behind = tunnels
+            .iter()
+            .filter(|tunnel| tunnel.on)
+            .flat_map(|tunnel| {
+                tunnel
+                    .networks
+                    .iter()
+                    .map(|network| (tunnel.egress, *network))
+            });
+        let mut networks = SiteNetworks::default();
+        for (out, network) in users.chain(behind) {
+            match out {
+                true => networks.open.push(network),
+                false => networks.closed.push(network),
+            }
+        }
+        networks
+    }
+}
+
+/// What the firewall's site and policy parts contain at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The firewall policy the admins applied.
     pub policy: Policy,
     /// The VPN addresses of each user's and each group's sessions.
     pub sessions: Sessions,
-    /// The published networks that stay inside the VPN.
-    pub closed: Vec<Network>,
-    /// The published networks that reach beyond it.
-    pub open: Vec<Network>,
+    /// The networks behind users, groups and tunnels.
+    pub networks: SiteNetworks,
     /// Whether the firewall drops each packet from a tunnel whose source is
     /// not routed back through that tunnel.
     pub checked: bool,
-    /// The server's time zone's offset east of UTC, in minutes, now.
-    pub utc_offset: i32,
+    /// The moment, on the server's clock.
+    pub time: ServerTime,
 }
 
 impl Plan {
-    /// The plan for `policy` and the egress choices of `sites`, with
-    /// `published` as each published network with its user or group, and
-    /// the `sessions` occtl lists with `event` applied to them: ocserv can
-    /// list a session before its script runs, and after.
+    /// The plan at `time` for `policy` and the `networks` behind users,
+    /// groups and tunnels, and the `sessions` occtl lists with `event`
+    /// applied to them: ocserv can list a session before its script runs,
+    /// and after.
     pub fn new(
         policy: &Policy,
-        sites: &Sites,
-        published: &[(Owner, String, Network)],
+        networks: &SiteNetworks,
         sessions: &[Member],
         event: Option<&Event>,
         checked: bool,
-        utc_offset: i32,
+        time: &ServerTime,
     ) -> Plan {
-        let mut held: Vec<Member> = sessions.to_vec();
+        let mut members: Vec<Member> = sessions.to_vec();
         if let Some(event) = event {
             let (gone, came) = match event {
                 Event::Connect {
@@ -361,13 +386,13 @@ impl Plan {
                 ),
                 Event::Disconnect { addresses } => (addresses, None),
             };
-            for member in &mut held {
+            for member in &mut members {
                 member.addresses.retain(|address| !gone.contains(address));
             }
-            held.extend(came);
+            members.extend(came);
         }
         let mut by = Sessions::default();
-        for member in held.iter().filter(|member| !member.addresses.is_empty()) {
+        for member in members.iter().filter(|member| !member.addresses.is_empty()) {
             by.users
                 .entry(member.user.clone())
                 .or_default()
@@ -379,22 +404,12 @@ impl Plan {
                     .extend(member.addresses.iter().copied());
             }
         }
-        let mut closed = Vec::new();
-        let mut open = Vec::new();
-        for (owner, name, network) in published {
-            if *owner == Owner::User && sites.egress(name) {
-                open.push(*network);
-            } else {
-                closed.push(*network);
-            }
-        }
         Plan {
             policy: policy.clone(),
             sessions: by,
-            closed,
-            open,
+            networks: networks.clone(),
             checked,
-            utc_offset,
+            time: time.clone(),
         }
     }
 
@@ -404,8 +419,24 @@ impl Plan {
             policy: &self.policy,
             sessions: &self.sessions,
             checked: self.checked,
-            utc_offset: self.utc_offset,
+            time: &self.time,
         }
+    }
+
+    /// The rules as they judge the open connections of the sessions and of
+    /// the published networks, on a server whose own addresses are `own`,
+    /// with the addresses `known` has for the rules' domain names; none
+    /// while there is no allow rule whose last day has passed.
+    pub fn ended_rules(&self, own: Vec<IpAddr>, known: &Table) -> Option<EndedRules> {
+        let hosts = self
+            .sessions
+            .users
+            .values()
+            .flatten()
+            .map(|address| Network::host(*address));
+        let SiteNetworks { closed, open } = &self.networks;
+        let networks = closed.iter().chain(open).copied();
+        EndedRules::of(&self.input(), hosts.chain(networks).collect(), own, known)
     }
 }
 
@@ -420,7 +451,7 @@ fn of_family(networks: &[Network], v4: bool) -> Vec<String> {
 
 /// The nft commands that make the firewall's site and policy parts match
 /// `plan` in one transaction: the sets of published networks filled, the
-/// policy rebuilt, and the published networks that reach beyond the VPN
+/// policy rebuilt, and the published networks that connect beyond the VPN
 /// let out. `sets` and `counters` name the sets and counters the
 /// firewall's table has now; `nat4` and `nat6` say whether firewall.sh
 /// loaded the address translation table of each family, whose
@@ -436,7 +467,8 @@ pub fn nft_commands(
     let mut commands = String::new();
     for (v4, set) in [(true, "site_closed4"), (false, "site_closed6")] {
         commands.push_str(&format!("flush set {table} {set}\n"));
-        add_elements(&mut commands, &table, set, &of_family(&plan.closed, v4));
+        let closed = of_family(&plan.networks.closed, v4);
+        add_elements(&mut commands, &table, set, &closed);
     }
     commands.push_str(&policy_firewall::nft_commands(
         &plan.input(),
@@ -451,7 +483,7 @@ pub fn nft_commands(
                 &mut commands,
                 &nat_table,
                 "site_egress",
-                &of_family(&plan.open, v4),
+                &of_family(&plan.networks.open, v4),
             );
         }
     }
@@ -471,16 +503,16 @@ fn add_elements(commands: &mut String, table: &str, set: &str, elements: &[Strin
 /// The iptables-restore input that makes the site and policy chains of one
 /// family match `plan`, for `iptables-legacy-restore --noflush`, which
 /// empties each chain it names before filling it, and the ipset sets the
-/// policy's rules read, which must hold their networks before it runs.
+/// policy's rules read, which must contain their networks before it runs.
 pub fn iptables_input(plan: &Plan, v4: bool) -> (String, policy_firewall::IpsetSets) {
     let mut input = String::from("*filter\n:VPN_SITES_CLOSED - [0:0]\n:VPN_POLICY - [0:0]\n");
-    for network in of_family(&plan.closed, v4) {
+    for network in of_family(&plan.networks.closed, v4) {
         input.push_str(&format!("-A VPN_SITES_CLOSED -s {network} -j DROP\n"));
     }
     let (policy, sets) = policy_firewall::iptables_input(&plan.input(), v4);
     input.push_str(&policy);
     input.push_str("COMMIT\n*nat\n:VPN_SITES_NAT - [0:0]\n");
-    for network in of_family(&plan.open, v4) {
+    for network in of_family(&plan.networks.open, v4) {
         input.push_str(&format!(
             "-A VPN_SITES_NAT -s {network} ! -o vpns+ -j MASQUERADE\n"
         ));
@@ -518,6 +550,8 @@ pub fn nat_tables(listing: &str) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conntrack::{Connection, TCP};
+    use crate::ipsec::samples::{form, tunnel};
     use crate::testdir::TestDir;
 
     fn net(text: &str) -> Network {
@@ -705,42 +739,43 @@ mod tests {
         .unwrap()
     }
 
-    /// Sites with headquarters reaching beyond the VPN.
+    /// Sites with headquarters connecting beyond the VPN.
     fn egress(dir: &TestDir) -> Sites {
         let mut sites = Sites::open(&dir.path().join("site-rules.json")).unwrap();
         sites.set_egress("hq", true).unwrap();
         sites
     }
 
+    /// The published networks, with headquarters' connecting beyond the VPN.
+    fn behind() -> SiteNetworks {
+        SiteNetworks::of(&egress(&TestDir::new()), &published(), &[])
+    }
+
+    /// The start of 1970 on a server one hour east of UTC.
+    fn time() -> ServerTime {
+        ServerTime::at(&tz::TimeZone::from_posix_tz("<+01>-1").unwrap(), 0).unwrap()
+    }
+
     #[test]
     fn the_plan_follows_the_sessions_and_the_event() {
-        let dir = TestDir::new();
-        let sites = egress(&dir);
+        let networks = behind();
         let policy = open_policy();
-        let plan = Plan::new(&policy, &sites, &published(), &sessions(), None, true, 60);
+        let plan = Plan::new(&policy, &networks, &sessions(), None, true, &time());
         assert_eq!(
             plan.sessions.groups["lab"],
             [ip("10.30.0.5")].into_iter().collect()
         );
         assert_eq!(plan.sessions.users["alex"].len(), 2);
         assert!(!plan.sessions.users.contains_key("robin"));
-        assert_eq!(plan.closed, [net("10.10.0.0/24"), net("fd00:10::/64")]);
-        assert_eq!(plan.open, [net("10.20.0.0/16")]);
-        assert_eq!((plan.checked, plan.utc_offset), (true, 60));
+        assert_eq!(plan.networks, networks);
+        assert_eq!((plan.checked, plan.time.moment.offset), (true, 60));
         let connect = Event::Connect {
             user: "robin".to_owned(),
             group: Some("lab".to_owned()),
             addresses: vec![ip("192.168.255.9")],
         };
-        let plan = Plan::new(
-            &policy,
-            &sites,
-            &published(),
-            &sessions(),
-            Some(&connect),
-            true,
-            0,
-        );
+        let joined = Some(&connect);
+        let plan = Plan::new(&policy, &networks, &sessions(), joined, true, &time());
         assert_eq!(
             plan.sessions.groups["lab"],
             [ip("10.30.0.5"), ip("192.168.255.9")].into_iter().collect()
@@ -752,32 +787,72 @@ mod tests {
         let disconnect = Event::Disconnect {
             addresses: vec![ip("10.30.0.5")],
         };
-        let plan = Plan::new(
-            &policy,
-            &sites,
-            &published(),
-            &sessions(),
-            Some(&disconnect),
-            true,
-            0,
-        );
+        let left = Some(&disconnect);
+        let plan = Plan::new(&policy, &networks, &sessions(), left, true, &time());
         assert!(!plan.sessions.groups.contains_key("lab"));
         assert!(!plan.sessions.users.contains_key("sam"));
     }
 
     #[test]
-    fn nft_commands_fill_the_site_sets_and_rebuild_the_policy_in_one_transaction() {
-        let dir = TestDir::new();
-        let policy = open_policy();
-        let plan = Plan::new(
-            &policy,
-            &egress(&dir),
-            &published(),
-            &sessions(),
-            None,
-            true,
-            0,
+    fn networks_behind_tunnels_stay_inside_the_vpn_unless_the_tunnel_lets_them_out() {
+        let inside = tunnel(
+            1,
+            &form("Office", "203.0.113.5", "10.40.0.0/16\nfd00:40::/64"),
         );
+        let mut out = tunnel(2, &form("Cloud", "203.0.113.6", "10.50.0.0/16"));
+        out.egress = true;
+        let mut off = tunnel(3, &form("Lab", "203.0.113.7", "10.60.0.0/16"));
+        off.on = false;
+        let dir = TestDir::new();
+        let networks = SiteNetworks::of(&egress(&dir), &published(), &[inside, out, off]);
+        assert_eq!(
+            networks.closed,
+            [
+                net("10.10.0.0/24"),
+                net("fd00:10::/64"),
+                net("10.40.0.0/16"),
+                net("fd00:40::/64")
+            ]
+        );
+        assert_eq!(networks.open, [net("10.20.0.0/16"), net("10.50.0.0/16")]);
+    }
+
+    #[test]
+    fn a_rule_past_its_last_day_judges_the_sessions_and_the_published_networks() {
+        let mut policy = open_policy();
+        policy.rules[0].last_day = Some("1969-12-31".to_owned());
+        let plan = |policy: &Policy| Plan::new(policy, &behind(), &sessions(), None, true, &time());
+        let known = Table::default();
+        assert!(
+            plan(&open_policy())
+                .ended_rules(Vec::new(), &known)
+                .is_none()
+        );
+        let rules = plan(&policy)
+            .ended_rules(vec![ip("10.30.0.1")], &known)
+            .unwrap();
+        for (from, to, over) in [
+            ("192.168.255.3", "10.0.0.5", Some(1)),
+            ("fd3e:7a0c:5b19::3", "2001:db8::9", Some(1)),
+            ("10.10.0.44", "10.30.0.5", Some(1)),
+            ("10.20.7.7", "198.51.100.2", Some(1)),
+            ("192.168.255.3", "10.30.0.1", None),
+            ("192.168.255.9", "10.0.0.5", None),
+        ] {
+            let connection = Connection {
+                from: ip(from),
+                to: ip(to),
+                protocol: TCP,
+                port: Some(22),
+            };
+            assert_eq!(rules.over(&connection), over, "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn nft_commands_fill_the_site_sets_and_rebuild_the_policy_in_one_transaction() {
+        let policy = open_policy();
+        let plan = Plan::new(&policy, &behind(), &sessions(), None, true, &time());
         assert_eq!(
             nft_commands(&plan, &[], &[], true, false),
             "flush set inet vpn_gateway site_closed4\n\
@@ -796,17 +871,8 @@ mod tests {
 
     #[test]
     fn iptables_fills_the_closed_networks_the_policy_and_the_egress() {
-        let dir = TestDir::new();
         let policy = open_policy();
-        let plan = Plan::new(
-            &policy,
-            &egress(&dir),
-            &published(),
-            &sessions(),
-            None,
-            true,
-            0,
-        );
+        let plan = Plan::new(&policy, &behind(), &sessions(), None, true, &time());
         let (input, sets) = iptables_input(&plan, true);
         assert_eq!(
             input,

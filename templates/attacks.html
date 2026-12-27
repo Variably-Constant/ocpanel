@@ -1,0 +1,114 @@
+{% extends "shell.html" %}
+{% block refreshes %} data-refreshes="0"{% endblock %}
+{% block refresh_menu %}{% include "refresh_menu.html" %}{% endblock %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">Bans</h1><p class="sub">Counts failed sign-ins from networks new to the account, over all accounts of the VPN, the user portal and this panel.</p></div>
+<nav class="seg" aria-label="Bans sections">{% for item in tabs %}<a class="seg-item{% if item.current %} on{% endif %}" href="{{ item.href }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.label }}</a>{% endfor %}</nav></div>
+{% if let Some(notice) = notice %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endif %}
+<section class="card" aria-labelledby="attack-title">
+<div class="card-h"><h2 class="card-t" id="attack-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SHIELD_WARNING }}"></path></svg>Attack protection</h2><span class="act-row"><span class="pill {{ pill.0 }}">{{ pill.1 }}</span>{% if on && can_operate %}{% if lockdown.is_some() %}<form method="post" action="/bans/attacks/lockdown/end"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="End the lockdown" data-tip="End the lockdown"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LOCK_OPEN }}"></path></svg></button></form>{% endif %}<button class="btn btn-sm btn-icon" type="button" commandfor="lockdown-dialog" command="show-modal" aria-label="Lock the server down" data-tip="Lock down"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LOCK }}"></path></svg></button>{% endif %}{% if owner %}<a class="btn btn-sm btn-icon" href="/settings/attack-protection" aria-label="Attack protection settings" data-tip="Settings"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SLIDERS }}"></path></svg></a>{% endif %}</span></div>
+<div class="card-b stack">
+{% if !on %}
+<p class="empty">Off. Nothing is counted or recorded here.</p>
+{% else %}
+{% if let Some(lockdown) = lockdown %}
+<div class="callout callout-bad" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LOCK }}"></path></svg><span>Locked down since <time datetime="{{ lockdown.since.iso }}" data-local-time="">{{ lockdown.since.text }} UTC</time>, until {% if let Some(until) = lockdown.until %}<time datetime="{{ until.iso }}" data-local-time="">{{ until.text }} UTC</time>{% else %}an admin ends it{% endif %}. {{ lockdown.why }} A password signs in only from networks and browsers known to its account.</span></div>
+{% if let Some(open) = lockdown.open %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>The firewall lets everyone connect to the VPN. {{ open }}</span></div>{% endif %}
+{% endif %}
+{% if let Some((since, words)) = attack %}
+<div class="callout callout-bad" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>Under attack since <time datetime="{{ since.iso }}" data-local-time="">{{ since.text }} UTC</time>. {{ words }}.</span></div>
+{% endif %}
+{% if let Some((until, why)) = waiting %}
+<div class="callout" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::INFO }}"></path></svg><span>{{ why }} Until <time datetime="{{ until.iso }}" data-local-time="">{{ until.text }} UTC</time>, an attack only sends an alert.</span></div>
+{% endif %}
+{% if providers_missing %}
+<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>No internet providers are known: their database comes with the <a href="/bans/locations">location checks</a>.</span></div>
+{% endif %}
+<dl class="kv">
+<dt>Failed sign-ins</dt><dd><div>{{ count }}</div><svg class="meter" aria-hidden="true"><rect class="meter-track" width="100%" height="100%" rx="4"></rect><rect class="meter-fill" width="{{ share }}%" height="100%" rx="4"></rect></svg></dd>
+<dt>Most in 10 minutes</dt><dd>{% if let Some((failures, start)) = busiest %}{{ failures }}, from <time datetime="{{ start.iso }}" data-local-time="">{{ start.text }} UTC</time> on{% else %}None in the last 7 days{% endif %}</dd>
+{% for (title, text) in facts %}<dt>{{ title }}</dt><dd>{{ text }}</dd>{% endfor %}
+</dl>
+{% endif %}
+</div>
+</section>
+{% if on && can_operate %}
+<dialog class="card modal" id="lockdown-dialog" aria-labelledby="lockdown-dialog-title">
+<form method="post" action="/bans/attacks/lockdown"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="lockdown-dialog-title">Lock the server down</h2></div>
+<div class="card-b stack">
+<p class="empty">Until it ends, a password signs in only from networks and browsers known to its account. Passkeys and identity providers sign in from everywhere. Connected users stay connected.</p>
+{% if let Some(recorded) = short_record %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>The server has recorded sign-ins for {{ recorded }}. Accounts that did not sign in since then have no known network yet.</span></div>{% endif %}
+<div class="field"><label class="label" for="lockdown-minutes">For<span class="sr-only"> this many minutes</span></label><div class="input-unit"><input class="input" id="lockdown-minutes" name="minutes" inputmode="numeric" autocomplete="off" value="{{ minutes }}" required><span class="unit" aria-hidden="true">min</span></div><p class="hint">Up to 1440 minutes. 0 lasts until an admin ends it.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="lockdown-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Lock down</button></div>
+</form>
+</dialog>
+{% endif %}
+{% if on %}
+<section class="card" aria-labelledby="attack-accounts-title">
+<div class="card-h"><h2 class="card-t" id="attack-accounts-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS }}"></path></svg>Accounts</h2><span class="cell-sub">{{ summary }}</span></div>
+<div class="card-b"><form class="block-form" method="get" action="/bans/attacks" role="search">
+<div class="field"><label class="label" for="attack-q">Search</label><input class="input" id="attack-q" name="q" type="search" value="{{ q }}" placeholder="A name" autocapitalize="none" autocomplete="off" spellcheck="false"></div>
+<div class="field"><span class="label" aria-hidden="true">&nbsp;</span><button class="btn btn-icon" type="submit" aria-label="Search the accounts" data-tip="Search"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg></button></div>
+</form></div>
+{% if accounts.is_empty() %}
+<p class="card-b empty">{% if q.is_empty() %}No account signed in or was tried yet.{% else %}No account's name contains "{{ q }}".{% endif %}</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Account</th><th scope="col">Password sign-ins</th><th scope="col">Failed</th><th scope="col">Known</th><th scope="col">Last sign-in</th><th class="actions" scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>
+{% for row in accounts %}
+<tr>
+<td><div>{{ row.name }}</div><div class="cell-sub">{{ row.kind_words }}</div></td>
+<td class="wrap" data-label="Password sign-ins"><span class="pill {{ row.pill.0 }}">{{ row.pill.1 }}</span>{% if let Some(from) = row.from %}<div class="cell-sub">{{ from }}</div>{% endif %}{% if row.locked %}<div class="cell-sub">Known networks only, until {% if let Some(until) = row.until %}<time datetime="{{ until.iso }}" data-local-time="">{{ until.text }} UTC</time>{% else %}its password changes{% endif %}</div>{% endif %}</td>
+<td data-label="Failed">{{ row.failed }}</td>
+<td class="wrap" data-label="Known">{{ row.known }}</td>
+<td data-label="Last sign-in">{% if let Some(last) = row.last %}<time datetime="{{ last.iso }}" data-local-time="">{{ last.text }} UTC</time>{% else %}None recorded{% endif %}</td>
+<td class="actions"><div class="act-row">{% if row.locked && row.can_change %}<form method="post" action="/bans/attacks/lift"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ row.kind }}"><input type="hidden" name="name" value="{{ row.name }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Lift the lock of {{ row.name }}" data-tip="Lift the lock"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LOCK_OPEN }}"></path></svg></button></form>{% endif %}{% if !row.places.is_empty() || row.browsers > 0 %}<button class="btn btn-sm btn-icon" type="button" commandfor="known-dialog-{{ loop.index }}" command="show-modal" aria-label="What is known to {{ row.name }}" data-tip="Known networks"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LIST_BULLETS }}"></path></svg></button>{% endif %}</div></td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% if previous.is_some() || next.is_some() %}<nav class="card-b pager" aria-label="Pages of accounts">{% if let Some(previous) = previous %}<a class="btn btn-sm btn-icon" href="{{ previous }}" aria-label="Previous accounts" data-tip="Previous"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a>{% endif %}{% if let Some(next) = next %}<a class="btn btn-sm btn-icon" href="{{ next }}" aria-label="Next accounts" data-tip="Next"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></a>{% endif %}</nav>{% endif %}
+{% endif %}
+</section>
+{% for row in accounts %}{% if !row.places.is_empty() || row.browsers > 0 %}
+<dialog class="card modal" id="known-dialog-{{ loop.index }}" aria-labelledby="known-title-{{ loop.index }}">
+<form method="post" action="/bans/attacks/forget"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ row.kind }}"><input type="hidden" name="name" value="{{ row.name }}">
+<div class="card-h"><h2 class="card-t" id="known-title-{{ loop.index }}">Known to {{ row.name }}</h2></div>
+<div class="card-b stack">
+{% if !row.places.is_empty() %}<dl class="kv">{% for (place, at) in row.places %}<dt class="mono">{{ place }}</dt><dd><time datetime="{{ at.iso }}" data-local-time="">{{ at.text }} UTC</time></dd>{% endfor %}</dl>{% endif %}
+<p class="empty">{% if row.browsers == 0 %}No browser signed in with it.{% else if row.browsers == 1 %}1 browser signed in with it.{% else %}{{ row.browsers }} browsers signed in with it.{% endif %}{% if row.can_change %} Forget them all after a theft. The account's next sign-in is recorded again.{% endif %}</p>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="known-dialog-{{ loop.index }}" command="close">Close</button>{% if row.can_change %}<button class="btn btn-danger" type="submit">Forget all</button>{% endif %}</div>
+</form>
+</dialog>
+{% endif %}{% endfor %}
+{% if !servers.is_empty() %}
+<section class="card" aria-labelledby="attack-servers-title">
+<div class="card-h"><h2 class="card-t" id="attack-servers-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COMPUTER_TOWER }}"></path></svg>Other servers</h2><span class="cell-sub">What they tell about attacks counts here too</span></div>
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Server</th><th scope="col">State</th><th scope="col">Failed sign-ins</th><th scope="col">Blocked networks</th><th scope="col">Heard</th></tr></thead>
+<tbody>
+{% for row in servers %}
+<tr>
+<td class="wrap">{{ row.name }}{% if let Some(why) = row.problem %}<br><span class="cell-sub">{{ why }}</span>{% endif %}</td>
+<td data-label="State"><span class="pill {{ row.pill.0 }}">{{ row.pill.1 }}</span></td>
+<td data-label="Failed sign-ins">{{ row.failures }}</td>
+<td data-label="Blocked networks">{{ row.blocks }}</td>
+<td data-label="Heard">{% if let Some(at) = row.at %}<time datetime="{{ at.iso }}" data-local-time="">{{ at.text }} UTC</time>{% else %}Never{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}

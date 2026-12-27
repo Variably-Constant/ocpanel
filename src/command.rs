@@ -2,7 +2,7 @@
 //! shell, with the input written and both outputs read as they come so no
 //! pipe fills, and stopped when they run past a time limit.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 /// How long one command may take before it counts as failed.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often a running command is checked for having finished.
+/// The first pause between two checks whether a running command has
+/// finished, which doubles from check to check, and the longest.
+const FIRST_POLL: Duration = Duration::from_millis(1);
 const POLL: Duration = Duration::from_millis(20);
 
 /// What a command printed, and how it ended.
@@ -36,13 +38,43 @@ impl Ran {
 /// Runs `program` with `args`, writes `input` to its standard input and
 /// closes it, and waits for it to end, stopping it after TIMEOUT.
 pub fn run(program: &str, args: &[&str], input: &[u8]) -> Result<Ran, String> {
-    let mut child = Command::new(program)
+    run_with(program, args, input, &[])
+}
+
+/// Runs `program` as `run` does, with `variables`, names and values, added
+/// to its environment.
+pub fn run_with(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    variables: &[(&str, &str)],
+) -> Result<Ran, String> {
+    run_found(program, args, input, variables)?.ok_or_else(|| format!("{program} is not installed"))
+}
+
+/// Runs `program` as `run` does; none on a computer that does not have it.
+pub fn run_if_installed(program: &str, args: &[&str], input: &[u8]) -> Result<Option<Ran>, String> {
+    run_found(program, args, input, &[])
+}
+
+fn run_found(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    variables: &[(&str, &str)],
+) -> Result<Option<Ran>, String> {
+    let started = Command::new(program)
         .args(args)
+        .envs(variables.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{program} could not start: {error}"))?;
+        .spawn();
+    let mut child = match started {
+        Ok(child) => child,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{program} could not start: {error}")),
+    };
     let stdout = read_in_background(program, child.stdout.take(), "standard output")?;
     let stderr = read_in_background(program, child.stderr.take(), "standard error")?;
     let written = match child.stdin.take() {
@@ -53,19 +85,23 @@ pub fn run(program: &str, args: &[&str], input: &[u8]) -> Result<Ran, String> {
     };
     let status = wait(program, &mut child)?;
     written?;
-    Ok(Ran {
+    Ok(Some(Ran {
         status,
         stdout: joined(stdout)?,
         stderr: joined(stderr)?,
-    })
+    }))
 }
 
 fn wait(program: &str, child: &mut Child) -> Result<ExitStatus, String> {
     let deadline = Instant::now() + TIMEOUT;
+    let mut pause = FIRST_POLL;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(pause);
+                pause = POLL.min(pause * 2);
+            }
             Ok(None) => {
                 let outcome = match child.kill().and_then(|()| child.wait()) {
                     Ok(status) => format!("and was stopped ({status})"),
@@ -107,4 +143,25 @@ fn joined(reader: JoinHandle<Result<String, String>>) -> Result<String, String> 
     reader
         .join()
         .map_err(|panic| format!("a thread reading a command's output failed: {panic:?}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_is_not_there_is_named() {
+        let missing = "ocpanel-has-no-such-program";
+        assert!(run_if_installed(missing, &[], b"").unwrap().is_none());
+        assert_eq!(
+            run(missing, &["-n"], b"").err().unwrap(),
+            "ocpanel-has-no-such-program is not installed"
+        );
+
+        let this = std::env::current_exe().unwrap();
+        let ran = run_if_installed(this.to_str().unwrap(), &["--help"], b"")
+            .unwrap()
+            .unwrap();
+        assert!(ran.status.success());
+    }
 }

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs after ocserv's .apk is upgraded, or installed in place of its other
+# flavor. ocserv starts a process from its program file for each new client,
+# and the package has just replaced that file, so an ocserv that runs is
+# stopped and started again. An ocserv that ocpanel 1.1.0 restarted ignores
+# the stop and is ended by force, since the next one needs its ports. OpenRC
+# prints why when ocserv does not start; the package is installed either way.
+if command -v rc-service >/dev/null 2>&1 && rc-service ocserv status >/dev/null 2>&1; then
+    process=$(occtl --json show status 2>/dev/null |
+        sed -n 's/.*"Server PID": *\([0-9][0-9]*\).*/\1/p')
+    rc-service ocserv stop
+    if [ -n "$process" ] && [ -d "/proc/$process" ]; then
+        kill -KILL "$process"
+        sleep 1
+    fi
+    rc-service ocserv start
+fi
+exit 0

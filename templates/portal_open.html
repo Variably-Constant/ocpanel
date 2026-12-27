@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block body %}
+<main class="signin">
+<section class="card signin-card" aria-labelledby="open-title">
+<div class="signin-head">
+<img class="logo-lg" src="{{ page.logo }}" alt="">
+<h1 id="open-title">{{ heading }}</h1>
+</div>
+<form class="stack" method="post" action="{{ action }}" data-submit-on-load>
+<input type="hidden" name="code" value="{{ code }}">
+<button class="btn btn-primary btn-block" type="submit" aria-label="{{ label }}" data-tip="{{ label }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></button>
+</form>
+</section>
+</main>
+{% endblock %}

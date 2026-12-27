@@ -1,0 +1,5 @@
+{{- /* The old addresses of data/moved.yaml under this folder, each with the
+name of the page that it opens. */ -}}
+{{- range $name, $to := index hugo.Data.moved "tutorials" -}}
+  {{- $.AddPage (dict "path" $name "title" $name "layout" "redirect" "params" (dict "to" $to) "build" (dict "list" "never" "render" "always")) -}}
+{{- end -}}

@@ -1,0 +1,19 @@
+{% extends "portal_shell.html" %}
+{% import "portal_host_sign_in.html" as host_sign_in %}
+{% block head %}
+<link rel="stylesheet" href="{{ xterm_css.url }}" integrity="{{ xterm_css.integrity }}">
+<script src="{{ xterm.url }}" integrity="{{ xterm.integrity }}" defer></script>
+<script src="{{ fit.url }}" integrity="{{ fit.integrity }}" defer></script>
+<script src="{{ sign_in.url }}" integrity="{{ sign_in.integrity }}" defer></script>
+<script src="{{ script.url }}" integrity="{{ script.integrity }}" defer></script>
+{% endblock %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">{{ host_title }}</h1>{% if !place.is_empty() %}<p class="sub mono">{{ place }}</p>{% endif %}</div>
+{% if problem.is_none() %}{% call host_sign_in::state() %}{% endcall %}{% endif %}</div>
+{% if let Some(problem) = problem %}
+<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ problem }}</span></div>
+{% else %}
+<section class="card term-card" aria-label="Terminal"><div class="term" id="terminal" data-socket="/ssh/{{ name }}/socket"></div></section>
+{% call host_sign_in::dialogs(host_title, user, true) %}{% endcall %}
+{% endif %}
+{% endblock %}

@@ -118,6 +118,51 @@ impl ServerConfig {
         }
     }
 
+    /// Whether a password alone signs users in, with a code where ocserv asks
+    /// for one: a password method among the enable-auth ones, any of which
+    /// suffices, or among the auth ones, which are all required, without a
+    /// client certificate beside it.
+    pub fn password_sign_in(&self) -> bool {
+        let password = |method: &&str| {
+            ["plain", "pam", "radius"]
+                .iter()
+                .any(|kind| method.starts_with(kind))
+        };
+        let required = self.values("auth");
+        (required.iter().any(password) && !required.contains(&"certificate"))
+            || self.values("enable-auth").iter().any(password)
+    }
+
+    /// The port ocserv.conf gives for `option`, tcp-port or udp-port; none
+    /// without the option, and with 0, which turns the port off.
+    pub fn port(&self, option: &str) -> Result<Option<u16>, String> {
+        let Some(value) = self.last(&[option]) else {
+            return Ok(None);
+        };
+        let port: u16 = value
+            .parse()
+            .map_err(|error| format!("ocserv.conf's {option} '{value}' is not a port: {error}"))?;
+        Ok((port != 0).then_some(port))
+    }
+
+    /// The ports clients connect to, TCP and UDP together, each once.
+    pub fn ports(&self) -> Result<Vec<u16>, String> {
+        let mut ports = Vec::new();
+        for option in ["tcp-port", "udp-port"] {
+            ports.extend(self.port(option)?);
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        Ok(ports)
+    }
+
+    /// Whether clients connect through a proxy that gives ocserv their
+    /// addresses with the proxy protocol. The firewall then sees the proxy's
+    /// address alone.
+    pub fn behind_proxy(&self) -> bool {
+        self.last(&["listen-proxy-proto"]).is_some_and(is_true)
+    }
+
     /// Whether Cisco Secure Client can connect: `cisco-client-compat`, or its
     /// older form, `always-require-cert = false`, in file order.
     pub fn cisco_compatible(&self) -> bool {
@@ -135,6 +180,29 @@ impl ServerConfig {
     /// The server's certificate file, its own certificate first.
     pub fn server_cert(&self) -> Option<&Path> {
         self.last(&["server-cert"]).map(Path::new)
+    }
+
+    /// The AnyConnect profile ocserv sends Cisco clients, when it sends one.
+    pub fn user_profile(&self) -> Option<&Path> {
+        self.last(&["user-profile"]).map(Path::new)
+    }
+
+    /// The server's private key file.
+    pub fn server_key(&self) -> Option<&Path> {
+        self.last(&["server-key"]).map(Path::new)
+    }
+
+    /// The GnuTLS priority string ocserv's TLS runs with: tls-priorities,
+    /// else ocserv's own default, which leaves TLS 1.3 out for Cisco
+    /// clients.
+    pub fn tls_priorities(&self) -> String {
+        match self.last(&["tls-priorities"]) {
+            Some(priorities) => priorities.to_owned(),
+            None if self.cisco_compatible() => {
+                "NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-TLS1.3".to_owned()
+            }
+            None => "NORMAL:%SERVER_PRECEDENCE:%COMPAT".to_owned(),
+        }
     }
 
     fn number(&self, names: &[&str], default: u64) -> Result<u64, String> {
@@ -269,6 +337,20 @@ dns = 10.0.0.53
     }
 
     #[test]
+    fn tls_priorities_are_the_file_s_else_ocserv_s_default() {
+        let read = |text: &str| ServerConfig::parse(text).tls_priorities();
+        assert_eq!(
+            read("tls-priorities = \"NORMAL:%SERVER_PRECEDENCE:-VERS-ALL:+VERS-TLS1.3\"\n"),
+            "NORMAL:%SERVER_PRECEDENCE:-VERS-ALL:+VERS-TLS1.3"
+        );
+        assert_eq!(read(""), "NORMAL:%SERVER_PRECEDENCE:%COMPAT");
+        assert_eq!(
+            read("cisco-client-compat = true\n"),
+            "NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-TLS1.3"
+        );
+    }
+
+    #[test]
     fn certificate_sign_in_is_read_from_auth_and_enable_auth() {
         let read = |text: &str| ServerConfig::parse(text).certificate_sign_in();
         assert!(!read("auth = \"plain[passwd=/config/ocpasswd]\"\n"));
@@ -291,6 +373,45 @@ dns = 10.0.0.53
         assert!(!read(
             "auth = \"plain[passwd=/config/ocpasswd]\"\nacct = \"radius[config=/run/x]\"\n"
         ));
+    }
+
+    #[test]
+    fn a_password_signs_in_alone_unless_a_certificate_is_required_too() {
+        for (text, alone) in [
+            ("auth = \"plain[passwd=/config/ocpasswd]\"\n", true),
+            ("auth = \"radius[config=/etc/radcli/radcli.conf]\"\n", true),
+            ("auth = \"pam\"\nenable-auth = \"certificate\"\n", true),
+            ("auth = \"certificate\"\nenable-auth = \"pam\"\n", true),
+            (
+                "auth = \"certificate\"\nauth = \"plain[passwd=/a]\"\n",
+                false,
+            ),
+            ("auth = \"certificate\"\n", false),
+            ("auth = \"oidc[config=/config/oidc.json]\"\n", false),
+        ] {
+            assert_eq!(
+                ServerConfig::parse(text).password_sign_in(),
+                alone,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ports_are_listed_once_and_a_proxy_in_front_is_seen() {
+        let config = ServerConfig::parse("tcp-port = 443\nudp-port = 443\n");
+        assert_eq!(config.ports().unwrap(), [443]);
+        assert!(!config.behind_proxy());
+        let config = ServerConfig::parse(
+            "tcp-port = 8443\nudp-port = 443\nlisten-proxy-proto = true\ntcp-port = 4443\n",
+        );
+        assert_eq!(config.ports().unwrap(), [443, 4443]);
+        assert!(config.behind_proxy());
+        assert!(ServerConfig::parse("").ports().unwrap().is_empty());
+        let error = ServerConfig::parse("udp-port = none\n")
+            .ports()
+            .unwrap_err();
+        assert!(error.contains("udp-port 'none'"), "{error}");
     }
 
     #[test]

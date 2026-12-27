@@ -2,18 +2,23 @@
 # ocpanel on a plain host: the root helper, which starts the unprivileged
 # web process itself and starts it again whenever it exits. Its settings
 # are in /etc/ocpanel/ocpanel.env, which install.sh writes from ocserv.conf,
-# and its log goes to syslog under the tag ocpanel.
+# and its log goes to syslog under the tag ocpanel. It starts before ocserv,
+# so its firewall is loaded when the first client connects, and after the
+# services that load the host's own firewall.
 
-description="ocpanel, the web admin panel of ocserv"
+description="ocpanel, a web admin panel and user portal for an OpenConnect VPN server"
 command="/usr/bin/ocpanel"
 command_args="helper"
 supervisor="supervise-daemon"
+respawn_delay=2
+respawn_max=0
 output_logger="logger -t ocpanel -p daemon.info"
 error_logger="logger -t ocpanel -p daemon.err"
 
 depend() {
 	use net logger
-	after ocserv firewall
+	after firewall nftables iptables ip6tables ocpanel-failover ocpanel-ids
+	before ocserv
 }
 
 start_pre() {
@@ -23,5 +28,6 @@ start_pre() {
 	checkpath --directory --mode 0750 /run/ocpanel
 	checkpath --directory --mode 0700 /var/lib/ocpanel
 	"$command" restore-staged
+	"$command" host-options
 	"$command" host-firewall
 }

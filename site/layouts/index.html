@@ -1,0 +1,171 @@
+{{ define "main" }}
+{{- $check := partial "icon.html" (dict "name" "check-circle") -}}
+{{- $arrow := partial "icon.html" (dict "name" "arrow-right") -}}
+<section class="hero" aria-labelledby="hero-title">
+<div class="wrap">
+<h1 id="hero-title">{{ strings.TrimSuffix "." site.Params.description }}</h1>
+<p class="lede">You manage the VPN users, the firewall, the certificates and the backups in the browser. Your users get a website of their own, on which they set up their devices and open internal apps without a VPN client.</p>
+<div class="actions">
+<a class="btn btn-primary" href="/install/" preload="mouseover">{{ partial "icon.html" (dict "name" "download-simple") }}Install</a>
+{{- with site.Params.demo }}
+<a class="btn" href="/demo/" preload="mouseover">{{ partial "icon.html" (dict "name" "play-circle") }}Try the demo</a>
+{{- end }}
+<a class="btn" href="{{ site.Params.docs }}">{{ partial "icon.html" (dict "name" "book-open-text") }}Read the docs</a>
+</div>
+<ul class="proof">
+<li>{{ $check }}Free and open source</li>
+<li>{{ $check }}Linux packages and Docker image</li>
+<li>{{ $check }}Signed packages</li>
+<li>{{ $check }}Post-quantum keys</li>
+</ul>
+</div>
+<div class="wrap hero-shot">
+<figure class="shot">{{ partial "screenshot.html" (dict "name" "dashboard" "alt" "The dashboard of the admin panel with the state of the VPN server, the connected sessions, the traffic of the last day, and the menu with all pages" "eager" true) }}</figure>
+</div>
+</section>
+
+<section class="section" id="features" aria-labelledby="features-title">
+<div class="wrap">
+<div class="section-head">
+<p class="eyebrow">Features</p>
+<h2 id="features-title">What you can do with ocpanel</h2>
+<p>ocpanel adds an admin panel and a user portal to the VPN server ocserv. Your users connect with OpenConnect, Cisco Secure Client and other VPN clients of this kind.</p>
+</div>
+<ul class="features">
+{{- range hugo.Data.features }}
+<li class="feature rise"><span class="feature-icon">{{ partial "icon.html" (dict "name" .icon "weight" "duotone") }}</span><h3><a href="/features/{{ .page }}" preload="mouseover">{{ replace .title "Post-quantum" `<span class="nowrap">Post-quantum</span>` | safeHTML }}</a></h3><p>{{ .line }}</p></li>
+{{- end }}
+</ul>
+<p class="more"><a href="/features/" preload="mouseover">All features, explained on eight <span class="nowrap">pages{{ $arrow }}</span></a></p>
+</div>
+</section>
+
+<section class="section section-alt" id="panel-and-portal" aria-labelledby="pp-title">
+<div class="wrap">
+<div class="section-head">
+<p class="eyebrow">Two websites</p>
+<h2 id="pp-title">A panel for admins, a portal for VPN users</h2>
+<p>ocpanel adds two websites to your VPN server. You use the panel to manage the server. Your users use the portal to help themselves.</p>
+</div>
+<div class="split">
+<div class="copy">
+<h3>The admin panel</h3>
+<p>In the panel, you manage the whole VPN server:</p>
+<ul class="checks">
+<li>{{ $check }}<span>Add users and groups, and decide which networks they can use.</span></li>
+<li>{{ $check }}<span>See who is connected and how much data each user has used.</span></li>
+<li>{{ $check }}<span>Change the settings of the server without editing its configuration files.</span></li>
+<li>{{ $check }}<span>Give other admins a role that decides what they can change.</span></li>
+</ul>
+<p><a href="/features/users-and-groups/" preload="mouseover">How you manage users and <span class="nowrap">groups{{ $arrow }}</span></a></p>
+</div>
+<figure class="shot rise">{{ partial "screenshot.html" (dict "name" "users" "box" (slice 57 692 1721 1778) "alt" "The list of VPN users in the admin panel: for each user the status, the data used, the authenticator key and the number of connections" "sizes" "(min-width: 76rem) 41rem, (min-width: 60rem) 55vw, calc(100vw - 32px)") }}</figure>
+</div>
+<div class="split split-flip">
+<div class="copy">
+<h3>The user portal</h3>
+<p>Your users sign in with their VPN password, a passkey or their company account. In the portal, they can do these things without your help:</p>
+<ul class="checks">
+<li>{{ $check }}<span>Open internal websites, terminals, desktops and files in the browser, without a VPN client.</span></li>
+<li>{{ $check }}<span>See how to connect a new device to the VPN.</span></li>
+<li>{{ $check }}<span>Change their password, and set up an authenticator app or a passkey.</span></li>
+<li>{{ $check }}<span>See their VPN connections, and end them.</span></li>
+</ul>
+<p><a href="/features/portal-and-apps/" preload="mouseover">What your users can open in the <span class="nowrap">portal{{ $arrow }}</span></a></p>
+</div>
+<figure class="shot rise">{{ partial "screenshot.html" (dict "name" "home-portal" "height" 1264 "alt" "The Apps tab of the user portal with five web apps and three terminals that a user can open" "sizes" "(min-width: 76rem) 41rem, (min-width: 60rem) 55vw, calc(100vw - 32px)") }}</figure>
+</div>
+</div>
+</section>
+
+<section class="section" id="protection" aria-labelledby="protection-title">
+<div class="wrap">
+<div class="split">
+<div class="copy">
+<p class="eyebrow">Protection</p>
+<h2 id="protection-title">Protection against stolen and guessed passwords</h2>
+<p>The port of a VPN server is open to the internet, so strangers find it and try passwords. ocpanel protects the accounts of your users in several ways:</p>
+<ul class="checks">
+<li>{{ $check }}<span>If one address tries too many passwords, the server bans this address.</span></li>
+<li>{{ $check }}<span>If an attack comes from many addresses, passwords work only from networks and browsers that your users have used before.</span></li>
+<li>{{ $check }}<span>If someone uses a stolen password in another country, the server can refuse the sign-in.</span></li>
+<li>{{ $check }}<span>If you turn on a second factor, nobody can connect with a password alone.</span></li>
+</ul>
+<p><a href="/features/protection/" preload="mouseover">All <span class="nowrap">protections{{ $arrow }}</span></a></p>
+<p><a href="/security/" preload="mouseover">How ocpanel itself is protected and <span class="nowrap">tested{{ $arrow }}</span></a></p>
+</div>
+<figure class="shot rise">{{ partial "screenshot.html" (dict "name" "attack-protection" "height" 1420 "alt" "The Attack protection tab during a lockdown, with its end, the failed sign-ins of the last 10 minutes and the locked accounts" "sizes" "(min-width: 76rem) 41rem, (min-width: 60rem) 55vw, calc(100vw - 32px)") }}</figure>
+</div>
+</div>
+</section>
+
+<section class="section section-alt" id="post-quantum" aria-labelledby="pq-title">
+<div class="wrap">
+<div class="split split-even">
+<div class="copy">
+<p class="eyebrow">Post-quantum keys</p>
+<h2 id="pq-title">Find out which keys a quantum computer could break</h2>
+<p>A large quantum computer could break the keys that most servers use today. The page Keys and certificates gives each key of your server one of three ratings. For each key that you should replace, the page shows you the next step.</p>
+<p>The Docker image and the ocserv from the ocpanel packages for Debian 13 and Alpine support the new post-quantum keys.</p>
+<p><a href="{{ site.Params.docs }}docs/protection/move-to-post-quantum-keys/">Move to post-quantum <span class="nowrap">keys{{ $arrow }}</span></a></p>
+</div>
+<div class="copy">
+<ul class="standings">
+<li><span class="pill pill-ok">{{ partial "icon.html" (dict "name" "check-circle") }}Post-quantum</span><span>These are made so that a quantum computer cannot break them: ML-DSA keys, and a key exchange with ML-KEM.</span></li>
+<li><span class="pill pill-info">{{ partial "icon.html" (dict "name" "info") }}Interim</span><span>These are the strongest of the older kinds: P-384, P-521, and RSA keys and Diffie-Hellman groups with at least 3072 bits.</span></li>
+<li><span class="pill pill-warn">{{ partial "icon.html" (dict "name" "warning") }}Advisory</span><span>You should replace these: P-256, X25519, X448, EdDSA, RSA keys with less than 3072 bits, signatures with SHA-1 or MD5, and all kinds that ocpanel does not recognize.</span></li>
+</ul>
+</div>
+</div>
+<figure class="shot rise wide-shot">{{ partial "screenshot.html" (dict "name" "certificates-server" "alt" "The Keys and certificates page with the key of the server, its signature and their ratings") }}</figure>
+</div>
+</section>
+
+<section class="section" id="install" aria-labelledby="install-title">
+<div class="wrap">
+<div class="section-head">
+<p class="eyebrow">Install</p>
+<h2 id="install-title">Install ocpanel on your server</h2>
+<p>You need a Linux computer on which ocserv already works. If you use Docker, you do not need to install ocserv, because the Docker image contains it.</p>
+</div>
+<ul class="systems" aria-label="Systems">
+{{- range $i, $s := hugo.Data.install }}
+<li><a href="/install/#install-{{ $s.id }}" hx-get="/install/" hx-select="#install-{{ $s.id }}" hx-target="#install-panel" hx-swap="innerHTML" preload="mouseover"{{ if eq $i 0 }} aria-current="true"{{ end }}>{{ $s.name }}</a></li>
+{{- end }}
+</ul>
+<div id="install-panel">{{ partial "install-system.html" (index hugo.Data.install 0) }}</div>
+<p class="more"><a href="/install/" preload="mouseover">What the setup does, and how you sign in for the first <span class="nowrap">time{{ $arrow }}</span></a></p>
+</div>
+</section>
+
+<section class="section section-alt" id="trust" aria-labelledby="trust-title">
+<div class="wrap">
+<div class="section-head">
+<p class="eyebrow">Open source</p>
+<h2 id="trust-title">Everyone can read and check the source code</h2>
+</div>
+<ul class="facts">
+<li><h3>{{ partial "icon.html" (dict "name" "scales") }}Free software</h3><p>ocpanel has the license GPL-3.0. You find the source code on <a href="{{ site.Params.repository }}">GitHub</a>.</p></li>
+<li><h3>{{ partial "icon.html" (dict "name" "seal-check") }}Signed packages</h3><p>Your system checks the signature of each package before it installs ocpanel.</p></li>
+<li><h3>{{ partial "icon.html" (dict "name" "shield-check") }}Checked libraries</h3><p>Each change is checked against a public list of security problems in libraries. New versions of a library must be at least 14 days old, unless they fix a security problem.</p></li>
+<li><h3>{{ partial "icon.html" (dict "name" "code") }}No data sent to us</h3><p>You need no account with us. ocpanel does not send usage statistics.</p></li>
+</ul>
+<p class="more"><a href="/security/" preload="mouseover">More about <span class="nowrap">security{{ $arrow }}</span></a></p>
+</div>
+</section>
+
+<section class="closing" aria-labelledby="closing-title">
+<div class="wrap">
+<h2 id="closing-title">Start with your own server</h2>
+<p>Add the package repository, install the package, and run one command. The docs explain every page of the panel.</p>
+<div class="actions">
+<a class="btn btn-primary" href="/install/" preload="mouseover">{{ partial "icon.html" (dict "name" "download-simple") }}Install</a>
+{{- with site.Params.demo }}
+<a class="btn" href="/demo/" preload="mouseover">{{ partial "icon.html" (dict "name" "play-circle") }}Try the demo</a>
+{{- end }}
+<a class="btn" href="{{ site.Params.docs }}">{{ partial "icon.html" (dict "name" "book-open-text") }}Read the docs</a>
+<a class="btn" href="{{ site.Params.repository }}">{{ partial "icon.html" (dict "name" "github-logo") }}GitHub</a>
+</div>
+</div>
+</section>
+{{ end }}

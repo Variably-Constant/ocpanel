@@ -1,8 +1,10 @@
 # Checks every push to main and every pull request: the workflows with
-# actionlint; the scripts that build, sign and install the packages with
-# shellcheck; the crate's formatting, clippy, tests and cargo-deny in the
-# Rust image the docker-openconnect image builds the panel with; and that
-# every newly locked crates.io release is at least 14 days old.
+# actionlint; every shell script with shellcheck, and the session hook with
+# its test; the crate's formatting, clippy, tests and cargo-deny, and the
+# RemoteApp client's formatting, clippy and cargo-deny, in the Rust image the
+# docker-openconnect image builds the panel with; that every newly locked
+# crates.io release of the crate and the client is at least 14 days old; and
+# the release's own binaries and packages for x86_64, aarch64 and armv7.
 name: CI
 
 on:
@@ -27,38 +29,129 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The previous commit's Cargo.lock is the base for the crate age check.
+          # The previous commit's lock files are the base for the crate age check.
           fetch-depth: 2
       - name: actionlint
         run: |
           docker run --rm -v "$PWD:/repo:ro" -w /repo \
             rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
-      # abuild and openrc-run read the variables the recipe and the service
-      # assign, abuild assigns the ones the recipe reads, and its ash has local.
+      # Finds the scripts by their name or first line, and the OpenRC services
+      # by their first line. The files that need exceptions of their own are
+      # named below.
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -s sh ocserv/build.sh ocserv/plan.sh ocserv/latest-version.sh packaging/apk-index.sh \
-            packaging/build-packages.sh packaging/build-repositories.sh packaging/package-postinstall.sh \
-            packaging/package-preremove.sh packaging/package-postremove.sh
+          scripts=() services=()
+          while IFS= read -r file; do
+            case "$file $(head -n 1 "$file" | tr -d '\0')" in
+              *' #!'*/openrc-run) services+=("$file") ;;
+              *' #!'*sh | *.sh\ *) scripts+=("$file") ;;
+            esac
+          done < <(git ls-files ':!ocserv/debian/ocserv.init' ':!packaging/*-smoke.sh' ':!packaging/*-test.sh')
+          printf '%s\n' "${scripts[@]}" "${services[@]}"
+          shellcheck -s sh "${scripts[@]}"
+          # openrc-run reads the variables a service assigns, and a service
+          # reads its env file from the host.
+          shellcheck -s sh -e SC1091,SC2034 "${services[@]}"
+          # The tests have scripts in single quotes, and call their helpers
+          # through trap and check.
+          shellcheck -s sh -e SC2016,SC2317,SC2329 packaging/*-smoke.sh packaging/*-test.sh
+          # Debian's init script reads its functions from the host, and has
+          # the daemon's arguments in one variable.
+          shellcheck -s sh -e SC1091,SC2086 ocserv/debian/ocserv.init
+          # abuild reads the variables the recipe assigns and assigns the ones
+          # it reads, and its ash has local.
           shellcheck -s sh -e SC2034,SC2154,SC3043 ocserv/APKBUILD
-          shellcheck -s sh -e SC2034 ocserv/ocserv.initd
+      - name: Test of the session hook
+        run: sh packaging/session-hook-test.sh
+      # build.rs patches the RemoteApp client's crates with GNU patch and
+      # builds the client for wasm32, so the step installs both. The client is
+      # a workspace of its own: its checks run in a copy of its folder, where
+      # patches/apply.sh writes the patched crates. The session hook's test
+      # runs again here, with BusyBox's sh.
       - name: Format, clippy, tests and cargo-deny
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target \
             rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 \
             sh -euc '
-              apk add --no-cache cargo-deny
+              apk add --no-cache cargo-deny patch
               rustup component add clippy rustfmt
+              rustup target add wasm32-unknown-unknown
+              sh packaging/session-hook-test.sh
               cargo fmt --check
               cargo clippy -p ocpanel --no-deps --locked --all-targets -- -D warnings
               cargo test -p ocpanel --locked
-              cargo deny --locked check'
+              cargo deny --locked check
+              cp -r remoteapp /tmp/remoteapp
+              cp deny.toml /tmp/remoteapp/
+              cd /tmp/remoteapp
+              sh patches/apply.sh
+              cargo fmt --check
+              cargo clippy -p ocpanel-remoteapp --no-deps --locked --target wasm32-unknown-unknown -- -D warnings
+              cargo deny --locked --target wasm32-unknown-unknown check'
       - name: Locked crates are at least 14 days old
         run: |
-          if git cat-file -e HEAD^:Cargo.lock 2>/dev/null; then
-            git show HEAD^:Cargo.lock >"$RUNNER_TEMP/base-Cargo.lock"
-            python3 scripts/check-crate-age.py Cargo.lock "$RUNNER_TEMP/base-Cargo.lock"
-          else
-            python3 scripts/check-crate-age.py Cargo.lock
-          fi
+          for lock in Cargo.lock remoteapp/Cargo.lock; do
+            echo "$lock"
+            base=()
+            if git cat-file -e "HEAD^:$lock" 2>/dev/null; then
+              git show "HEAD^:$lock" >"$RUNNER_TEMP/base-Cargo.lock"
+              base=("$RUNNER_TEMP/base-Cargo.lock")
+            fi
+            python3 scripts/check-crate-age.py "$lock" "${base[@]}"
+          done
+
+  # The release's own build for each architecture: the binary with
+  # packaging/build-binary.sh and its .deb, .rpm and .apk with
+  # packaging/build-packages.sh, signed with keys made for the run.
+  release-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+          - arch: armv7
+            target: armv7-unknown-linux-musleabihf
+    runs-on: ubuntu-24.04
+    env:
+      NFPM_VERSION: 2.49.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the static binary for ${{ matrix.arch }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: sh packaging/build-binary.sh "$TARGET" out docker
+      # The archive is checked against the release's checksums before use.
+      - name: Install nfpm
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION
+          tarball=nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz
+          curl -fsSL -o "$tarball" "$base/$tarball"
+          curl -fsSL -o checksums.txt "$base/checksums.txt"
+          grep " $tarball\$" checksums.txt | sha256sum --check --strict
+          mkdir -p bin
+          tar -xzf "$tarball" -C bin nfpm
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: Package it with keys made for this run
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          keys=$RUNNER_TEMP/keys
+          mkdir -p "$keys"
+          openssl genrsa -out "$keys/packages.ocpanel.app.rsa" 2048 2>/dev/null
+          openssl rsa -in "$keys/packages.ocpanel.app.rsa" -pubout \
+            -out "$keys/packages.ocpanel.app.rsa.pub" 2>/dev/null
+          export GNUPGHOME=$RUNNER_TEMP/gnupg
+          mkdir -m 0700 "$GNUPGHOME"
+          gpg --batch --quiet --passphrase '' --quick-gen-key 'ocpanel CI <ci@example.invalid>' rsa3072 sign never
+          gpg --batch --quiet --armor --export-secret-keys >"$keys/openpgp.asc"
+          export APK_SIGNING_KEY_FILE=$keys/packages.ocpanel.app.rsa
+          export OPENPGP_SIGNING_KEY_FILE=$keys/openpgp.asc
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          mkdir -p packages
+          sh packaging/build-packages.sh "$version" "$ARCH" out/ocpanel packages
+          ls -l packages

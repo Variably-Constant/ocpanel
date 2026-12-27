@@ -1,0 +1,31 @@
+{% macro state() %}<div class="act-row"><span class="pill pill-mute" id="host-state" role="status">Not connected</span><button class="btn btn-primary" type="button" id="host-connect" commandfor="host-connect-dialog" command="show-modal"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUGS }}"></path></svg>Connect</button></div>{% endmacro %}
+{% macro dialogs(host_title, user, key_files) %}
+<dialog class="card modal" id="host-connect-dialog" data-open-on-load aria-labelledby="host-connect-title">
+<form id="host-connect-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="host-connect-title">Sign in to {{ host_title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="host-user">User name</label><input class="input" id="host-user" name="user" value="{{ user }}" autocomplete="username" autocapitalize="none" spellcheck="false" required>{% if !key_files %}<p class="hint">A domain account as <span class="mono">DOMAIN\name</span>.</p>{% endif %}</div>
+{% if key_files %}<fieldset class="choices"><legend class="label">Sign in with</legend>
+<label class="choice"><input type="radio" name="method" value="password" checked><span><span class="choice-t">Password</span></span></label>
+<label class="choice"><input type="radio" name="method" value="key"><span><span class="choice-t">Key file</span><span class="hint">Used for this session only.</span></span></label>
+</fieldset>{% endif %}
+<div class="field" data-method="password"><label class="label" for="host-password">Password</label><input class="input" id="host-password" name="password" type="password" autocomplete="current-password"></div>
+{% if key_files %}<div class="field" data-method="key" hidden><label class="label" for="host-key-file">Key file</label><input class="input" id="host-key-file" name="key" type="file"></div>
+<div class="field" data-method="key" hidden><label class="label" for="host-passphrase">Passphrase</label><input class="input" id="host-passphrase" name="passphrase" type="password" autocomplete="off"><p class="hint">Empty for a key without one.</p></div>{% endif %}
+<p class="callout callout-warn field-span" id="host-connect-problem" role="alert" hidden></p>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="host-connect-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Connect</button></div>
+</form></dialog>
+{% if key_files %}<dialog class="card modal" id="host-key-dialog" aria-labelledby="host-key-title">
+<form id="host-key-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="host-key-title">Host key of {{ host_title }}</h2></div>
+<div class="card-b stack"><dl class="kv"><dt>Status</dt><dd><span class="pill" id="host-key-state"></span></dd><dt>Type</dt><dd class="mono" id="host-key-algorithm"></dd><dt>Fingerprint</dt><dd class="mono wrap-any" id="host-key-fingerprint"></dd></dl><p class="hint" id="host-key-hint"></p></div>
+<div class="card-f"><button class="btn" type="button" id="host-key-decline">Decline</button><button class="btn btn-primary" type="submit">Accept</button></div>
+</form></dialog>
+<dialog class="card modal" id="host-prompts-dialog" aria-labelledby="host-prompts-title">
+<form id="host-prompts-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="host-prompts-title">{{ host_title }} asks</h2></div>
+<div class="card-b form-grid"><p class="hint" id="host-prompts-instructions" hidden></p><div class="stack" id="host-prompts"></div></div>
+<div class="card-f"><button class="btn" type="button" id="host-prompts-cancel">Cancel</button><button class="btn btn-primary" type="submit">Send</button></div>
+</form></dialog>{% endif %}
+{% endmacro %}

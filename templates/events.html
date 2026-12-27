@@ -1,26 +1,27 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Live events</h1><p class="sub">VPN activity, location checks and intrusion alerts, kept for {{ kept }}.</p></div>
+<div class="page-h"><div><h1 class="h1">Live events</h1><p class="sub">VPN activity, location checks, device checks and intrusion alerts, kept for {{ kept }}.</p></div>
 <nav class="seg" aria-label="Which events to show">{% for item in filters %}<a class="seg-item{% if item.current %} on{% endif %}" href="{{ item.href }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.label }}</a>{% endfor %}</nav></div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
 <section class="card" aria-labelledby="events-title">
-<div class="card-h"><h2 class="card-t" id="events-title">Newest first</h2><div class="card-h-end">{% if let Some(switch) = muted_switch %}<a class="btn btn-sm btn-icon" href="{{ switch.href }}" aria-label="{{ switch.label }}" data-tip="{{ switch.label }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ switch.icon }}"></path></svg></a>{% endif %}<span class="pill pill-ok" data-events-live-pill hidden><span class="live-dot" aria-hidden="true"></span>Live</span></div></div>
-<ol class="ev-list" data-events data-after="{{ last }}" data-filter="{{ filter }}" data-can-mute="{{ can_mute }}" data-show-muted="{{ show_muted }}" data-mute-icon="{{ crate::icons::BELL_SLASH }}">
+<div class="card-h"><h2 class="card-t" id="events-title">{% if let Some(user) = user %}Events of {{ user }}, newest first{% else %}Newest first{% endif %}</h2><div class="card-h-end">{% if user.is_some() %}<a class="btn btn-sm btn-icon" href="{{ everyone }}" aria-label="Show every user" data-tip="Show every user"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS }}"></path></svg></a>{% endif %}{% if let Some(switch) = muted_switch %}<a class="btn btn-sm btn-icon" href="{{ switch.href }}" aria-label="{{ switch.label }}" data-tip="{{ switch.label }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ switch.icon }}"></path></svg></a>{% endif %}<span class="pill pill-ok" data-events-live-pill hidden><span class="live-dot" aria-hidden="true"></span>Live</span></div></div>
+<ol class="ev-list"{% if let Some(live) = live %} data-events="{{ live.poll }}" data-after="{{ live.after }}" data-most="{{ live.most }}"{% if can_mute %} data-mute-icon="{{ crate::icons::BELL_SLASH }}"{% endif %}{% endif %}>
 {% for row in rows %}{% include "event_row.html" %}
 {% endfor %}</ol>
-<p class="card-b empty" data-events-empty{% if !rows.is_empty() %} hidden{% endif %}>No events yet.</p>
+<p class="card-b empty"{% if live.is_some() %} data-events-empty{% endif %}{% if !rows.is_empty() %} hidden{% endif %}>{% if newest.is_some() %}No older events.{% else %}No events yet.{% endif %}</p>
 {% if let Some(note) = countries_note %}<p class="card-b hint">{{ note }}</p>{% endif %}
 </section>
+<nav class="pager" aria-label="Live events pages"{% if live.is_some() %} data-events-pager{% endif %}{% if newest.is_none() && older.is_none() %} hidden{% endif %}>{% if let Some(newest) = newest %}<a class="btn btn-sm btn-icon" href="{{ newest }}" aria-label="Newest events" data-tip="Newest events"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_DOUBLE_LEFT }}"></path></svg></a>{% endif %}{% if older.is_some() || live.is_some() %}<a class="btn btn-sm btn-icon" href="{% if let Some(older) = older %}{{ older }}{% else %}/events{% endif %}"{% if let Some(live) = live %} data-events-older="{{ live.older }}"{% endif %} aria-label="Older events" data-tip="Older events"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></a>{% endif %}</nav>
 {% include "country_credit.html" %}
 <p class="sr-only" aria-live="polite" data-events-announce></p>
 {% if can_mute %}<dialog class="card modal" id="mute-dialog" aria-labelledby="mute-title">
-<form method="post" action="/events/mute"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="sid" value="" data-mute-sid-input><input type="hidden" name="kind" value="{{ filter }}">
+<form method="post" action="/events/mute"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="sid" value="" data-mute-sid-input><input type="hidden" name="kind" value="{{ kind }}">{% if let Some(user) = user %}<input type="hidden" name="user" value="{{ user }}">{% endif %}
 <div class="card-h"><h2 class="card-t" id="mute-title" data-mute-title>Mute a signature</h2></div>
 <div class="card-b stack"><p class="empty" data-mute-signature-text></p><p class="hint">Its alerts stay off the alert channels and hide here. Unmute it on Settings, Intrusion detection.</p></div>
 <div class="card-f"><button class="btn" type="button" commandfor="mute-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Mute</button></div>
 </form>
 </dialog>{% endif %}
-<p class="hint">Failed sign-ins and bans come from the VPN server's log. They need LOG_LEVEL 2 or higher, the default. A failed sign-in shows once the VPN server refuses it, after three wrong passwords or one wrong code. Times are in your browser's time zone.</p>
+<p class="hint">Failed sign-ins and bans come from the VPN server's log. They need LOG_LEVEL 2 or higher, the default. A failed sign-in shows once the VPN server refuses it, after three wrong passwords or one wrong code. When a VPN user sets off many alerts or firewall matches, one row counts them. Times are in your browser's time zone.</p>
 {% endblock %}

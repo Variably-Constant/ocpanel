@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block body %}
+<main class="signin">
+<section class="card signin-card" aria-labelledby="confirm-title">
+<div class="signin-head">
+<img class="logo-lg" src="{{ page.logo }}" alt="">
+<h1 id="confirm-title">{{ heading }}</h1>
+<p>Signed in as {{ user }}</p>
+</div>
+{% if let Some(error) = error %}
+<div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ error }}</span></div>
+{% endif %}
+{% if let Some(lacking) = lacking %}
+<p class="signin-ask">{{ lacking.text }}</p>
+{% if lacking.account %}<a class="btn btn-primary btn-block" href="/account"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USER_GEAR }}"></path></svg>Go to your account</a>{% endif %}
+{% else %}
+<p class="signin-ask">{{ asks.ask }}</p>
+{% if passkey %}
+<div class="callout callout-bad" role="alert" data-passkey-error hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span></span></div>
+<button class="btn btn-primary btn-block" type="button" data-passkey-sign-in data-start="/confirm/passkey/start" data-finish="/confirm/passkey" data-csrf="{{ csrf }}" data-to="{{ to }}" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FINGERPRINT }}"></path></svg>Use a passkey</button>
+<noscript><p class="hint">Passkeys need JavaScript. It is turned off in this browser.</p></noscript>
+{% endif %}
+{% if code %}
+{% if passkey %}<p class="or-line"><span>or</span></p>{% endif %}
+<form class="stack" method="post" action="/confirm">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="to" value="{{ to }}">
+<div class="field"><label class="label" for="code">Code from your authenticator app</label><input class="input mono" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required></div>
+<button class="btn {% if !passkey %}btn-primary {% endif %}btn-block" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SHIELD_CHECK }}"></path></svg>Verify</button>
+</form>
+{% endif %}
+<p class="signin-foot">{{ asks.lasts }}</p>
+<p class="signin-foot">Lost your passkey or authenticator app? An admin can reset it.</p>
+{% endif %}
+<p class="signin-foot"><a href="{{ asks.back }}">{{ asks.back_text }}</a></p>
+</section>
+</main>
+{% endblock %}

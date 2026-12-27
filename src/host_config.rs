@@ -8,10 +8,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::console::log_warn;
+use crate::devicecheck;
+use crate::guard;
 use crate::server_settings::{self, Apply, Renderer, SPECS, Source, StateLine};
 use crate::serverconf::ServerConfig;
+use crate::session_copies;
 
-/// How a setting reaches a host's ocserv.conf.
+pub mod fips;
+
+/// How a setting gets into a host's ocserv.conf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
     /// One line with the value as stored.
@@ -30,16 +36,23 @@ enum Way {
     /// cisco-client-compat and dtls-legacy, with match-tls-dtls-ciphers
     /// set to true while they are false.
     Cisco,
+    /// The directories of saved sessions, which [`SessionDirs`] writes.
+    Sessions,
+    /// The option of packet bursts, which [`with_bursts`] writes.
+    Bursts,
+    /// The lines of FIPS mode, which [`fips::with_lines`] writes.
+    Fips,
     /// An option the admin's own lines set, such as authentication, which
     /// the panel leaves to ocserv.conf.
     Kept,
-    /// A feature a plain host does not have.
-    Missing,
-    /// A setting of the panel's own, which ocserv.conf does not hold.
+    /// Rules of ocpanel's own firewall, which [`crate::host_nat`] keeps, off
+    /// while nothing is stored.
+    Firewall,
+    /// A setting of the panel's own, which ocserv.conf does not contain.
     Panel,
 }
 
-/// Each setting's way into ocserv.conf, and when a change reaches ocserv.
+/// Each setting's way into ocserv.conf, and when a change applies to ocserv.
 const WAYS: &[(&str, Apply, Way)] = &[
     ("DNS_SERVERS", Apply::Reload, Way::Each("dns")),
     ("SPLIT_DNS_DOMAINS", Apply::Reload, Way::Each("split-dns")),
@@ -93,6 +106,8 @@ const WAYS: &[(&str, Apply, Way)] = &[
         Apply::Reload,
         Way::Plain("cookie-timeout"),
     ),
+    ("SAVE_SESSIONS", Apply::Reload, Way::Sessions),
+    ("PACKET_BURSTS", Apply::Reload, Way::Bursts),
     (
         "DYNAMIC_DNS",
         Apply::Reload,
@@ -147,9 +162,12 @@ const WAYS: &[(&str, Apply, Way)] = &[
         Apply::Start,
         Way::Plain("restrict-user-to-routes"),
     ),
-    ("NAT", Apply::Start, Way::Missing),
+    (crate::host_nat::SETTING, Apply::Reload, Way::Firewall),
     ("CISCO_COMPAT", Apply::Start, Way::Cisco),
+    (fips::SETTING, Apply::Start, Way::Fips),
     ("LOG_LEVEL", Apply::Start, Way::Plain("log-level")),
+    (crate::domains::MINUTES, Apply::Reload, Way::Panel),
+    (crate::domains::ADDRESSES, Apply::Reload, Way::Panel),
     ("RADIUS_SERVER", Apply::Start, Way::Kept),
     ("RADIUS_SECRET", Apply::Start, Way::Kept),
     ("RADIUS_SIGN_IN", Apply::Start, Way::Kept),
@@ -165,13 +183,37 @@ const WAYS: &[(&str, Apply, Way)] = &[
     ("OIDC_GROUPS_CLAIM", Apply::Start, Way::Kept),
     ("OIDC_CA_FILE", Apply::Start, Way::Kept),
     ("OIDC_UNREACHABLE", Apply::Start, Way::Kept),
+    (devicecheck::CLOUD, Apply::Reload, Way::Panel),
+    (devicecheck::TENANT, Apply::Reload, Way::Panel),
+    (devicecheck::CLIENT_ID, Apply::Reload, Way::Panel),
+    (devicecheck::CLIENT_SECRET, Apply::Reload, Way::Panel),
+    (devicecheck::MINUTES, Apply::Reload, Way::Panel),
+    ("DDNS_PROVIDER", Apply::Reload, Way::Panel),
+    ("DDNS_NAME", Apply::Reload, Way::Panel),
+    ("DDNS_TOKEN", Apply::Reload, Way::Panel),
+    ("DDNS_ZONE_ID", Apply::Reload, Way::Panel),
     ("METRICS_PORT", Apply::Reload, Way::Panel),
     ("METRICS_NETWORKS", Apply::Reload, Way::Panel),
     ("METRICS_PER_USER", Apply::Reload, Way::Panel),
-    ("IDS_ENABLED", Apply::Start, Way::Missing),
-    ("IDS_ALERT_PRIORITY", Apply::Reload, Way::Missing),
-    ("IDS_SKIP_FAMILIES", Apply::Reload, Way::Missing),
-    ("IDS_GROUP_MINUTES", Apply::Reload, Way::Missing),
+    ("IDS_ENABLED", Apply::Reload, Way::Panel),
+    ("IDS_ALERT_PRIORITY", Apply::Reload, Way::Panel),
+    ("IDS_SKIP_FAMILIES", Apply::Reload, Way::Panel),
+    ("IDS_GROUP_MINUTES", Apply::Reload, Way::Panel),
+    ("IDS_ACTIONS", Apply::Reload, Way::Panel),
+    ("IDS_UNCHECKED", Apply::Reload, Way::Panel),
+    ("IDS_UNCHECKED_SERVER", Apply::Reload, Way::Panel),
+    (guard::ACTION, Apply::Reload, Way::Panel),
+    (guard::FAILURES, Apply::Reload, Way::Panel),
+    (guard::MINUTES, Apply::Reload, Way::Panel),
+    (guard::RECORDING_DAYS, Apply::Reload, Way::Panel),
+    (guard::KNOWN, Apply::Reload, Way::Panel),
+    (guard::KNOWN_DAYS, Apply::Reload, Way::Panel),
+    (guard::ACCOUNT_FAILURES, Apply::Reload, Way::Panel),
+    (guard::GUESSED, Apply::Reload, Way::Panel),
+    (guard::DOUBLE, Apply::Reload, Way::Panel),
+    (guard::LOCK_HOURS, Apply::Reload, Way::Panel),
+    (guard::BLOCK_DAYS, Apply::Reload, Way::Panel),
+    (guard::SIGNALS, Apply::Reload, Way::Panel),
     ("BACKUP_MAX_MB", Apply::Reload, Way::Panel),
     ("BACKUP_UNPACKED_MAX_MB", Apply::Reload, Way::Panel),
     ("BACKUP_PASSPHRASE_MIN_LENGTH", Apply::Reload, Way::Panel),
@@ -180,7 +222,17 @@ const WAYS: &[(&str, Apply, Way)] = &[
     ("QUOTA_COUNTS", Apply::Reload, Way::Panel),
     ("QUOTA_WARN_PERCENT", Apply::Reload, Way::Panel),
     ("ONBOARDING_LINK_HOURS", Apply::Reload, Way::Panel),
+    ("GOOGLE_PULL_MINUTES", Apply::Reload, Way::Panel),
     ("ONBOARDING_EMAIL_KIT", Apply::Reload, Way::Panel),
+    ("PORTAL_CONNECTIONS_KEEP_ALIVE", Apply::Reload, Way::Panel),
+    ("OIDC_KEY_ROTATION_DAYS", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_DOMAIN", Apply::Reload, Way::Panel),
+    ("PORTAL_UPLOAD_MAX_MB", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_VIEW", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_ICONS", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_LIST", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_DETAILS", Apply::Reload, Way::Panel),
+    ("PORTAL_APPS_PANELS", Apply::Reload, Way::Panel),
 ];
 
 /// The setting `name`'s row of WAYS.
@@ -189,6 +241,12 @@ fn way_of(name: &str) -> Result<(Apply, Way), String> {
         Some((_, apply, way)) => Ok((*apply, *way)),
         None => Err(format!("{name} has no way into a host's ocserv.conf")),
     }
+}
+
+/// Whether the setting `name` is the panel's own, so that a plain host's
+/// ocserv.conf does not contain it.
+pub fn panel_stores(name: &str) -> Result<bool, String> {
+    way_of(name).map(|(_apply, way)| way == Way::Panel)
 }
 
 /// Whether `line` gives the global option `option`.
@@ -258,17 +316,100 @@ pub fn with_option(text: &str, option: &str, values: &[String]) -> String {
     out
 }
 
+/// `text` with device-ca-cert naming `file`, the certificate of the devices'
+/// CA, while that file exists. Once it is gone, the line that names it goes
+/// too. A line for another file is the admin's own and stays.
+pub fn with_device_ca(text: &str, file: &Path) -> Result<String, String> {
+    let own = file.display().to_string();
+    let exists = file
+        .try_exists()
+        .map_err(|error| format!("{own}: {error}"))?;
+    let config = ServerConfig::parse(text);
+    Ok(match (config.last(&[devicecheck::CA_OPTION]), exists) {
+        (None, true) => with_option(text, devicecheck::CA_OPTION, &[own]),
+        (Some(named), false) if named == own => with_option(text, devicecheck::CA_OPTION, &[]),
+        (None, false) | (Some(_), _) => text.to_owned(),
+    })
+}
+
+/// Where a plain host's ocserv saves its sessions.
+pub struct SessionDirs {
+    own: PathBuf,
+    /// The copies of the sessions of a cluster's other servers.
+    peers: PathBuf,
+    in_cluster: bool,
+}
+
+impl SessionDirs {
+    /// The directories of a host with its configuration in `config_dir` and
+    /// the panel's own files in `data_dir`.
+    pub fn of(config_dir: &Path, data_dir: &Path, in_cluster: bool) -> SessionDirs {
+        SessionDirs {
+            own: config_dir.join(session_copies::OWN_DIR),
+            peers: data_dir.join(session_copies::PEER_DIR),
+            in_cluster,
+        }
+    }
+
+    /// `text` with the lines that have ocserv save its sessions, and in a
+    /// cluster look into the other servers' copies, or without them when it
+    /// is not to `save` any. A line for another directory is the admin's own
+    /// and stays while sessions are saved.
+    fn in_text(&self, text: &str, save: bool) -> String {
+        let text = with_dir(text, session_copies::OWN_OPTION, &self.own, save, save);
+        with_dir(
+            &text,
+            session_copies::PEER_OPTION,
+            &self.peers,
+            save,
+            save && self.in_cluster,
+        )
+    }
+}
+
+/// `text` with a line that gives `option` the directory `dir` while it is
+/// `wanted`. The line of another directory stays while sessions are saved,
+/// as `save` says.
+fn with_dir(text: &str, option: &str, dir: &Path, save: bool, wanted: bool) -> String {
+    let dir = dir.display().to_string();
+    let config = ServerConfig::parse(text);
+    match config.last(&[option]) {
+        None if wanted => with_option(text, option, &[dir]),
+        Some(named) if !save || (!wanted && named == dir) => with_option(text, option, &[]),
+        None | Some(_) => text.to_owned(),
+    }
+}
+
+/// ocserv's option to pass many packets to and from the kernel with one
+/// call, which only the ocserv of packages.ocpanel.app has.
+pub const BURSTS_OPTION: &str = "packet-bursts";
+
+/// `text` with packet bursts turned on or off as `chosen`. Without a choice
+/// a line of the admin's own stays, and a text without one turns them on.
+fn with_bursts(text: &str, chosen: Option<bool>) -> String {
+    let given = ServerConfig::parse(text).last(&[BURSTS_OPTION]).is_some();
+    match chosen {
+        None if given => text.to_owned(),
+        None | Some(true) => with_option(text, BURSTS_OPTION, &["true".to_owned()]),
+        Some(false) => with_option(text, BURSTS_OPTION, &[]),
+    }
+}
+
 /// Gives the global option `option` the `values` in the ocserv.conf at
-/// `path`, as [`with_option`] does, for the installer: the new text
-/// replaces the file in one rename and keeps its owner and mode.
+/// `path`, as [`with_option`] does, for the installer.
 pub fn set_option_in_file(path: &Path, option: &str, values: &[String]) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    replace_config(path, &with_option(&text, option, values))
+}
+
+/// Replaces the ocserv.conf at `path` with `text` in one rename, keeping its
+/// owner and mode.
+fn replace_config(path: &Path, text: &str) -> Result<(), String> {
     let metadata = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut next = path.as_os_str().to_owned();
     next.push(".next");
     let next = PathBuf::from(next);
-    fs::write(&next, with_option(&text, option, values))
-        .map_err(|error| format!("{}: {error}", next.display()))?;
+    fs::write(&next, text).map_err(|error| format!("{}: {error}", next.display()))?;
     let placed = keep_owner_and_mode(&next, &metadata).and_then(|()| {
         fs::rename(&next, path).map_err(|error| format!("{}: {error}", path.display()))
     });
@@ -340,7 +481,13 @@ fn lines_for(way: Way, value: &str) -> Result<Vec<(&'static str, Vec<String>)>, 
                 ("match-tls-dtls-ciphers", ciphers),
             ]
         }
-        Way::Routes | Way::Kept | Way::Missing | Way::Panel => Vec::new(),
+        Way::Routes
+        | Way::Sessions
+        | Way::Bursts
+        | Way::Fips
+        | Way::Kept
+        | Way::Firewall
+        | Way::Panel => Vec::new(),
     })
 }
 
@@ -357,7 +504,9 @@ fn options_of(way: Way) -> Vec<&'static str> {
             "match-tls-dtls-ciphers",
         ],
         Way::Routes => vec!["route"],
-        Way::Kept | Way::Missing | Way::Panel => Vec::new(),
+        Way::Sessions | Way::Bursts | Way::Fips | Way::Kept | Way::Firewall | Way::Panel => {
+            Vec::new()
+        }
     }
 }
 
@@ -368,12 +517,11 @@ const OCSERV_DEFAULTS: &[(&str, &str)] = &[
     ("listen-host-is-dyndns", "false"),
     ("listen-proxy-proto", "false"),
     ("restrict-user-to-routes", "false"),
-    ("cisco-client-compat", "true"),
 ];
 
 /// The value the setting `name` has in `conf`, in the form the panel stores
 /// it: ocserv's own for a yes-or-no option without a line, and empty for
-/// any other option ocserv.conf leaves at its default or does not hold.
+/// any other option ocserv.conf leaves at its default or does not contain.
 fn value_in(name: &str, way: Way, conf: &ServerConfig) -> String {
     let routes = conf.values("route");
     let own = |option: &str| match OCSERV_DEFAULTS.iter().find(|(known, _)| *known == option) {
@@ -391,10 +539,7 @@ fn value_in(name: &str, way: Way, conf: &ServerConfig) -> String {
             true => "true".to_owned(),
             false => "false".to_owned(),
         },
-        Way::Cisco => match conf.last(&["cisco-client-compat"]) {
-            Some(value) => value.to_owned(),
-            None => own("cisco-client-compat"),
-        },
+        Way::Cisco => conf.cisco_compatible().to_string(),
         Way::Routes if name == "TUNNEL_MODE" => {
             let split = !routes.is_empty() && !routes.contains(&"default");
             match split {
@@ -407,7 +552,14 @@ fn value_in(name: &str, way: Way, conf: &ServerConfig) -> String {
             .filter(|route| *route != "default")
             .collect::<Vec<_>>()
             .join(","),
-        Way::Kept | Way::Missing | Way::Panel => String::new(),
+        Way::Sessions => conf
+            .last(&[session_copies::OWN_OPTION])
+            .is_some()
+            .to_string(),
+        Way::Bursts => (conf.last(&[BURSTS_OPTION]) == Some("true")).to_string(),
+        Way::Fips => (conf.last(&[fips::OPTION]) == Some(fips::PRIORITIES)).to_string(),
+        Way::Firewall => "false".to_owned(),
+        Way::Kept | Way::Panel => String::new(),
     }
 }
 
@@ -424,7 +576,7 @@ pub fn build(
 ) -> Result<(String, Vec<StateLine>), String> {
     let earlier = |name: &str| before.into_iter().flatten().find(|line| line.0 == name);
     let was_set = |name: &str| earlier(name).is_some_and(|line| line.2 == Source::Panel);
-    let mut text = live.to_owned();
+    let mut text = fips::without_lines(live);
     let mut routes_managed = false;
     for (name, _, way) in WAYS {
         match (stored.get(*name), *way) {
@@ -456,29 +608,48 @@ pub fn build(
         };
         text = with_option(&text, "route", &lines);
     }
+    if fips::wanted(stored) {
+        text = fips::with_lines(&text);
+    }
     let conf = ServerConfig::parse(&text);
     let mut record = Vec::with_capacity(SPECS.len());
     for spec in SPECS {
         let (apply, way) = way_of(spec.name)?;
         let line = match (way, apply, earlier(spec.name)) {
             (Way::Kept, _, _) => (Source::Override("ocserv.conf".to_owned()), String::new()),
-            (Way::Missing, _, _) => (Source::Host, String::new()),
-            (_, Apply::Start, Some((_, _, source, value))) => (source.clone(), value.clone()),
+            // A record of an ocpanel that did not have the setting on a
+            // plain host names no value.
+            (_, Apply::Start, Some((_, _, source, value))) if *source != Source::Host => {
+                (source.clone(), value.clone())
+            }
             (_, _, _) => match stored.get(spec.name) {
-                Some(value) if way == Way::Panel => (Source::Panel, value.clone()),
+                Some(value) if matches!(way, Way::Panel | Way::Firewall) => {
+                    (Source::Panel, value.clone())
+                }
                 Some(_) => (Source::Panel, value_in(spec.name, way, &conf)),
                 None => (Source::Default, value_in(spec.name, way, &conf)),
             },
         };
-        record.push((spec.name.to_owned(), apply, line.0, line.1));
+        // Other accounts can read the record, so it says only that a secret
+        // is set, as the image's entrypoint writes it.
+        let value = match spec.kind == server_settings::Kind::Secret && !line.1.is_empty() {
+            true => "set".to_owned(),
+            false => line.1,
+        };
+        record.push((spec.name.to_owned(), apply, line.0, value));
     }
     Ok((text, record))
 }
 
-/// Restarts ocserv on a plain host, ending every session, so that the
-/// options a reload does not apply take effect.
+/// ocserv's service on a plain host.
 pub trait Restart: Send {
+    /// Restarts ocserv, so that the options a reload does not apply take
+    /// effect.
     fn restart(&mut self) -> Result<(), String>;
+
+    /// Has the service start ocserv with GnuTLS in FIPS mode from its next
+    /// start on, or without when not `on`.
+    fn fips_mode(&mut self, on: bool) -> Result<(), String>;
 }
 
 /// The restart of ocserv's systemd unit.
@@ -497,6 +668,17 @@ impl Restart for Systemd {
         }
         Err(ran.failed(&format!("systemctl could not restart {}", self.unit)))
     }
+
+    fn fips_mode(&mut self, on: bool) -> Result<(), String> {
+        if !fips::set_for_systemd(Path::new("/etc/systemd/system"), &self.unit, on)? {
+            return Ok(());
+        }
+        let ran = crate::command::run("systemctl", &["daemon-reload"], &[])?;
+        if ran.status.success() {
+            return Ok(());
+        }
+        Err(ran.failed("systemctl could not read the units again"))
+    }
 }
 
 /// What reads a variable: the environment, and for one it leaves unset, the
@@ -510,7 +692,8 @@ pub fn with_extra(extra: BTreeMap<String, String>) -> impl Fn(&str) -> Option<st
 
 /// The panel's settings from the environment, and on a plain host, where no
 /// entrypoint loads the panel's stored settings into the environment, from
-/// the stored file for each one the environment leaves unset.
+/// the stored file for each one the environment leaves unset. There, this
+/// process's TLS follows the stored FIPS_MODE from then on.
 pub fn settings() -> Result<crate::config::Settings, String> {
     use crate::config::Settings;
     let settings = Settings::from_env(|name: &str| std::env::var_os(name))
@@ -518,7 +701,9 @@ pub fn settings() -> Result<crate::config::Settings, String> {
     if !settings.plain_host {
         return Ok(settings);
     }
-    let stored = server_settings::read_stored(&settings.data_dir.join("settings.env"))?;
+    let file = settings.data_dir.join("settings.env");
+    let stored = server_settings::read_stored(&file)?;
+    crate::tls::follow_fips_mode_in(file);
     Settings::from_env(with_extra(stored)).map_err(|error| error.to_string())
 }
 
@@ -554,6 +739,24 @@ impl Restart for OpenRc {
             return Ok(());
         }
         Err(ran.failed(&format!("rc-service could not restart {}", self.service)))
+    }
+
+    fn fips_mode(&mut self, on: bool) -> Result<(), String> {
+        fips::set_for_openrc(Path::new("/etc/conf.d"), &self.service, on)
+    }
+}
+
+/// The service `name`, which runs ocserv, with the service manager of this
+/// host.
+#[cfg(unix)]
+pub fn service_of_this_host(name: &str) -> Box<dyn Restart> {
+    match Init::of_this_host() {
+        Init::Systemd => Box::new(Systemd {
+            unit: name.to_owned(),
+        }),
+        Init::OpenRc => Box::new(OpenRc {
+            service: name.to_owned(),
+        }),
     }
 }
 
@@ -620,6 +823,21 @@ fn version_in(output: &str) -> Result<String, String> {
     }
 }
 
+/// Whether `printed`, by ocserv's check of a configuration, has the warning
+/// for an option that ocserv does not have.
+fn skips(printed: &str, option: &str) -> bool {
+    printed.contains(&format!("skipping unknown option '{option}'"))
+}
+
+/// Writes to the log why ocserv.conf keeps the lines of the options that
+/// [`Host::with_own_options`] sets.
+fn note_unplaced(problem: &str) {
+    log_warn!(
+        "helper",
+        "ocserv.conf keeps its lines about saved sessions and packet bursts as they are: {problem}"
+    );
+}
+
 /// The Settings page's builder on a plain host: the host's own ocserv.conf
 /// with the lines of the stored settings' options rewritten in place.
 pub struct Host {
@@ -629,9 +847,91 @@ pub struct Host {
     pub state: PathBuf,
     /// The values the panel stored.
     pub stored: PathBuf,
+    /// The certificate of the devices' CA, which ocserv.conf names while
+    /// the file exists.
+    pub device_ca: PathBuf,
+    /// Where ocserv saves its sessions.
+    pub sessions: SessionDirs,
 }
 
 impl Host {
+    /// The builder of the host `settings` are for, with its configuration in
+    /// `config_dir`.
+    pub fn of(settings: &crate::config::Settings, config_dir: &Path) -> Host {
+        let data_dir = &settings.data_dir;
+        Host {
+            config: settings.ocserv_config.clone(),
+            state: data_dir.join("settings-record"),
+            stored: data_dir.join("settings.env"),
+            device_ca: settings.certs_dir.join(devicecheck::CA_FILE),
+            sessions: SessionDirs::of(config_dir, data_dir, settings.failover.is_some()),
+        }
+    }
+
+    /// `live` with the lines of [`SessionDirs`] and [`with_bursts`] as their
+    /// settings ask for in `stored`, each on unless its setting says
+    /// otherwise, and without the lines of an option this ocserv lacks.
+    fn with_own_options(
+        &self,
+        live: &str,
+        stored: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let chosen = |setting: &str| stored.get(setting).map(|value| value == "true");
+        let save = chosen("SAVE_SESSIONS") != Some(false)
+            && self.has_option(session_copies::OWN_OPTION)?;
+        let bursts = chosen("PACKET_BURSTS");
+        let bursts = match bursts != Some(false) && self.has_option(BURSTS_OPTION)? {
+            true => bursts,
+            false => Some(false),
+        };
+        Ok(with_bursts(&self.sessions.in_text(live, save), bursts))
+    }
+
+    /// Gives ocserv.conf the lines of saved sessions and packet bursts as
+    /// they belong there, changing nothing else, before the panel starts.
+    /// Returns whether it changed, so that ocserv has to read it again.
+    pub fn place_own_options(&self) -> Result<bool, String> {
+        let live = fs::read_to_string(&self.config)
+            .map_err(|error| format!("{}: {error}", self.config.display()))?;
+        let text = self.with_own_options(&live, &server_settings::read_stored(&self.stored)?)?;
+        let changed = text != live;
+        if changed {
+            replace_config(&self.config, &text)?;
+        }
+        Ok(changed)
+    }
+
+    /// Has ocserv check the configuration `text`, which only root can read in
+    /// a file beside the record of the settings.
+    fn checked(&self, text: &str) -> Result<crate::command::Ran, String> {
+        let copy = self.state.with_extension("probe");
+        let path = copy
+            .to_str()
+            .ok_or_else(|| format!("{} is not a UTF-8 path", copy.display()))?;
+        crate::files::write_private(&copy, text.as_bytes())?;
+        let ran = crate::command::run("ocserv", &["--test-config", "--config", path], &[]);
+        fs::remove_file(&copy).map_err(|error| format!("{}: {error}", copy.display()))?;
+        ran
+    }
+
+    /// Whether Cisco's older UDP channel stays on with `text`, an ocserv.conf
+    /// with FIPS mode's lines, since ocserv without a patch of ocpanel's turns
+    /// it on for cisco-client-compat. An ocserv that cannot check `text`
+    /// counts as one that does.
+    fn keeps_old_channel(&self, text: &str) -> bool {
+        match self.checked(text) {
+            Ok(ran) => fips::channel_stays(&ran.stderr) || fips::channel_stays(&ran.stdout),
+            Err(problem) => {
+                log_warn!(
+                    "helper",
+                    "FIPS mode turns ocserv's UDP port off, since ocserv could not say whether \
+                     it turns off Cisco's older UDP channel: {problem}"
+                );
+                true
+            }
+        }
+    }
+
     /// Writes the record of each setting from ocserv.conf as it is, for the
     /// panel's start, keeping from the record before it the values ocserv
     /// started with of the settings that wait for its restart. Changes
@@ -652,7 +952,19 @@ impl Renderer for Host {
             .map_err(|error| format!("{}: {error}", self.config.display()))?;
         let stored = server_settings::read_stored(&self.stored)?;
         let before = server_settings::read_state(&self.state)?;
+        let live = match self.with_own_options(&live, &stored) {
+            Ok(text) => text,
+            Err(problem) => {
+                note_unplaced(&problem);
+                live
+            }
+        };
         let (text, record) = build(&live, &stored, before.as_deref())?;
+        let text = match fips::wanted(&stored) && self.keeps_old_channel(&text) {
+            true => fips::without_udp(&text),
+            false => text,
+        };
+        let text = with_device_ca(&text, &self.device_ca)?;
         fs::write(config, text).map_err(|error| format!("{}: {error}", config.display()))?;
         let permissions = fs::metadata(&self.config)
             .map_err(|error| format!("{}: {error}", self.config.display()))?
@@ -672,6 +984,40 @@ impl Renderer for Host {
         let stored = server_settings::read_stored(&self.stored)?;
         let (_, record) = build(&live, &stored, None)?;
         server_settings::write_state(&self.state, &record)
+    }
+
+    fn place_options(&mut self) -> bool {
+        match self.place_own_options() {
+            Ok(changed) => changed,
+            Err(problem) => {
+                note_unplaced(&problem);
+                false
+            }
+        }
+    }
+
+    fn fips_refusal(&self) -> Result<Option<String>, String> {
+        crate::gnutls::fips_refusal()
+    }
+
+    /// Has ocserv check a copy of its configuration that sets the option,
+    /// since an ocserv without the option warns that it skips it.
+    fn has_option(&self, option: &str) -> Result<bool, String> {
+        let live = fs::read_to_string(&self.config)
+            .map_err(|error| format!("{}: {error}", self.config.display()))?;
+        let value = match option {
+            BURSTS_OPTION => "true".to_owned(),
+            session_copies::OWN_OPTION => self.sessions.own.display().to_string(),
+            _ => self.device_ca.display().to_string(),
+        };
+        let ran = self.checked(&with_option(&live, option, &[value]))?;
+        if skips(&ran.stderr, option) || skips(&ran.stdout, option) {
+            return Ok(false);
+        }
+        match ran.status.success() {
+            true => Ok(true),
+            false => Err(ran.failed("ocserv could not check its configuration")),
+        }
     }
 }
 
@@ -704,6 +1050,20 @@ mod tests {
         for (name, _, _) in WAYS {
             assert!(server_settings::spec_of(name).is_some(), "{name}");
         }
+    }
+
+    /// The Settings page says of a whole tab whether ocserv.conf contains its
+    /// settings.
+    #[test]
+    fn a_sections_settings_are_all_the_panels_own_or_none_is() {
+        let mut sections: BTreeMap<&str, bool> = BTreeMap::new();
+        for spec in SPECS {
+            let own = panel_stores(spec.name).unwrap();
+            let first = *sections.entry(spec.section).or_insert(own);
+            assert_eq!(own, first, "{} in {}", spec.name, spec.section);
+        }
+        assert!(!sections["DNS"]);
+        assert!(sections[server_settings::INTRUSION_DETECTION]);
     }
 
     #[test]
@@ -772,7 +1132,8 @@ mod tests {
             record_of(&record, "AUTH_MODE").2,
             Source::Override("ocserv.conf".to_owned())
         );
-        assert_eq!(record_of(&record, "NAT").2, Source::Host);
+        let nat = record_of(&record, "NAT");
+        assert_eq!((&nat.2, nat.3.as_str()), (&Source::Default, "false"));
         assert_eq!(record_of(&record, "QUOTA_PERIODS").2, Source::Default);
     }
 
@@ -800,6 +1161,49 @@ mod tests {
         assert_eq!(record_of(&after, "LOG_LEVEL").2, Source::Default);
         assert_eq!(record_of(&after, "LOG_LEVEL").3, "");
         assert_eq!(record_of(&after, "MTU").3, "1400");
+    }
+
+    #[test]
+    fn fips_mode_is_in_ocserv_conf_at_the_save_and_in_the_record_at_the_restart() {
+        let live = "tls-priorities = \"NORMAL\"\nmax-clients = 8\n";
+        let off = stored(&[]);
+        let on = stored(&[(fips::SETTING, "true")]);
+        let (same, before) = build(live, &off, None).unwrap();
+        assert_eq!(same, live);
+        let line = |source: Source, value: &str| {
+            (
+                fips::SETTING.to_owned(),
+                Apply::Start,
+                source,
+                value.to_owned(),
+            )
+        };
+        let without = line(Source::Default, "false");
+        assert_eq!(record_of(&before, fips::SETTING), &without);
+
+        let (text, waiting) = build(live, &on, Some(&before)).unwrap();
+        let conf = ServerConfig::parse(&text);
+        assert_eq!(conf.last(&[fips::OPTION]), Some(fips::PRIORITIES));
+        assert_eq!(record_of(&waiting, fips::SETTING), &without);
+        let (again, restarted) = build(&text, &on, None).unwrap();
+        assert_eq!(again, text);
+        assert_eq!(
+            record_of(&restarted, fips::SETTING),
+            &line(Source::Panel, "true")
+        );
+        let (back, _) = build(&text, &off, Some(&restarted)).unwrap();
+        assert_eq!(back, live);
+
+        // The record of an ocpanel that did not have the setting on a host.
+        let mut older = before.clone();
+        for entry in &mut older {
+            if entry.0 == fips::SETTING {
+                entry.2 = Source::Host;
+                entry.3 = String::new();
+            }
+        }
+        let (_, taken_up) = build(live, &off, Some(&older)).unwrap();
+        assert_eq!(record_of(&taken_up, fips::SETTING), &without);
     }
 
     #[test]
@@ -886,6 +1290,98 @@ mod tests {
     }
 
     #[test]
+    fn the_devices_ca_has_a_line_while_its_file_exists_and_an_admins_own_line_stays() {
+        let dir = crate::testdir::TestDir::new();
+        let file = dir.path().join("device-ca.pem");
+        let naming = |path: &str| with_option(SAMPLE, devicecheck::CA_OPTION, &[path.to_owned()]);
+        let own = naming(&file.display().to_string());
+        let admins = naming("/etc/pki/devices.pem");
+        let built = |text: &str| with_device_ca(text, &file).unwrap();
+        for text in [SAMPLE, &admins] {
+            assert_eq!(built(text), text);
+        }
+        assert_eq!(built(&own), SAMPLE);
+        fs::write(&file, "the CA's certificate").unwrap();
+        for text in [SAMPLE, &own] {
+            assert_eq!(built(text), own);
+        }
+        assert_eq!(built(&admins), admins);
+    }
+
+    #[test]
+    fn the_directories_of_saved_sessions_come_and_go_with_the_setting_and_the_cluster() {
+        let alone = SessionDirs::of(Path::new("/srv/vpn"), Path::new("/srv/vpn/panel"), false);
+        let in_cluster = SessionDirs {
+            in_cluster: true,
+            ..SessionDirs::of(Path::new("/srv/vpn"), Path::new("/srv/vpn/panel"), false)
+        };
+        let named = |text: &str| {
+            let config = ServerConfig::parse(text);
+            [session_copies::OWN_OPTION, session_copies::PEER_OPTION]
+                .map(|option| config.last(&[option]).map(|dir| dir.replace('\\', "/")))
+        };
+        let own = || Some("/srv/vpn/sessions".to_owned());
+        let peers = || Some("/srv/vpn/panel/peer-sessions".to_owned());
+        assert_eq!(alone.in_text(SAMPLE, false), SAMPLE);
+        let saved = alone.in_text(SAMPLE, true);
+        assert_eq!(named(&saved), [own(), None]);
+        let shared = in_cluster.in_text(&saved, true);
+        assert_eq!(named(&shared), [own(), peers()]);
+        for (dirs, text) in [(&alone, &saved), (&in_cluster, &shared)] {
+            assert_eq!(&dirs.in_text(text, true), text);
+        }
+        assert_eq!(alone.in_text(&shared, true), saved, "it left the cluster");
+        assert_eq!(in_cluster.in_text(&shared, false), SAMPLE);
+
+        let admins = with_option(
+            SAMPLE,
+            session_copies::OWN_OPTION,
+            &["/var/spool/vpn".to_owned()],
+        );
+        assert_eq!(alone.in_text(&admins, true), admins);
+        assert_eq!(alone.in_text(&admins, false), SAMPLE);
+        for (text, value) in [(SAMPLE, "false"), (&saved, "true"), (&admins, "true")] {
+            let (built, record) = build(text, &stored(&[]), None).unwrap();
+            assert_eq!(built, text);
+            assert_eq!(record_of(&record, "SAVE_SESSIONS").3, value);
+        }
+    }
+
+    #[test]
+    fn packet_bursts_are_on_until_the_setting_or_a_line_of_the_admins_own_turns_them_off() {
+        let on = with_bursts(SAMPLE, None);
+        assert!(
+            on.contains("dns = 8.8.8.8\npacket-bursts = true\n[vhost:"),
+            "{on}"
+        );
+        let admins = with_option(SAMPLE, BURSTS_OPTION, &["false".to_owned()]);
+        for (text, chosen, expected) in [
+            (&*on, None, &*on),
+            (&on, Some(true), &on),
+            (&on, Some(false), SAMPLE),
+            (SAMPLE, Some(false), SAMPLE),
+            (&admins, None, &admins),
+            (&admins, Some(true), &on),
+            (&admins, Some(false), SAMPLE),
+        ] {
+            assert_eq!(with_bursts(text, chosen), expected, "{chosen:?}");
+        }
+        for (text, value) in [(SAMPLE, "false"), (&on, "true"), (&admins, "false")] {
+            let (built, record) = build(text, &stored(&[]), None).unwrap();
+            assert_eq!(built, text);
+            assert_eq!(record_of(&record, "PACKET_BURSTS").3, value);
+        }
+    }
+
+    #[test]
+    fn an_ocserv_without_an_option_warns_that_it_skips_it() {
+        let printed = "warning: skipping unknown option 'device-ca-cert'\n";
+        assert!(skips(printed, "device-ca-cert"));
+        assert!(!skips(printed, "device-ca"));
+        assert!(!skips("", "device-ca-cert"));
+    }
+
+    #[test]
     fn the_panel_takes_ocservs_certificate_and_ca_as_absolute_paths() {
         let config = ServerConfig::parse(
             "server-cert = /etc/ocserv/fullchain.pem\nserver-key = /etc/ocserv/key.pem\n\
@@ -930,10 +1426,16 @@ mod tests {
         for script in [
             "install.sh",
             "ocpanel.openrc",
+            "ocpanel-failover.openrc",
+            "ocpanel-ids.openrc",
+            "ocpanel-witness.openrc",
             "host-smoke.sh",
+            "host-failover-smoke.sh",
             "package-postinstall.sh",
             "package-preremove.sh",
             "package-postremove.sh",
+            "witness-postinstall.sh",
+            "witness-preremove.sh",
             "build-packages.sh",
             "build-repositories.sh",
             "apk-index.sh",

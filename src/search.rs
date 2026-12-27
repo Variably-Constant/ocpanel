@@ -7,7 +7,9 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domains::Domain;
 use crate::events::{Logged, What};
+use crate::ipsec::Tunnel;
 use crate::neighbors::Neighbor;
 use crate::net::Network;
 use crate::occtl::Session;
@@ -22,15 +24,15 @@ use crate::vpnusers::VpnUser;
 /// Points for a title equal to the query, case aside, and for an address,
 /// network, hardware address or number the query writes.
 const EXACT: u32 = 100;
-/// Points for a network holding the address or network the query writes.
-const HOLDER: u32 = 80;
+/// Points for a network covering the address or network the query writes.
+const COVERING: u32 = 80;
 /// Points for a title that starts with the query.
 const PREFIX: u32 = 70;
 /// Points for an address or network inside the network the query writes.
 const INSIDE: u32 = 60;
 /// Points for a title with a word that starts with the query.
 const WORD: u32 = 50;
-/// Points for a title holding the query anywhere else.
+/// Points for a title containing the query anywhere else.
 const ANYWHERE: u32 = 30;
 /// How far below a match a place that names it ranks.
 const REFERENCE: u32 = 10;
@@ -53,6 +55,7 @@ pub enum Kind {
     ServiceGroup,
     Rule,
     Site,
+    Tunnel,
     Admin,
     Certificate,
     Session,
@@ -77,6 +80,7 @@ impl Kind {
             Kind::ServiceGroup => "Service group",
             Kind::Rule => "Rule",
             Kind::Site => "Site",
+            Kind::Tunnel => "IPsec tunnel",
             Kind::Admin => "Admin",
             Kind::Certificate => "Certificate",
             Kind::Session => "Session",
@@ -100,7 +104,7 @@ pub struct Hit {
 
 /// How well `title` matches `query`, case aside: 100 when they are equal,
 /// 70 when the title starts with it, 50 when a word of it does, 30 when the
-/// title holds it anywhere; none when it does not hold it.
+/// title contains it anywhere; none when it does not contain it.
 pub fn score(title: &str, query: &str) -> Option<u32> {
     let title = title.to_lowercase();
     let query = query.trim().to_lowercase();
@@ -134,10 +138,10 @@ pub fn rank(hits: &mut [Hit]) {
     });
 }
 
-/// The id a row carries so a hit can jump to it: `kind`, a colon, then
+/// The id a row has so a hit can jump to it: `kind`, a colon, then
 /// `name` with ASCII letters, digits, dots and colons kept, a space as "+",
 /// and every other byte as "_" and two hexadecimal digits. No two names of
-/// a kind share an id, and no other id the panel's pages use holds a colon.
+/// a kind share an id, and no other id the panel's pages use contains a colon.
 pub fn anchor(kind: impl AsRef<str>, name: impl AsRef<str>) -> String {
     let mut id = format!("{}:", kind.as_ref());
     for c in name.as_ref().chars() {
@@ -173,13 +177,13 @@ fn counted(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// Whether `query` writes an address for which `test` holds.
+/// Whether `query` writes an address for which `test` is true.
 fn writes_address(query: &str, test: impl Fn(IpAddr) -> bool) -> bool {
     query.trim().parse::<IpAddr>().is_ok_and(test)
 }
 
 /// Whether `query` writes a network, with its prefix, for which `test`
-/// holds.
+/// is true.
 fn writes_network(query: &str, test: impl Fn(&Network) -> bool) -> bool {
     let query = query.trim();
     query.contains('/') && Network::parse(query).is_ok_and(|typed| test(&typed))
@@ -192,7 +196,7 @@ fn within(inner: &Network, outer: &Network) -> bool {
 }
 
 /// How well `address` matches what `query` writes: 100 when it writes the
-/// address, 60 when it writes a network holding it.
+/// address, 60 when it writes a network containing it.
 fn address_shape(address: IpAddr, query: &str) -> Option<u32> {
     let address = address.to_canonical();
     if writes_address(query, |typed| typed.to_canonical() == address) {
@@ -229,20 +233,30 @@ fn written_points(written: &str, query: &str) -> Option<u32> {
 
 /// How well `network` matches `query`: by its text; 100 when the query
 /// writes the network, 80 when it writes an address or a network inside
-/// it, 60 when it writes a network holding it.
+/// it, 60 when it writes a network containing it.
 fn network_points(network: &Network, query: &str) -> Option<u32> {
     let shape = if writes_network(query, |typed| typed.edges() == network.edges()) {
         Some(EXACT)
     } else if writes_address(query, |typed| network.contains(typed))
         || writes_network(query, |typed| within(typed, network))
     {
-        Some(HOLDER)
+        Some(COVERING)
     } else if writes_network(query, |typed| within(network, typed)) {
         Some(INSIDE)
     } else {
         None
     };
     best([score(&network.to_string(), query), shape])
+}
+
+/// How well `domain` matches `query`: by its text, or 80 when it covers the
+/// name the query writes.
+fn domain_points(domain: &Domain, query: &str) -> Option<u32> {
+    let typed = query.trim().trim_end_matches('.').to_ascii_lowercase();
+    best([
+        score(&domain.to_string(), query),
+        domain.covers(&typed).then_some(COVERING),
+    ])
 }
 
 /// The twelve hexadecimal digits, lowercase, of the hardware address `text`
@@ -306,7 +320,7 @@ const fn place(
 }
 
 /// The panel's pages, as its menu lists them, and their tabs.
-const PAGES: [Place; 18] = [
+const PAGES: [Place; 27] = [
     place("Dashboard", "Monitor", "/", false),
     place("Sessions", "Monitor", "/sessions", false),
     place("Live events", "Monitor", "/events", false),
@@ -319,17 +333,46 @@ const PAGES: [Place; 18] = [
     place("Addresses", "Firewall", "/firewall?tab=addresses", false),
     place("Devices", "Firewall", "/firewall?tab=devices", false),
     place("Services", "Firewall", "/firewall?tab=services", false),
+    place("Apps", "Access", "/web-apps", false),
     place("Settings", "Server", "/settings", true),
     place("Failover", "Server", "/failover", true),
-    place("Certificates", "Server", "/certificates", false),
-    place("Admins", "Panel", "/admins", true),
-    place("Audit log", "Panel", "/audit", true),
-    place("Account", "Panel", "/account", false),
+    place("Servers", "Server", "/servers", false),
+    place(
+        "Sessions on every server",
+        "Servers",
+        "/servers/sessions",
+        false,
+    ),
+    place(
+        "VPN users on every server",
+        "Servers",
+        "/servers/users",
+        false,
+    ),
+    place(
+        "Firewall rules of every server",
+        "Servers",
+        "/servers/firewall",
+        false,
+    ),
+    place(
+        "Blocks on every server",
+        "Servers",
+        "/servers/blocks",
+        false,
+    ),
+    place("Keys and certificates", "Server", "/certificates", false),
+    place("Admins", "Access", "/admins", true),
+    place("Identity providers", "Access", "/identity-providers", true),
+    place("Audit log", "Monitor", "/audit", true),
+    place("Log streaming", "Monitor", "/log-streaming", true),
+    place("API", "Server", "/api", false),
+    place("Your account", "User menu", "/account", false),
 ];
 
 /// The section headings every admin who opens their page sees, besides the
 /// Settings page's tabs, which `setting_hits` finds.
-const HEADINGS: [Place; 34] = [
+const HEADINGS: [Place; 39] = [
     place("Connected sessions", "Dashboard", "/#chart-sessions", false),
     place("Throughput, Mbps", "Dashboard", "/#chart-throughput", false),
     place("Recent events", "Dashboard", "/#recent-title", false),
@@ -344,16 +387,43 @@ const HEADINGS: [Place; 34] = [
         false,
     ),
     place("Firewall blocklist", "Bans", "/bans#blocks-title", false),
-    place("CrowdSec", "Bans", "/bans#crowdsec-title", false),
-    place("Countries", "Bans", "/bans#countries-title", false),
+    place("CrowdSec", "Bans", "/bans/crowdsec#crowdsec-title", false),
+    place(
+        "Countries",
+        "Bans",
+        "/bans/countries#countries-title",
+        false,
+    ),
     place(
         "Failed sign-ins by country",
         "Bans",
-        "/bans#by-country-title",
+        "/bans/countries#by-country-title",
         false,
     ),
-    place("Country database", "Bans", "/bans#database-title", false),
-    place("Location checks", "Bans", "/bans#locations-title", false),
+    place(
+        "Country database",
+        "Bans",
+        "/bans/countries#database-title",
+        false,
+    ),
+    place(
+        "Location checks",
+        "Bans",
+        "/bans/locations#locations-title",
+        false,
+    ),
+    place(
+        "Attack protection",
+        "Bans",
+        "/bans/attacks#attack-title",
+        false,
+    ),
+    place(
+        "Accounts",
+        "Bans, Attack protection",
+        "/bans/attacks#attack-accounts-title",
+        false,
+    ),
     place(
         "Protected rules",
         "Firewall",
@@ -403,12 +473,20 @@ const HEADINGS: [Place; 34] = [
         "/firewall?tab=services#service_group-title",
         false,
     ),
+    place("IPsec tunnels", "Sites", "/sites#tunnels-title", false),
+    place(
+        "Key exchange",
+        "Keys and certificates",
+        "/certificates#kx-title",
+        false,
+    ),
     place(
         "VPN users' certificates",
-        "Certificates",
+        "Keys and certificates",
         "/certificates#clients-title",
         false,
     ),
+    place("Admin groups", "Servers", "/servers#groups-title", true),
     place(
         "Tokens",
         "Settings, Metrics",
@@ -439,13 +517,18 @@ const HEADINGS: [Place; 34] = [
         "/settings/backups#restore-title",
         true,
     ),
-    place("Password", "Account", "/account#password-title", false),
-    place("Authenticator app", "Account", "/account#app-title", false),
-    place("Passkeys", "Account", "/account#passkeys-title", false),
-    place("Vacation", "Account", "/account#vacation-title", false),
+    place("Password", "Your account", "/account#password-title", false),
+    place(
+        "Authenticator app",
+        "Your account",
+        "/account#app-title",
+        false,
+    ),
+    place("Passkeys", "Your account", "/account#passkeys-title", false),
+    place("Vacation", "Your account", "/account#vacation-title", false),
     place(
         "Where you are signed in",
-        "Account",
+        "Your account",
         "/account#sessions-title",
         false,
     ),
@@ -519,13 +602,14 @@ fn devices_tab(id: &str) -> String {
 }
 
 /// How well what a rule or address group names matches `query`: an object
-/// by the points `objects` holds for its name in lowercase, a user or group
-/// by name, and a network by what the query writes.
+/// by the points `objects` has for its name in lowercase, a user or group
+/// by name, and a network or a domain by what the query writes.
 fn member_points(address: &Address, objects: &BTreeMap<String, u32>, query: &str) -> Option<u32> {
     match address {
         Address::Object(name) => objects.get(&name.to_lowercase()).copied(),
         Address::User(name) | Address::Group(name) => score(name, query),
         Address::Network(network) => network_points(network, query),
+        Address::Domain(domain) => domain_points(domain, query),
         Address::Anywhere | Address::Clients => None,
     }
 }
@@ -534,11 +618,11 @@ fn member_points(address: &Address, objects: &BTreeMap<String, u32>, query: &str
 /// that match `query`.
 ///
 /// A device matches by its name, address and hardware address, a network
-/// object by its name and networks, and an address group by its name; an
-/// address group holding a match ranks 10 below it, and a group holding
-/// that group 10 lower again. Services and service groups match the same
-/// way by name. A rule matches by its number and remark, and 10 below the
-/// best object, user, group, network or service it names.
+/// object by its name, networks and domain names, and an address group by its
+/// name; an address group containing a match ranks 10 below it, and a group
+/// containing that group 10 lower again. Services and service groups match
+/// the same way by name. A rule matches by its number and remark, and 10
+/// below the best object, user, group, network, domain or service it names.
 pub fn policy_hits(policy: &Policy, query: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let mut objects: BTreeMap<String, u32> = BTreeMap::new();
@@ -567,15 +651,19 @@ pub fn policy_hits(policy: &Policy, query: &str) -> Vec<Hit> {
             .iter()
             .filter_map(|network| network_points(network, query))
             .max();
-        let Some(found) = best([score(&object.name, query), by_network]) else {
+        let by_domain = object
+            .domains
+            .iter()
+            .filter_map(|domain| domain_points(domain, query))
+            .max();
+        let Some(found) = best([score(&object.name, query), by_network, by_domain]) else {
             continue;
         };
         objects.insert(object.name.to_lowercase(), found);
-        let networks: Vec<String> = object.networks.iter().map(ToString::to_string).collect();
         hits.push(Hit {
             kind: Kind::Network,
             title: object.name.clone(),
-            detail: networks.join(", "),
+            detail: object.contents().join(", "),
             href: addresses_tab(&anchor("network", &object.name)),
             score: found,
         });
@@ -593,14 +681,14 @@ pub fn policy_hits(policy: &Policy, query: &str) -> Vec<Hit> {
     while grew {
         grew = false;
         for group in &policy.address_groups {
-            let held = group
+            let contained = group
                 .members
                 .iter()
                 .filter_map(|member| {
                     member_points(member, &objects, query).map(|found| (referring(found), member))
                 })
                 .max_by_key(|(found, _member)| *found);
-            let Some((found, member)) = held else {
+            let Some((found, member)) = contained else {
                 continue;
             };
             let key = group.name.to_lowercase();
@@ -617,7 +705,7 @@ pub fn policy_hits(policy: &Policy, query: &str) -> Vec<Hit> {
             continue;
         };
         let detail = match member {
-            Some(member) => format!("Holds {member}"),
+            Some(member) => format!("Contains {member}"),
             None => "Address group".to_owned(),
         };
         hits.push(Hit {
@@ -643,7 +731,7 @@ pub fn policy_hits(policy: &Policy, query: &str) -> Vec<Hit> {
         });
     }
     for group in &policy.service_groups {
-        let held = group
+        let contained = group
             .members
             .iter()
             .filter_map(|member| {
@@ -653,9 +741,9 @@ pub fn policy_hits(policy: &Policy, query: &str) -> Vec<Hit> {
             })
             .filter(|(found, _member)| *found > 0)
             .max_by_key(|(found, _member)| *found)
-            .map(|(found, member)| (found, format!("Holds {member}")));
+            .map(|(found, member)| (found, format!("Contains {member}")));
         let own = score(&group.name, query).map(|found| (found, "Service group".to_owned()));
-        let Some((found, detail)) = [held, own]
+        let Some((found, detail)) = [contained, own]
             .into_iter()
             .flatten()
             .max_by_key(|(found, _detail)| *found)
@@ -698,7 +786,7 @@ pub fn policy_hits(policy: &Policy, query: &str) -> Vec<Hit> {
 }
 
 /// The VPN users that match `query` by name or by an email the panel keeps
-/// for them. `emails` holds each user's addresses by name.
+/// for them. `emails` has each user's addresses by name.
 pub fn user_hits(
     users: &[VpnUser],
     emails: &BTreeMap<String, Vec<String>>,
@@ -729,20 +817,20 @@ pub fn user_hits(
         .collect()
 }
 
-/// The VPN groups that match `query` by name, and 10 lower, those holding a
-/// user it matches by name. `groups` holds each group's members by name.
+/// The VPN groups that match `query` by name, and 10 lower, those containing a
+/// user it matches by name. `groups` has each group's members by name.
 pub fn group_hits(groups: &BTreeMap<String, Vec<String>>, query: &str) -> Vec<Hit> {
     groups
         .iter()
         .filter_map(|(name, members)| {
-            let held = members
+            let contained = members
                 .iter()
                 .filter_map(|member| score(member, query).map(|found| (referring(found), member)))
                 .max_by_key(|(found, _member)| *found)
-                .map(|(found, member)| (found, format!("Holds {member}")));
+                .map(|(found, member)| (found, format!("Contains {member}")));
             let own = score(name, query)
                 .map(|found| (found, counted(members.len(), "member", "members")));
-            let (found, detail) = [held, own]
+            let (found, detail) = [contained, own]
                 .into_iter()
                 .flatten()
                 .max_by_key(|(found, _detail)| *found)?;
@@ -757,7 +845,7 @@ pub fn group_hits(groups: &BTreeMap<String, Vec<String>>, query: &str) -> Vec<Hi
         .collect()
 }
 
-/// The admins that match `query` by name. `admins` holds each admin's name
+/// The admins that match `query` by name. `admins` has each admin's name
 /// and role.
 pub fn admin_hits(admins: &[(&str, Role)], query: &str) -> Vec<Hit> {
     admins
@@ -781,7 +869,7 @@ pub fn admin_hits(admins: &[(&str, Role)], query: &str) -> Vec<Hit> {
 }
 
 /// The sites that match `query` by name or by a network they publish.
-/// `publishers` holds each user or group and a network it publishes.
+/// `publishers` has each user or group and a network it publishes.
 pub fn site_hits(publishers: &[(Owner, String, Network)], query: &str) -> Vec<Hit> {
     let mut sites: Vec<(Owner, &str, Vec<&Network>)> = Vec::new();
     for (owner, name, network) in publishers {
@@ -807,6 +895,34 @@ pub fn site_hits(publishers: &[(Owner, String, Network)], query: &str) -> Vec<Hi
                 title: name.to_owned(),
                 detail: format!("Publishes {}", written.join(", ")),
                 href: format!("/sites#{}", anchor(format!("{}_site", owner.noun()), name)),
+                score: found,
+            })
+        })
+        .collect()
+}
+
+/// The IPsec tunnels that match `query` by name, by where their gateway is or
+/// by a network behind it.
+pub fn tunnel_hits(tunnels: &[Tunnel], query: &str) -> Vec<Hit> {
+    tunnels
+        .iter()
+        .filter_map(|tunnel| {
+            let by_address = tunnel
+                .gateways
+                .iter()
+                .filter_map(|gateway| score(&gateway.address, query))
+                .max();
+            let by_network = tunnel
+                .networks
+                .iter()
+                .filter_map(|network| network_points(network, query))
+                .max();
+            let found = best([score(&tunnel.name, query), by_address, by_network])?;
+            Some(Hit {
+                kind: Kind::Tunnel,
+                title: tunnel.name.clone(),
+                detail: tunnel.gateway(),
+                href: format!("/sites/tunnels/{}", tunnel.id),
                 score: found,
             })
         })
@@ -949,6 +1065,18 @@ fn event_values(what: &What) -> Vec<&str> {
         What::LocationRefused { user, from, .. } | What::LocationFlagged { user, from, .. } => {
             vec![user.as_str(), from.as_str()]
         }
+        What::DeviceRefused {
+            user, from, group, ..
+        } => [Some(user.as_str()), from.as_deref(), Some(group.as_str())]
+            .into_iter()
+            .flatten()
+            .collect(),
+        What::Protection {
+            user, admin, from, ..
+        } => [user.as_deref(), admin.as_deref(), from.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect(),
         What::FirewallMatch { user, from, to, .. } => {
             [user.as_deref(), Some(from.as_str()), Some(to.as_str())]
                 .into_iter()
@@ -1006,7 +1134,11 @@ pub fn event_hits<'a>(
             kind: Kind::Event,
             title: value.to_owned(),
             detail: counted(count, "live event", "live events"),
-            href: format!("/events#{}", anchor("event", newest.to_string())),
+            href: format!(
+                "/events?before={}#{}",
+                newest + 1,
+                anchor("event", newest.to_string())
+            ),
             score: referring(found),
         })
         .collect()
@@ -1016,6 +1148,7 @@ pub fn event_hits<'a>(
 mod tests {
     use super::*;
     use crate::events::Event;
+    use crate::ipsec::samples;
     use crate::policy::{
         Action, AddressGroup, Device, NetworkObject, Rule, ServiceGroup, ServiceObject,
     };
@@ -1030,6 +1163,7 @@ mod tests {
             enabled: true,
             log: false,
             schedule: None,
+            last_day: None,
             remark: String::new(),
             kept: None,
             by: "alex".to_owned(),
@@ -1058,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn a_title_scores_by_how_it_holds_the_query() {
+    fn a_title_scores_by_how_it_contains_the_query() {
         assert_eq!(score("Sessions", "sessions"), Some(100));
         assert_eq!(score("Lab printer", "lab"), Some(70));
         assert_eq!(score("Lab printer", "print"), Some(50));
@@ -1123,7 +1257,7 @@ mod tests {
             .iter()
             .find(|hit| hit.kind == Kind::AddressGroup)
             .unwrap();
-        assert_eq!(group.detail, "Holds lab printer");
+        assert_eq!(group.detail, "Contains lab printer");
         assert_eq!(
             ranked(hits),
             [
@@ -1136,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn an_address_finds_the_device_at_it_then_the_groups_networks_and_rules_holding_it() {
+    fn an_address_finds_the_device_at_it_then_the_groups_networks_and_rules_containing_it() {
         let policy = Policy {
             rules: vec![
                 rule(4, Address::Object("Lab".to_owned())),
@@ -1149,6 +1283,7 @@ mod tests {
             networks: vec![NetworkObject {
                 name: "Lab".to_owned(),
                 networks: vec![Network::parse("10.20.0.0/24").unwrap()],
+                domains: Vec::new(),
                 note: String::new(),
             }],
             address_groups: vec![
@@ -1192,6 +1327,46 @@ mod tests {
         let printer: IpAddr = "10.20.0.15".parse().unwrap();
         assert_eq!(address_points(printer, "10.20.0.0/24"), Some(60));
         assert_eq!(address_points(printer, "::ffff:10.20.0.15"), Some(100));
+    }
+
+    #[test]
+    fn a_name_finds_the_networks_and_rules_with_a_domain_it_is_in() {
+        let every = Domain::parse("*.example.com").unwrap();
+        let policy = Policy {
+            rules: vec![
+                rule(4, Address::Object("Sites".to_owned())),
+                rule(5, Address::Domain(every.clone())),
+            ],
+            networks: vec![NetworkObject {
+                name: "Sites".to_owned(),
+                networks: vec![Network::parse("10.20.0.0/24").unwrap()],
+                domains: vec![every, Domain::parse("wiki.example.net").unwrap()],
+                note: String::new(),
+            }],
+            ..Policy::default()
+        };
+        for (typed, points) in [
+            ("*.example.com", 100),
+            ("Files.Example.com.", 80),
+            ("example", 50),
+            ("ample.com", 30),
+        ] {
+            assert_eq!(
+                ranked(policy_hits(&policy, typed)),
+                [
+                    row(Kind::Network, "Sites", points),
+                    row(Kind::Rule, "Rule 4", points - 10),
+                    row(Kind::Rule, "Rule 5", points - 10),
+                ],
+                "{typed}"
+            );
+        }
+        let wiki = policy_hits(&policy, "wiki.example.net");
+        assert_eq!(
+            wiki[0].detail,
+            "10.20.0.0/24, *.example.com, wiki.example.net"
+        );
+        assert!(policy_hits(&policy, "files.example.org").is_empty());
     }
 
     #[test]
@@ -1296,6 +1471,20 @@ mod tests {
     }
 
     #[test]
+    fn a_tunnel_is_found_by_its_name_its_gateway_and_a_network_behind_it() {
+        let form = samples::form("Head office", "203.0.113.7", "10.20.0.0/16");
+        let tunnels = [samples::tunnel(4, &form)];
+        for query in ["head", "203.0.113.7", "10.20.3.9"] {
+            let found = tunnel_hits(&tunnels, query);
+            assert_eq!(found.len(), 1, "{query}");
+            assert_eq!(found[0].title, "Head office");
+            assert_eq!(found[0].href, "/sites/tunnels/4");
+            assert!(found[0].detail.ends_with("at 203.0.113.7"), "{query}");
+        }
+        assert!(tunnel_hits(&tunnels, "10.21.0.1").is_empty());
+    }
+
+    #[test]
     fn neighbors_and_scan_results_are_found_by_address_and_name() {
         let neighbors = [Neighbor {
             address: "10.20.0.40".parse().unwrap(),
@@ -1341,6 +1530,9 @@ mod tests {
             to: "10.20.0.15".to_owned(),
             to_port: None,
             protocol: "TCP".to_owned(),
+            blocked: false,
+            acted: None,
+            times: 1,
         };
         let events = [
             logged(1, failed("alex", Some("203.0.113.7"))),
@@ -1353,7 +1545,7 @@ mod tests {
         let alex = hits.iter().find(|hit| hit.title == "alex").unwrap();
         assert_eq!(
             (alex.detail.as_str(), alex.href.as_str()),
-            ("2 live events", "/events#event:2")
+            ("2 live events", "/events?before=3#event:2")
         );
         assert_eq!(
             ranked(hits),
@@ -1381,6 +1573,7 @@ mod tests {
             ranked(page_hits("sessions", false)),
             [
                 row(Kind::Page, "Sessions", 100),
+                row(Kind::Page, "Sessions on every server", 70),
                 row(Kind::Heading, "Connected sessions", 50),
             ]
         );
@@ -1388,7 +1581,14 @@ mod tests {
             .into_iter()
             .map(|hit| hit.title)
             .collect();
-        assert_eq!(firewall, ["Firewall", "Firewall blocklist"]);
+        assert_eq!(
+            firewall,
+            [
+                "Firewall",
+                "Firewall rules of every server",
+                "Firewall blocklist"
+            ]
+        );
         assert!(page_hits("audit", false).is_empty());
         assert_eq!(page_hits("audit", true)[0].href, "/audit");
         assert!(page_hits("muted signatures", false).is_empty());
@@ -1400,9 +1600,13 @@ mod tests {
             Some("/") => "dashboard.html",
             Some("/alerts") => "alerts.html",
             Some("/bans") => "bans.html",
+            Some("/bans/attacks") => "attacks.html",
+            Some(path) if path.starts_with("/bans/") => "bans.html",
             Some("/firewall") => "firewall.html",
+            Some("/sites") => "sites.html",
             Some("/certificates") => "certificates.html",
             Some("/account") => "account.html",
+            Some("/servers") => "servers.html",
             Some(path) if path.starts_with("/settings/") => "server_settings.html",
             other => panic!("no template is known for {other:?}"),
         };

@@ -1,0 +1,8 @@
+<div class="page-h"><div><h1 class="h1">{{ head.title }}</h1><p class="sub">{{ head.summary }}</p></div>
+<nav class="seg" aria-label="Servers sections">{% for item in head.tabs %}<a class="seg-item{% if item.current %} on{% endif %}" href="{{ item.href }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.label }}</a>{% endfor %}</nav></div>
+{% for notice in head.notices %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endfor %}
+{% for line in head.left_out %}
+<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ line }}</span></div>
+{% endfor %}

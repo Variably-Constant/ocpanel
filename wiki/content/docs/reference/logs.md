@@ -1,99 +1,187 @@
 ---
 title: Logs
-weight: 5
+weight: 4
 ---
 
-Everything the container writes goes to standard output and standard error, which `docker logs openconnect` shows. Two kinds of lines appear: the entrypoint's and the session hook's, which start with a UTC timestamp and a level, and ocserv's own, which do not.
+The log shows what the server does and why something does not work. This page explains where you find it and what the most important lines mean.
 
-## Start-up
+## Show the log
 
-A first start with the default settings, from the smoke test (the container there is named `ocsmoke4156776-main`):
+{{< tabs >}}
+{{< tab name="Docker" >}}
+All parts of the server write to the log of the container:
 
-```text
-2026-11-25T21:12:04Z [info] created a private CA in /config/certs/ca.pem
-2026-11-25T21:12:05Z [info] created a server certificate for ocsmoke4156776-main, valid 825 days; clients must trust /config/certs/ca.pem or pin the server key
-2026-11-25T21:12:05Z [warn] no VPN users exist yet. Add one with: docker exec -it <container> ocpasswd -c /config/ocpasswd <username>
-2026-11-25T21:12:05Z [info] OpenConnect VPN Server 1.6.0
-2026-11-25T21:12:05Z [info] configuration: /run/ocserv/ocserv.conf
-2026-11-25T21:12:05Z [info] listening on TCP 4443 and UDP 4443
-2026-11-25T21:12:05Z [info] tunnel: all, IPv4 192.168.255.0/24, IPv6 on (fd3e:7a0c:5b19::/48), DNS 9.9.9.9,1.1.1.1
-2026-11-25T21:12:05Z [info] limits: 128 clients, 4 sessions per user; Cisco compatibility true; camouflage off
-2026-11-25T21:12:05Z [info] firewall: nftables, NAT true, client isolation on, route restriction false
-2026-11-25T21:12:05Z [info] server key pin for clients: pin-sha256:/uEGWoG2HjfBX9bEqNGhB3QvcQGU5ChZGoDBVuLVQgA=
-note: vhost:default: setting 'plain' as primary authentication method
-note: the cisco-client-compat option implies select-group-by-url = true; enabling
-note: setting 'file' as supplemental config option
-listening (TCP) on 0.0.0.0:4443...
-listening (TCP) on [::]:4443...
-listening (UDP) on 0.0.0.0:4443...
-listening (UDP) on [::]:4443...
-main: Starting 1 instances of ocserv-sm
-main: initialized OpenConnect VPN Server 1.6.0
-sec-mod: reading supplemental config from files
-sec-mod: sec-mod initialized (socket: /run/ocserv/ocserv.sock.b99a024d.0)
+```bash
+docker logs openconnect
 ```
 
-| Line | Meaning |
-|---|---|
-| `created a private CA ...`, `created a server certificate ...` | First start without a configured certificate. |
-| `reissued the self-signed server certificate because ...` | The created certificate was renewed with the same key. |
-| `configuration: ...` | The file ocserv runs with. `/run/ocserv/ocserv.conf` is generated from the environment; `/config/ocserv.conf` is used as it stands. |
-| `tunnel: ...` | The tunnel mode, the IPv4 pool, whether IPv6 leak protection is on, and the DNS servers. |
-| `firewall: ...` | The firewall backend, NAT, client isolation and route restriction. |
-| `downloaded MaxMind GeoLite2 Country` | A MaxMind key is set and the copy was missing or three days old; see [Block Or Allow Countries](../../how-to/block-countries/). |
-| `[warn] MaxMind GeoLite2 was not downloaded, ...` | The download failed for the reason given, so countries come from the copy in place or from DB-IP Lite. |
-| `[warn] ... is over 30 days old and no MaxMind key keeps it current ...` | A GeoLite2 copy with no key to keep it current; remove it, or set a key. |
-| `[warn] the country rules need nftables, ...` | A country rule is on, and the firewall is legacy iptables, which cannot apply it. |
-| `server key pin for clients: ...` | The value OpenConnect clients pass to `--servercert`. |
+To see new lines at the moment they are written, use `docker logs -f openconnect`.
+{{< /tab >}}
+{{< tab name="Linux host" >}}
+ocpanel and ocserv write to the system log. These commands show each one:
 
-With `PANEL_ENABLED=true`, the admin panel adds its own lines:
-
-| Line | Meaning |
-|---|---|
-| `panel: https://<host>:<port>` and the lines after it | The panel's address and what its settings turn on: passkeys, the networks where a password alone signs in, session lengths, the sign-in lock, and the user portal's address, with whether it offers passkeys, or `user portal: off`. |
-| `panel: first admin '<name>' created as owner; one-time password: ...` | The first start's admin and the password it must replace at its first sign-in. It is shown only here and never written to a file. |
-| `panel: web process running as uid <n>, connected to helper <version>` | The unprivileged web process started and reached the root helper. |
-| `panel: serving https on port <port>` | The panel is up. |
-| `panel: serving the VPN user portal on port <port>` | The user portal is up, with `PANEL_PORTAL_ENABLED=true`. |
-| `ocpanel helper: try <n> of a message of <alerts> to <admin>'s <kind> channel failed: ...` | An alert could not go out, for the reason given. It is tried again after a minute and after ten minutes, and the Alerts page shows the last try's reason; see [Get Alerts](../../how-to/get-alerts/#how-alerts-go-out). |
-| `ocpanel helper: location databases: downloaded <copy>` | The location checks fetched newer city or network data, as `DB-IP dbip-city-lite-2026-11` or `MaxMind GeoLite2-ASN`; see [Check Where Sign-ins Come From](../../how-to/check-where-sign-ins-come-from/). |
-| `ocpanel helper: the location database download failed: ...` | The location checks keep the copies they read, or wait for their first data, and look again on their schedule. The Bans page shows the same reason. |
-| `ocpanel helper: ...` or `ocpanel web: ...` | Something the panel could not do, such as a connection that failed, a block whose time ran out that could not be lifted, or a GeoLite2 download that failed. |
-
-With `FAILOVER_ENABLED=true`, the start adds failover's lines; see [Set Up Failover](../../how-to/set-up-failover/):
-
-| Line | Meaning |
-|---|---|
-| `failover: <name> joined the cluster of <address>` | The first start joined the cluster with the join token. |
-| `failover: took <n> shared files from <name>, the primary` | A replica took its primary's shared files before ocserv started. |
-| `ocpanel failover-start: the join failed: ...` | The primary refused the join for the reason given, and the container stops. |
-| `ocpanel failover-start: the pull before start failed, ...` | The server starts with the shared files it has, for the reason given. |
-| `... syncing waits because <name> runs ...` or `..., so this server cannot join: ...` | The two servers run different versions of ocpanel; the line names each server's image and ocpanel versions and says which to upgrade; see [Upgrade Without Downtime](../../how-to/upgrade-without-downtime/). |
-
-Lines that start with `[warn]` say what is off or missing; [Troubleshoot](../../how-to/troubleshoot/) lists each. A line with `[error]` is followed by the container stopping.
-
-## Sessions
-
-The session hook writes one line when a client connects and one when it disconnects. ocserv adds its own lines about logins, which `LOG_LEVEL` controls. A connection, from the smoke test:
-
-```text
-sec-mod: using 'plain' authentication to authenticate user (session: vB+lnY)
-sec-mod: initiating session for user 'smoke' (session: vB+lnY)
-main[smoke]:10.89.0.3:60970 new user session
-2026-11-25T21:25:01Z [info] user smoke connected from 10.89.0.3, VPN address 192.168.255.80 and fd3e:7a0c:5b19:d468:269:57ba:9ec2:d9cf, device vpns0
-main[smoke]:10.89.0.3:60970 user logged in
-worker[smoke]: 10.89.0.3 sending IPv4 192.168.255.80
-worker[smoke]: 10.89.0.3 sending IPv6 fd3e:7a0c:5b19:d468:269:57ba:9ec2:d9cf/128
-worker[smoke]: 10.89.0.3 adding DNS 9.9.9.9
-worker[smoke]: 10.89.0.3 adding DNS 1.1.1.1
+```bash
+sudo journalctl -u ocpanel
+sudo journalctl -u ocserv
 ```
 
-The connect line names the user, the client's own address, its IPv4 and IPv6 tunnel addresses and its tun device. The disconnect line, `user <name> disconnected after <seconds> s, <bytes> bytes in, <bytes> bytes out`, gives the session's length and traffic.
+To see new lines at the moment they are written, add `-f`. The lines about connections and disconnections are in the log of ocserv. If you use the intrusion detection, `sudo journalctl -u ocpanel-ids` shows the messages of Suricata.
 
-With the admin panel on, a client whose address is on the panel's blocklist is refused instead of connected, with `[warn] refused user <name> from <address>: <network> is on the admin panel's blocklist`. With the location checks on, a sign-in they find implausible is refused with `[warn] refused user <name> from <address>: the location checks scored the sign-in <score> of 100: <reasons>`; an unusual one connects after `[warn] user <name> from <address>: unusual for the location checks, scored <score> of 100: <reasons>`; and one whose check could not run connects after `[warn] user <name> from <address>: let in without a location check, which could not run: <why>`. With [data allowances and last days](../../how-to/set-data-allowances-and-last-days/) set, a user who used all of an allowance is refused with `[warn] refused user <name> from <address>: <name> has used all of <allowance>, from <where it is set>`, and one past their last day with `[warn] refused user <name> from <address>: <name>'s last day, <day>, from <where it is set>, has passed`. With site-to-site rules that name a group, a session the firewall could not take in logs `[warn] the firewall did not take in this connect for the site-to-site rules`, and the session gets nothing those rules give its group; with `disconnect` in that line, the address keeps them until the next connection or disconnection brings the firewall up to date. With `SERVER_DRAIN_MS` set, a stop logs ocserv's `termination request received; waiting <milliseconds> ms`, and the sessions end when that time is up.
+On Alpine, all these lines are in the file `/var/log/messages`.
+{{< /tab >}}
+{{< /tabs >}}
 
-ocserv asks again after a wrong password, three tries in all, and refuses the sign-in after the third wrong password or after a wrong code. A refused sign-in appears as ocserv's `plain-auth: error authenticating user '<name>'` or `plain-auth: OTP auth failed for '<name>'`, and the worker's `failed authentication for '<name>'`. Every wrong password adds to the client address's ban score, including the ones ocserv asks again for, which leave no line in the log.
+## How to read a line
 
-## Levels
+```text
+[2026-12-25 21:30:48 UTC] [INFO ] [panel]      serving https on port 8443
+```
 
-`LOG_LEVEL` sets how much ocserv writes: `1` basic, `2` info (the default), `3` debug, `4` HTTP requests, `8` sensitive data, `9` TLS. The entrypoint's own lines do not depend on it.
+- **The time** is in the time zone of the server. The variable `TZ` changes it.
+- **The level** shows how important the line is. `INFO` is normal information. `WARN` means that something does not work or was refused. `ERROR` means that the server or a part of it stopped.
+- **The source** shows which part of the server wrote the line.
+
+On a Linux host, the system log writes its own time and name in front of each line. The lines of ocserv itself have a different format there.
+
+| Source | Subject of the messages |
+|---|---|
+| `entrypoint` | Only in Docker: the start of the container and its settings. |
+| `ocserv` | Only in Docker: the messages of the VPN server. |
+| `session` | Connections, disconnections and refused connections. |
+| `panel` | The start and the stop of ocpanel. |
+| `helper` | Alerts that could not be sent, downloaded databases, and what ocpanel could not do. |
+| `web` | The web pages, and the end of terminals, desktops and file pages in the portal. |
+| `audit` | Each entry of the [audit log](../read-the-audit-log/). |
+| `tunnels` | IPsec tunnels that start or stop to work. |
+| `strongswan` | Only in Docker: the messages of strongSwan, which makes the IPsec tunnels. |
+| `failover`, `witness` | The failover cluster. |
+| `ids` | The [intrusion detection with Suricata](../detect-intrusions-with-suricata/). On a Linux host, these messages are in the log of the service `ocpanel-ids`. |
+| `log-relay` | Only in Docker: failed sign-ins or bans that could not be passed to the panel. |
+
+## Lines at the start
+
+| Line | Meaning |
+|---|---|
+| `[panel] first admin '<name>' created as owner; one-time password: ...` | The password for your first sign-in to the panel. ocpanel shows it only once and does not store it. |
+| `[panel] helper listening on ...` | The first part of ocpanel runs. |
+| `[panel] web process running as uid <n>, connected to helper <version>` | The second part of ocpanel runs. The line shows the version. |
+| `[panel] serving https on port <port>` | You can open the panel now. |
+| `[panel] serving the VPN user portal on port <port>` | Users can open the portal now. |
+| `[panel] helper stopping on SIGTERM; ...` | ocpanel stops because someone stopped the service or the container. |
+| `[panel] made the CA for VPN users' client certificates, <file>` | ocpanel created the CA for [certificates of VPN users](../sign-in-with-certificates/). |
+| `[panel] following ocserv's log, <where>` | Only on a Linux host: ocpanel reads failed sign-ins and bans from this log. |
+
+### Only in Docker
+
+When the container starts, it also shows its settings:
+
+| Line | Meaning |
+|---|---|
+| `created a private CA ...`, `created a server certificate ...` | You did not provide a certificate, so the container created its own. |
+| `reissued the self-signed server certificate because ...` | The container renewed its certificate. The key and the pin stay the same. |
+| `server key pin for clients: ...` | The pin that OpenConnect clients need for `--servercert`. |
+| `camouflage: made a secret and kept it in ...` | [Camouflage](../hide-the-server-with-camouflage/) is on, and the container created the secret. |
+| `country rules: a new server blocks IR, KP; ...` | The new server [blocks these countries](../block-countries/). |
+| `configuration: ...` | The path of the configuration that ocserv uses. |
+| `listening on ...` | The ports of the VPN. |
+| `tunnel: ...` | The tunnel mode, the networks of the VPN and the DNS servers. |
+| `limits: ...` | The number of clients and sessions. |
+| `firewall: ...` | Whether the firewall uses nftables or iptables, and its settings. |
+| `panel: https://<name>:<port>` | The address of the panel. The lines after it show how admins can sign in. |
+| `downloaded MaxMind GeoLite2 Country` | The container downloaded a new database of countries. |
+| `MaxMind GeoLite2 was not downloaded, ...` | The download failed. The container uses the database it has. |
+
+If the server does not start, see [The Server Does Not Start](../the-server-does-not-start/).
+
+### With intrusion detection
+
+If you use the [intrusion detection with Suricata](../detect-intrusions-with-suricata/), the log also shows these lines. On a Linux host, they are in the log of the service `ocpanel-ids`.
+
+| Line | Meaning |
+|---|---|
+| `Suricata <version> watches the tunnels' traffic, ...` | Suricata starts. It reports attacks, but does not block anything. |
+| `Suricata <version> checks the tunnels' packets before they pass, ...` | Suricata starts. It reports attacks, and also blocks the kinds of attacks that you have chosen. |
+| `ET Open <version> downloaded and checked: ...` | Suricata has new rules. |
+| `Suricata: ... no rules were loaded!` | This is normal at the first start, because the rules are still being downloaded. |
+| `Suricata: ... (will keep trying)` | This is normal. Suricata started before the panel and connects to it a moment later. |
+
+### With failover
+
+| Line | Meaning |
+|---|---|
+| `failover: <name> joined the cluster of <address>` | The server joined the cluster. |
+| `failover: <name> is in no cluster; ...` | The server does not belong to a cluster yet. Create a join token on its page **Failover** to start one. |
+| `failover: took <n> shared files from <name>, the primary` | The replica copied the settings of the primary before it started. |
+| `ocpanel failover-start: the join failed: ...` | The primary refused the server. The line shows the reason. In Docker, the container then stops. |
+| `ocpanel failover-start: the pull before start failed, ...` | The replica could not copy the settings of the primary. It starts with the settings it has. |
+| `... syncing waits because <name> runs ...` | The two servers have different versions. The line shows which one you have to update. See [Upgrade Without Downtime](../upgrade-without-downtime/). |
+
+## Lines about connections
+
+Each connection and each disconnection has a line:
+
+```text
+[2026-12-09 04:07:19 UTC] [INFO ] [session]    user alex connected from 127.0.0.1, VPN address 192.168.99.236, device vpns0
+[2026-12-09 04:07:22 UTC] [INFO ] [session]    user alex disconnected after 3 s, 0 bytes in, 352 bytes out
+```
+
+If the server refuses a user after the sign-in, the line begins with `refused user <name> from <address>:`. The rest of the line is the reason:
+
+| Reason | Meaning |
+|---|---|
+| `<network> is on the admin panel's blocklist` | The address is [blocked](../ban-and-block-addresses/). |
+| `<name> is locked`, `<name> is not a VPN user` | The user has a valid certificate, but you locked or removed the user. |
+| `<name> has used all of <allowance>, ...` | The user used all of their [data allowance](../set-data-allowances-and-last-days/). |
+| `<name>'s last day, <day>, ... has passed` | The last day of the user is over. |
+| `the location checks scored the sign-in <score> of 100: ...` | The user signed in from an [unusual place](../check-where-sign-ins-come-from/). |
+| `the group <group> needs a compliant device: ...` | The [device check](../require-a-compliant-device/) refused the device. |
+| `the group <group> needs a compliant device, and the device could not be checked: ...` | ocpanel could not ask Microsoft about the device. |
+| `<file> cannot be read` | Only on a Linux host: the script for connections cannot read `/etc/ocpanel/ocpanel.env`. The server refuses all clients until you correct this. |
+
+These lines are warnings. The user is connected, unless the table shows something else:
+
+| Line | Meaning |
+|---|---|
+| `user <name> ...: unusual for the location checks, scored <score> of 100: ...` | The sign-in was unusual but not unusual enough to refuse it. |
+| `user <name> ...: let in without a location check, which could not run: ...` | The location check did not work for this sign-in. |
+| `user <name> ...: the device check could not run: ...` | The device check did not work, but the user does not need a compliant device. |
+| `the firewall policy could not take in this session, so it is refused` | The server refused the connection, because it could not apply the firewall rules to it. |
+| `the admin panel did not record this connect` | The connection is missing on the page **Live events**. |
+
+### Failed sign-ins
+
+| Line | Meaning |
+|---|---|
+| `failed authentication for '<name>'` | A sign-in failed. The client asks for the password up to three times. This line appears after the last try. |
+| `plain-auth: error authenticating user '<name>'` | The password was wrong. |
+| `plain-auth: OTP auth failed for '<name>'` | The one-time code was wrong. |
+| `added IP '<address>' (with score <n>) to ban list, ...` | ocserv banned the address. |
+
+Each wrong password adds points to the address, including the first two tries, which are not in the log.
+
+## Other warnings of ocpanel
+
+| Line | Meaning |
+|---|---|
+| `[helper] try <n> of a message of <alerts> to <admin>'s <kind> channel failed: ...` | An [alert](../get-alerts/#when-a-message-does-not-arrive) could not be sent. ocpanel tries three times. |
+| `[helper] the location database download failed: ...` | ocpanel uses the location data it has, and tries again later. |
+| `[helper] following ocserv's log, <where>, ended ...` | Only on a Linux host: this happens when ocserv restarts. ocpanel reads the log again after a second. |
+| `[helper] another program removed ocpanel's firewall rules; ...` | Only on a Linux host: ocpanel has loaded its rules again and restarts. The [security model](../security-model/#if-your-linux-host-has-a-firewall-of-its-own) explains how you can prevent this. |
+| `[tunnels] the IPsec tunnel <name> is down: <reason>` | An [IPsec tunnel](../connect-a-gateway-with-ipsec/) does not work. When it works again, there is a line with `is up`. |
+
+## Get more or fewer lines
+
+The log level sets how much ocserv writes. In the panel, open **Settings**, select the tab **Tunnel and firewall**, and change **Log level**. You can also use the variable `LOG_LEVEL` in Docker, or the line `log-level` in `ocserv.conf` on a Linux host:
+
+| Level | What ocserv writes |
+|---|---|
+| `1` | Only basic information. |
+| `2` | Normal information. |
+| `3` | Details that help you to find an error. |
+| `4` | Also the requests of the clients. |
+| `8` | Also secret data. Do not use this level on a server with real users. |
+| `9` | Also details of the TLS encryption. |
+
+The log level does not change the lines of the other sources.
+
+If you filter the log with another program, use the level in the line itself, such as `WARN`. On Alpine, the priority of the system log is often `err` also for normal lines.

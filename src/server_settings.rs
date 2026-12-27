@@ -13,11 +13,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::files;
+use crate::guard;
 use crate::net::Network;
 use crate::serverconf::ServerConfig;
 
 /// The kind of value a setting takes, which sets how a value is checked
-/// and how the page asks for it.
+/// and how the page shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// `true` or `false`.
@@ -49,6 +50,8 @@ pub enum Kind {
     /// A host name or address with an optional port; an IPv6 address goes in
     /// brackets.
     HostPort,
+    /// A host name, not an address, without a port; stored in lowercase.
+    HostName,
     /// An `https://` address with a host, without spaces, double quotes or
     /// backslashes.
     Https,
@@ -77,6 +80,10 @@ pub enum Kind {
     /// rules' messages, as ET INFO; the page offers the families of the
     /// rules in force as checkboxes.
     Families,
+    /// Rule families separated by commas, each with what its rules' matches
+    /// do, as ET MALWARE=block; the page offers a choice for each family of
+    /// the rules in force.
+    FamilyActions,
 }
 
 /// A setting the Settings page offers: the variable the entrypoint reads,
@@ -103,7 +110,7 @@ impl Spec {
         format!("s-{}", self.name.to_ascii_lowercase().replace('_', "-"))
     }
 
-    /// The id of the block holding the setting's label, input and hint.
+    /// The id of the block containing the setting's label, input and hint.
     pub fn field_anchor(&self) -> String {
         format!("{}-field", self.field_id())
     }
@@ -189,6 +196,18 @@ pub const SPECS: &[Spec] = &[
         SECONDS,
         "Connections",
         "Time to reconnect without signing in",
+    ),
+    spec(
+        "SAVE_SESSIONS",
+        Kind::Switch,
+        "Connections",
+        "Keep users signed in through a restart",
+    ),
+    spec(
+        "PACKET_BURSTS",
+        Kind::Switch,
+        "Connections",
+        "Pass packets in bursts",
     ),
     spec(
         "DYNAMIC_DNS",
@@ -282,7 +301,7 @@ pub const SPECS: &[Spec] = &[
         "GROUP_BY_URL",
         Kind::Switch,
         "Groups at sign-in",
-        "Reach a group at the server's address plus its name",
+        "Connect to a group at the server's address plus its name",
     ),
     spec(
         "DTLS",
@@ -334,6 +353,12 @@ pub const SPECS: &[Spec] = &[
         "Cisco client compatibility",
     ),
     spec(
+        "FIPS_MODE",
+        Kind::Switch,
+        "Tunnel and firewall",
+        "FIPS mode",
+    ),
+    spec(
         "LOG_LEVEL",
         Kind::Choice(&[
             ("0", "Default"),
@@ -346,6 +371,18 @@ pub const SPECS: &[Spec] = &[
         ]),
         "Tunnel and firewall",
         "Log level",
+    ),
+    spec(
+        crate::domains::MINUTES,
+        Kind::Positive("min"),
+        DOMAIN_NAMES,
+        "Look up single names every",
+    ),
+    spec(
+        crate::domains::ADDRESSES,
+        Kind::Positive("addresses"),
+        DOMAIN_NAMES,
+        "Most addresses kept",
     ),
     spec("RADIUS_SERVER", Kind::HostPort, "RADIUS", "RADIUS server"),
     spec("RADIUS_SECRET", Kind::Secret, "RADIUS", "Shared secret"),
@@ -424,14 +461,57 @@ pub const SPECS: &[Spec] = &[
             ("stop", "Stop the container"),
         ]),
         SINGLE_SIGN_ON,
-        "When the provider cannot be reached at start",
+        "When the provider does not respond at start",
     ),
+    spec(
+        crate::devicecheck::CLOUD,
+        Kind::Choice(crate::devicecheck::Cloud::CHOICES),
+        DEVICE_CHECK,
+        "Microsoft cloud",
+    ),
+    spec(
+        crate::devicecheck::TENANT,
+        Kind::Identifier,
+        DEVICE_CHECK,
+        "Directory (tenant) ID",
+    ),
+    spec(
+        crate::devicecheck::CLIENT_ID,
+        Kind::Identifier,
+        DEVICE_CHECK,
+        "Application (client) ID",
+    ),
+    spec(
+        crate::devicecheck::CLIENT_SECRET,
+        Kind::Secret,
+        DEVICE_CHECK,
+        "Client secret",
+    ),
+    spec(
+        crate::devicecheck::MINUTES,
+        Kind::Positive("min"),
+        DEVICE_CHECK,
+        "Time between device checks",
+    ),
+    spec(
+        "DDNS_PROVIDER",
+        Kind::Choice(&[
+            ("", "Off"),
+            ("cloudflare", "Cloudflare"),
+            ("duckdns", "DuckDNS"),
+        ]),
+        DDNS,
+        "Keep the name current at",
+    ),
+    spec("DDNS_NAME", Kind::HostName, DDNS, "Name"),
+    spec("DDNS_TOKEN", Kind::Secret, DDNS, "Token"),
+    spec("DDNS_ZONE_ID", Kind::Identifier, DDNS, "Cloudflare zone ID"),
     spec("METRICS_PORT", Kind::Port, METRICS, "Plain metrics port"),
     spec(
         "METRICS_NETWORKS",
         Kind::Networks,
         METRICS,
-        "Networks that may reach it",
+        "Networks that may connect to it",
     ),
     spec(
         "METRICS_PER_USER",
@@ -467,6 +547,96 @@ pub const SPECS: &[Spec] = &[
         Kind::Number("min"),
         INTRUSION_DETECTION,
         "Count an alert's repeats for",
+    ),
+    spec(
+        "IDS_ACTIONS",
+        Kind::FamilyActions,
+        INTRUSION_DETECTION,
+        "What each rule family does",
+    ),
+    spec(
+        "IDS_UNCHECKED",
+        Kind::Choice(&[("pass", "Let them pass"), ("drop", "Drop them")]),
+        INTRUSION_DETECTION,
+        "Packets Suricata cannot check",
+    ),
+    spec(
+        "IDS_UNCHECKED_SERVER",
+        Kind::Choice(&[("pass", "Let it pass"), ("drop", "Drop it")]),
+        INTRUSION_DETECTION,
+        "VPN traffic to this server while Suricata is not running",
+    ),
+    spec(
+        guard::ACTION,
+        Kind::Choice(guard::Action::CHOICES),
+        ATTACK_PROTECTION,
+        "When many sign-ins fail",
+    ),
+    spec(
+        guard::FAILURES,
+        Kind::Positive("sign-ins"),
+        ATTACK_PROTECTION,
+        "Failed sign-ins that count as an attack",
+    ),
+    spec(
+        guard::MINUTES,
+        Kind::Number("min"),
+        ATTACK_PROTECTION,
+        "The first lockdown lasts",
+    ),
+    spec(
+        guard::RECORDING_DAYS,
+        Kind::Positive("days"),
+        ATTACK_PROTECTION,
+        "Recording before the first lockdown",
+    ),
+    spec(
+        guard::KNOWN,
+        Kind::Choice(guard::Known::CHOICES),
+        ATTACK_PROTECTION,
+        "Networks known for an account",
+    ),
+    spec(
+        guard::KNOWN_DAYS,
+        Kind::Positive("days"),
+        ATTACK_PROTECTION,
+        "A network stays known for",
+    ),
+    spec(
+        guard::ACCOUNT_FAILURES,
+        Kind::Number("sign-ins"),
+        ATTACK_PROTECTION,
+        "Failed sign-ins that lock one account",
+    ),
+    spec(
+        guard::GUESSED,
+        Kind::Choice(guard::OnGuess::CHOICES),
+        ATTACK_PROTECTION,
+        "The right password for a locked account",
+    ),
+    spec(
+        guard::DOUBLE,
+        Kind::Switch,
+        ATTACK_PROTECTION,
+        "Make each repeated lock twice as long",
+    ),
+    spec(
+        guard::LOCK_HOURS,
+        Kind::Positive("h"),
+        ATTACK_PROTECTION,
+        "A repeated lock lasts at most",
+    ),
+    spec(
+        guard::BLOCK_DAYS,
+        Kind::Positive("days"),
+        ATTACK_PROTECTION,
+        "A repeated block at the firewall lasts at most",
+    ),
+    spec(
+        guard::SIGNALS,
+        Kind::Switch,
+        ATTACK_PROTECTION,
+        "Act on what other servers see",
     ),
     spec(
         "BACKUP_MAX_MB",
@@ -538,7 +708,75 @@ pub const SPECS: &[Spec] = &[
         ONBOARDING,
         "Email the kit while the user portal is off",
     ),
+    spec(
+        "GOOGLE_PULL_MINUTES",
+        Kind::Positive("min"),
+        ONBOARDING,
+        "Pull Google Workspace groups every",
+    ),
+    spec(
+        "PORTAL_CONNECTIONS_KEEP_ALIVE",
+        Kind::Switch,
+        USER_PORTAL,
+        "Open terminals, desktops and file pages keep the portal session alive",
+    ),
+    spec(
+        "OIDC_KEY_ROTATION_DAYS",
+        Kind::Positive("days"),
+        USER_PORTAL,
+        "Replace the single sign-on key every",
+    ),
+    spec(
+        "PORTAL_APPS_DOMAIN",
+        Kind::HostName,
+        USER_PORTAL,
+        "Domain for web apps",
+    ),
+    spec(
+        "PORTAL_UPLOAD_MAX_MB",
+        Kind::Number("MB"),
+        USER_PORTAL,
+        "Largest uploaded file",
+    ),
+    spec(
+        "PORTAL_APPS_VIEW",
+        Kind::Choice(&[
+            ("icons", "Icons"),
+            ("list", "List"),
+            ("details", "Details"),
+            ("panels", "Panels"),
+        ]),
+        USER_PORTAL,
+        "The Apps page opens in",
+    ),
+    spec(
+        "PORTAL_APPS_ICONS",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the Icons view",
+    ),
+    spec(
+        "PORTAL_APPS_LIST",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the List view",
+    ),
+    spec(
+        "PORTAL_APPS_DETAILS",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the Details view",
+    ),
+    spec(
+        "PORTAL_APPS_PANELS",
+        Kind::Switch,
+        USER_PORTAL,
+        "Offer the Panels view",
+    ),
 ];
+
+/// The Settings page's section for the domain names in the firewall's rules.
+pub const DOMAIN_NAMES: &str = "Domain names in rules";
 
 /// The Settings page's section for data allowances and last days, which
 /// each user's and group's settings page sets.
@@ -548,12 +786,26 @@ pub const QUOTAS: &str = "Quotas";
 /// adding a user and resetting a password offer.
 pub const ONBOARDING: &str = "Onboarding";
 
+/// The Settings page's section for the user portal's terminals and
+/// desktops.
+pub const USER_PORTAL: &str = "User portal";
+
 /// The Settings page's section for backups, whose tab also makes and
 /// restores them.
 pub const BACKUPS: &str = "Backups";
 
 /// The Settings page's section for the OIDC browser login.
 pub const SINGLE_SIGN_ON: &str = "Single sign-on (OIDC)";
+
+/// The Settings page's section for the check of VPN users' devices in
+/// Microsoft Entra ID, whose tab also sets the devices' CA and lists the
+/// devices.
+pub const DEVICE_CHECK: &str = "Device check";
+
+/// The Settings page's section for keeping a name's DNS records on the
+/// server's public addresses, whose tab also shows the last check of them
+/// and of the VPN's name.
+pub const DDNS: &str = "Dynamic DNS";
 
 /// The Settings page's section for the Prometheus metrics, whose tab also
 /// lists the tokens that let a scraper read them.
@@ -564,12 +816,16 @@ pub const METRICS: &str = "Metrics";
 /// events.
 pub const INTRUSION_DETECTION: &str = "Intrusion detection";
 
+/// The Settings page's section for what happens when many sign-ins fail,
+/// whose state the Bans page's tab of the same name shows.
+pub const ATTACK_PROTECTION: &str = "Attack protection";
+
 /// The setting named `name`, if the page offers it.
 pub fn spec_of(name: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|spec| spec.name == name)
 }
 
-/// When a change reaches ocserv.
+/// When a change applies to ocserv.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Apply {
@@ -592,8 +848,7 @@ pub enum Source {
     /// The image's ocserv was built without the module the setting needs,
     /// as the default image's without single sign-on.
     Image,
-    /// A feature of the image that a plain host does not have, as the
-    /// image's NAT and intrusion detection.
+    /// A feature of the image that a plain host does not have.
     Host,
 }
 
@@ -743,6 +998,27 @@ pub fn write_stored(path: &Path, stored: &BTreeMap<String, String>) -> Result<()
     files::write_private(path, text.as_bytes())
 }
 
+/// The value of a number setting that `get` reads, checked against its range,
+/// and its default while it is unset. The setting is its name, default,
+/// lowest and highest value.
+pub fn whole(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    (name, default, low, high): (&str, u64, u64, u64),
+) -> Result<u64, String> {
+    let text = match get(name)? {
+        Some(text) if !text.trim().is_empty() => text,
+        Some(_) | None => return Ok(default),
+    };
+    let value: u64 = text
+        .trim()
+        .parse()
+        .map_err(|error| format!("{name} must be a whole number, not '{text}': {error}"))?;
+    if !(low..=high).contains(&value) {
+        return Err(format!("{name} must be from {low} to {high}, not {value}"));
+    }
+    Ok(value)
+}
+
 /// The value to store for `value` typed into the field of the setting
 /// `spec`, in the form the entrypoint reads, or none for an empty field,
 /// which returns the setting to its default.
@@ -834,6 +1110,8 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
                 .map_err(|problem| format!("{name}: {problem}"))?;
             value.to_owned()
         }
+        Kind::HostName => crate::config::Host::typed_name(value)
+            .map_err(|problem| format!("{name}: {problem}"))?,
         Kind::Https => match value.strip_prefix("https://") {
             Some(rest)
                 if !rest.is_empty()
@@ -929,6 +1207,7 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
             lower
         }
         Kind::Families => crate::ids::families_text(&crate::ids::families(value)?),
+        Kind::FamilyActions => crate::ids::actions_text(&crate::ids::actions(value)?),
     };
     Ok((!checked.is_empty()).then_some(checked))
 }
@@ -1066,6 +1345,26 @@ pub trait Renderer: Send {
     fn restarted(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// Gives a configuration that is edited in place the options for saved
+    /// sessions and packet bursts when the host's ocserv has them, as after
+    /// an update, and removes them when it lacks them. Returns whether the
+    /// configuration changed; a problem goes to the log.
+    fn place_options(&mut self) -> bool {
+        false
+    }
+
+    /// Whether the ocserv that runs with the configuration has the option
+    /// `option`. The image's has every option ocpanel sets.
+    fn has_option(&self, _option: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// Why the GnuTLS of the ocserv that runs with the configuration cannot
+    /// run in FIPS mode; none where it can, as the image's.
+    fn fips_refusal(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// The entrypoint's own builder, which ocserv checks the result of.
@@ -1093,14 +1392,17 @@ impl Renderer for System {
 }
 
 /// A builder for the tests and the development server: the configuration
-/// stays as it is, and the record takes the stored values the way the
-/// entrypoint would.
+/// stays as it is, apart from the devices' CA, and the record takes the
+/// stored values the way the entrypoint would.
 #[cfg(any(test, debug_assertions))]
 pub struct Fake {
     /// The record at start.
     pub start: Vec<StateLine>,
     pub config: PathBuf,
     pub stored: PathBuf,
+    /// The certificate of the devices' CA, which the configuration names
+    /// while the file exists.
+    pub device_ca: PathBuf,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -1120,7 +1422,10 @@ impl Renderer for Fake {
                 (name.clone(), *apply, source, value)
             })
             .collect();
-        fs::copy(&self.config, config).map_err(|error| format!("{}: {error}", config.display()))?;
+        let text = fs::read_to_string(&self.config)
+            .map_err(|error| format!("{}: {error}", self.config.display()))?;
+        let text = crate::host_config::with_device_ca(&text, &self.device_ca)?;
+        fs::write(config, text).map_err(|error| format!("{}: {error}", config.display()))?;
         write_state(state, &record)
     }
 }
@@ -1155,6 +1460,38 @@ const NOT_RELOADED: &[&str] = &[
     "log-level",
     "syslog-facility",
 ];
+
+/// Builds the configuration again with `renderer`, beside `config` and the
+/// settings' record `state`, and installs both when a reload applies every
+/// option that changed, or always when the renderer edits in place, then
+/// keeping the file it replaces as `.conf.previous` when anything changed.
+/// Returns the options that changed and whether it installed them.
+pub fn rebuild(
+    renderer: &mut dyn Renderer,
+    config: &Path,
+    state: &Path,
+) -> Result<(Vec<String>, bool), String> {
+    let next_config = config.with_extension("conf.next");
+    let next_state = state.with_extension("next");
+    renderer.render(&next_config, &next_state)?;
+    let running = ServerConfig::read(config)?;
+    let next = ServerConfig::read(&next_config)?;
+    let (changed, reloadable) = difference(&running, &next);
+    let in_place = renderer.in_place();
+    if !reloadable && !in_place {
+        for path in [&next_config, &next_state] {
+            fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        return Ok((changed, false));
+    }
+    if in_place && !changed.is_empty() {
+        let previous = config.with_extension("conf.previous");
+        fs::copy(config, &previous).map_err(|error| format!("{}: {error}", previous.display()))?;
+    }
+    fs::rename(&next_config, config).map_err(|error| format!("{}: {error}", config.display()))?;
+    fs::rename(&next_state, state).map_err(|error| format!("{}: {error}", state.display()))?;
+    Ok((changed, true))
+}
 
 /// Whether a reload applies a change to the ocserv option `option`.
 pub fn reloads(option: &str) -> bool {
@@ -1304,6 +1641,27 @@ mod tests {
             checked("RESTRICT_TO_ROUTES", "Auto").unwrap(),
             Some("auto".to_owned())
         );
+    }
+
+    #[test]
+    fn a_host_name_setting_says_what_to_leave_out_of_an_address() {
+        assert_eq!(
+            checked("PORTAL_APPS_DOMAIN", " Apps.Example.com ").unwrap(),
+            Some("apps.example.com".to_owned())
+        );
+        for (value, reason) in [
+            (
+                "https://apps.example.com",
+                "leave https:// and any path out",
+            ),
+            ("apps.example.com:8448", "leave the port out"),
+            ("192.0.2.7", "is an address"),
+            ("apps example.com", "only letters, digits, hyphens and dots"),
+        ] {
+            let error = checked("PORTAL_APPS_DOMAIN", value).unwrap_err();
+            assert!(error.starts_with("PORTAL_APPS_DOMAIN: "), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

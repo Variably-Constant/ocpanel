@@ -1,6 +1,8 @@
 {% extends "shell.html" %}
+{% block refreshes %} data-refreshes="0"{% endblock %}
+{% block refresh_menu %}{% include "refresh_menu.html" %}{% endblock %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Sites</h1><p class="sub">Your sites' networks, and which reach beyond the VPN</p></div></div>
+<div class="page-h"><div><h1 class="h1">Sites</h1><p class="sub">Your sites' networks, and which connect beyond the VPN</p></div></div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
@@ -21,7 +23,7 @@
 <td><div><a class="name-link" href="{{ row.settings }}">{{ row.name }}</a></div><div class="cell-sub">{{ row.kind }}</div></td>
 <td class="mono" data-label="Networks">{% for network in row.networks %}<div>{{ network }}</div>{% endfor %}</td>
 <td>{% if row.connected %}<span class="pill pill-ok">Connected</span>{% else %}<span class="pill pill-mute">Not connected</span>{% endif %}</td>
-<td data-label="Beyond the VPN">{% if row.user %}<div class="act-row">{% if row.egress %}<span class="pill pill-info">On</span>{% else %}<span class="pill pill-mute">Off</span>{% endif %}{% if can_operate %}<form method="post" action="/sites/egress"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="user" value="{{ row.name }}">{% if row.egress %}<input type="hidden" name="on" value="off"><button class="btn btn-sm btn-icon" type="submit" aria-label="Turn off traffic beyond the VPN for {{ row.name }}" data-tip="Turn off"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_LEFT }}"></path></svg></button>{% else %}<input type="hidden" name="on" value="on"><button class="btn btn-sm btn-icon" type="submit" aria-label="Turn on traffic beyond the VPN for {{ row.name }}" data-tip="Turn on"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_RIGHT }}"></path></svg></button>{% endif %}</form>{% endif %}</div>{% else %}<span class="cell-sub">Set for users only</span>{% endif %}</td>
+<td data-label="Beyond the VPN">{% if row.user %}<div class="act-row">{% if row.egress %}<span class="pill pill-info">On</span>{% else %}<span class="pill pill-mute">Off</span>{% endif %}{% if can_operate %}<form method="post" action="/sites/egress"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="user" value="{{ row.name }}">{% if row.egress %}<input type="hidden" name="on" value="off"><button class="btn btn-sm btn-icon" type="submit" aria-label="Turn off traffic beyond the VPN for {{ row.name }}" data-tip="Turn off"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_RIGHT }}"></path></svg></button>{% else %}<input type="hidden" name="on" value="on"><button class="btn btn-sm btn-icon" type="submit" aria-label="Turn on traffic beyond the VPN for {{ row.name }}" data-tip="Turn on"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_LEFT }}"></path></svg></button>{% endif %}</form>{% endif %}</div>{% else %}<span class="cell-sub">Set for users only</span>{% endif %}</td>
 </tr>
 {% endfor %}
 </tbody>
@@ -29,5 +31,28 @@
 </div>
 {% endif %}
 </section>
-<p class="hint">Beyond the VPN lets a site's networks reach the internet and other networks outside the VPN. It is off by default.</p>
+<section class="card" aria-labelledby="tunnels-title">
+<div class="card-h"><h2 class="card-t" id="tunnels-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_SPLIT }}"></path></svg>IPsec tunnels</h2><span class="act-row">{% if tunnels.is_empty() %}<span class="pill pill-mute">None</span>{% else %}<span class="pill pill-info">{{ tunnels.len() }}</span>{% endif %}{% if dialog.is_some() %}<button class="btn btn-sm btn-icon" type="button" commandfor="tunnel-dialog" command="show-modal" aria-label="Add a tunnel" data-tip="Add a tunnel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
+{% if tunnels.is_empty() %}
+<p class="card-b empty">No tunnels yet. A tunnel connects the VPN with the networks behind a FortiGate, a UniFi gateway, pfSense, AWS, Azure, Google Cloud or another IKEv2 gateway.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Tunnel</th><th scope="col">Networks</th><th scope="col">State</th><th scope="col">Beyond the VPN</th></tr></thead>
+<tbody>
+{% for row in tunnels %}
+<tr id="{{ crate::search::anchor("tunnel", row.id.to_string()) }}">
+<td class="wrap"><div><a class="name-link" href="/sites/tunnels/{{ row.id }}">{{ row.name }}</a></div><div class="cell-sub">{{ row.gateway }}</div></td>
+<td class="mono" data-label="Networks">{% for network in row.networks %}<div>{{ network }}</div>{% endfor %}</td>
+<td class="wrap" data-label="State"><span class="pill {{ row.health.class }}">{{ row.health.word }}</span>{% if !row.health.note.is_empty() %}<div class="cell-sub">{{ row.health.note }}</div>{% endif %}{% if let Some(since) = row.health.since %}<div class="cell-sub">Since <time datetime="{{ since.iso }}" data-local-time="">{{ since.text }} UTC</time></div>{% endif %}</td>
+<td data-label="Beyond the VPN">{% if row.egress %}<span class="pill pill-info">On</span>{% else %}<span class="pill pill-mute">Off</span>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+<p class="hint">Beyond the VPN lets a site's networks connect to the internet and other networks outside the VPN. It is off by default.</p>
+{% if let Some(dialog) = dialog %}{% include "tunnel_dialog.html" %}{% endif %}
 {% endblock %}

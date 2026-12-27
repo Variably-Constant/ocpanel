@@ -1,0 +1,12 @@
+{% import "schedule_fields.html" as schedule_fields %}
+{% macro fields(scope, index, checks) %}
+<fieldset class="field-box"><legend class="label">Extra checks</legend>
+<div class="field pick"><label class="label" for="{{ scope }}-{{ index }}-confirm">Passkey or code</label><select class="input" id="{{ scope }}-{{ index }}-confirm" name="confirm"><option value="none"{% if !checks.confirm %} selected{% endif %}>Not needed</option><option value="confirm"{% if checks.confirm %} selected{% endif %}>Needed</option></select>
+<div class="pick-confirm field"><label class="label" for="{{ scope }}-{{ index }}-confirm-minutes">Good for<span class="sr-only"> this many minutes</span></label><div class="input-unit"><input class="input" id="{{ scope }}-{{ index }}-confirm-minutes" name="confirm_minutes" value="{{ checks.minutes }}" inputmode="numeric" autocomplete="off"><span class="unit" aria-hidden="true">min</span></div><p class="hint">Needed again after this long without use. A user with neither cannot open the app.</p></div></div>
+<div class="field"><label class="label" for="{{ scope }}-{{ index }}-device">Compliant device</label><select class="input" id="{{ scope }}-{{ index }}-device" name="device"><option value="none"{% if !checks.device %} selected{% endif %}>Not needed</option><option value="needed"{% if checks.device %} selected{% endif %}{% if !checks.device_open %} disabled{% endif %}>Needed</option></select><p class="hint">{{ checks.device_hint }}</p></div>
+{% call schedule_fields::fields(scope ~ "-" ~ index, "Hours", checks.hours) %}{% endcall %}
+<fieldset class="field" data-last-days{% if checks.last_days.is_empty() %} hidden{% endif %}><legend class="label">Last day</legend>
+<div class="field-row" data-last-day-rows>{% for row in checks.last_days %}<label class="field"><span class="label">{{ row.label }}</span><input class="input" type="date" name="{{ row.field }}" value="{{ row.day }}"></label>{% endfor %}</div>
+<p class="hint">In the server's time. Empty for no end.</p></fieldset>
+</fieldset>
+{% endmacro %}

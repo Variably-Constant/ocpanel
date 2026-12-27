@@ -1,0 +1,112 @@
+{% extends "shell.html" %}
+{% block refreshes %} data-refreshes="0"{% endblock %}
+{% block refresh_menu %}{% include "refresh_menu.html" %}{% endblock %}
+{% block content %}
+{% include "servers_head.html" %}
+<section class="card" aria-labelledby="servers-title">
+<div class="card-h"><h2 class="card-t" id="servers-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COMPUTER_TOWER }}"></path></svg>Servers</h2><span class="act-row"><span class="pill pill-info">{{ rows.len() }}</span>{% if !dialogs.is_empty() %}<button class="btn btn-sm btn-icon" type="button" commandfor="server-new-dialog" command="show-modal" aria-label="Add a server" data-tip="Add a server"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Server</th><th scope="col">State</th><th scope="col">Sessions</th><th scope="col">Versions</th><th scope="col">Token</th><th class="actions" scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr id="server:{{ row.id }}">
+<td class="wrap"><div>{{ row.name }}</div>{% if let Some(address) = row.address %}<div class="cell-sub">{{ address }}</div>{% endif %}{% if let Some(host) = row.host %}<div class="cell-sub">{{ host }}</div>{% endif %}{% if let Some(who) = row.open_to %}<div class="cell-sub">Open to: {{ who }}</div>{% endif %}</td>
+<td class="wrap" data-label="State"><span class="pill {{ row.health.class }}">{{ row.health.word }}</span>{% if !row.health.note.is_empty() %}<div class="cell-sub">{{ row.health.note }}</div>{% endif %}{% if let Some(since) = row.health.since %}<div class="cell-sub">Since <time datetime="{{ since.iso }}" data-local-time="date">{{ since.text }} UTC</time></div>{% endif %}{% if let Some(checked) = row.checked %}<div class="cell-sub">Checked <time datetime="{{ checked.iso }}" data-local-time="">{{ checked.text }} UTC</time></div>{% endif %}</td>
+<td data-label="Sessions">{% if let Some(count) = row.sessions %}{{ count }}{% else %}<span class="cell-sub">Unknown</span>{% endif %}</td>
+<td data-label="Versions">{% for version in row.versions %}<div{% if !loop.first %} class="cell-sub"{% endif %}>{{ version }}</div>{% else %}<span class="cell-sub">Unknown</span>{% endfor %}</td>
+<td data-label="Token">{% if let Some(token) = row.token %}<div>{{ token.role }}</div>{% if token.reads_only %}<div class="cell-sub">Changes nothing there</div>{% endif %}{% if let Some(ends) = token.ends %}{% if token.soon %}<span class="pill pill-warn">Ends <time datetime="{{ ends.iso }}" data-local-time="date">{{ ends.text }} UTC</time></span>{% else %}<div class="cell-sub">Ends <time datetime="{{ ends.iso }}" data-local-time="date">{{ ends.text }} UTC</time></div>{% endif %}{% endif %}{% else if row.address.is_none() %}<span class="cell-sub">None needed</span>{% else %}<span class="cell-sub">Unknown</span>{% endif %}</td>
+<td class="actions">{% if let Some(address) = row.address %}<div class="row-actions">
+<a class="btn btn-sm btn-icon" href="{{ address }}/" target="_blank" rel="noopener noreferrer" aria-label="Open the panel of {{ row.name }}" data-tip="Open its panel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg></a>
+<form method="post" action="/servers/check"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Check {{ row.name }} now" data-tip="Check now"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button></form>
+{% if !dialogs.is_empty() %}<button class="btn btn-sm btn-icon" type="button" commandfor="server-{{ row.id }}-dialog" command="show-modal" aria-label="Change {{ row.name }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="server-{{ row.id }}-remove-dialog" command="show-modal" aria-label="Remove {{ row.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>{% endif %}
+</div>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+<p class="card-b hint">Every other server is checked once a minute.</p>
+</section>
+{% if let Some(groups) = groups %}
+<section class="card" aria-labelledby="groups-title">
+<div class="card-h"><h2 class="card-t" id="groups-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS_THREE }}"></path></svg>Admin groups</h2><span class="act-row"><span class="pill pill-info">{{ groups.len() }}</span>{% if !group_dialogs.is_empty() %}<button class="btn btn-sm btn-icon" type="button" commandfor="group-new-dialog" command="show-modal" aria-label="Add an admin group" data-tip="Add an admin group"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
+{% if groups.is_empty() %}<p class="card-b empty">No group yet. A server can be open to a group of admins.</p>{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Group</th><th scope="col">Admins</th><th scope="col">Servers</th>{% if !group_dialogs.is_empty() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for group in groups %}
+<tr id="admin-group:{{ group.id }}">
+<td class="wrap">{{ group.name }}</td>
+<td class="wrap" data-label="Admins">{% if group.members.is_empty() %}<span class="cell-sub">None</span>{% else %}{{ group.members }}{% endif %}</td>
+<td class="wrap" data-label="Servers">{% if group.servers.is_empty() %}<span class="cell-sub">None</span>{% else %}{{ group.servers }}{% endif %}</td>
+{% if !group_dialogs.is_empty() %}<td class="actions"><div class="row-actions">
+<button class="btn btn-sm btn-icon" type="button" commandfor="group-{{ group.id }}-dialog" command="show-modal" aria-label="Change {{ group.name }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="group-{{ group.id }}-remove-dialog" command="show-modal" aria-label="Remove {{ group.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>{% endif %}
+<p class="card-b hint">Owners may use every server.</p>
+</section>
+{% if !group_dialogs.is_empty() %}{% for group in groups %}
+<dialog class="card modal" id="group-{{ group.id }}-remove-dialog" aria-labelledby="group-{{ group.id }}-remove-title">
+<form method="post" action="/servers/groups/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ group.id }}">
+<div class="card-h"><h2 class="card-t" id="group-{{ group.id }}-remove-title">Remove {{ group.name }}?</h2></div>
+<p class="card-b empty">{% if group.servers.is_empty() %}No server is open to it.{% else %}Its admins lose their access to {{ group.servers }}, unless they are chosen there by role, name or another group.{% endif %}</p>
+<div class="card-f"><button class="btn" type="button" commandfor="group-{{ group.id }}-remove-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog>
+{% endfor %}{% endif %}
+{% endif %}
+{% for dialog in group_dialogs %}
+<dialog class="card modal" id="{{ dialog.dom }}-dialog" aria-labelledby="{{ dialog.dom }}-title">
+<form method="post" action="{% if dialog.id.is_some() %}/servers/groups/change{% else %}/servers/groups/add{% endif %}"><input type="hidden" name="csrf" value="{{ csrf }}">{% if let Some(id) = dialog.id %}<input type="hidden" name="id" value="{{ id }}">{% endif %}
+<div class="card-h"><h2 class="card-t" id="{{ dialog.dom }}-title">{{ dialog.heading }}</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="{{ dialog.dom }}-name">Name</label><input class="input" id="{{ dialog.dom }}-name" name="name" value="{{ dialog.name }}" maxlength="{{ crate::servers::MAX_NAME }}" autocomplete="off" required></div>
+{% if dialog.members.is_empty() %}<p class="hint">Every admin is an owner, and owners may use every server.</p>{% else %}<fieldset class="field choices"><legend class="label">Admins</legend><div class="chips">{% for tick in dialog.members %}<label class="pick"><input type="checkbox" name="member" value="{{ tick.value }}"{% if tick.on %} checked{% endif %}> {{ tick.label }}</label>{% endfor %}</div></fieldset>{% endif %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ dialog.dom }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">{% if dialog.id.is_some() %}Save{% else %}Add{% endif %}</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% for dialog in dialogs %}
+<dialog class="card modal modal-wide" id="{{ dialog.dom }}-dialog" aria-labelledby="{{ dialog.dom }}-title">
+<form method="post" action="{% if dialog.id.is_some() %}/servers/change{% else %}/servers/add{% endif %}"><input type="hidden" name="csrf" value="{{ csrf }}">{% if let Some(id) = dialog.id %}<input type="hidden" name="id" value="{{ id }}">{% endif %}
+<div class="card-h"><h2 class="card-t" id="{{ dialog.dom }}-title">{{ dialog.heading }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="{{ dialog.dom }}-name">Name</label><input class="input" id="{{ dialog.dom }}-name" name="name" value="{{ dialog.name }}" maxlength="{{ crate::servers::MAX_NAME }}" autocomplete="off" required></div>
+<div class="field"><label class="label" for="{{ dialog.dom }}-address">Address of its panel</label><input class="input mono" id="{{ dialog.dom }}-address" name="address" type="url" value="{{ dialog.address }}" placeholder="https://vpn2.example.com:8443" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">PANEL_ALLOWED_NETWORKS there must include this server's address.</p></div>
+<div class="field field-span"><label class="label" for="{{ dialog.dom }}-token">API token</label><input class="input mono" id="{{ dialog.dom }}-token" name="token" type="password" autocomplete="off" spellcheck="false"{% if let Some(hint) = dialog.token %} placeholder="Leave empty to keep {{ hint }}"{% else %} required{% endif %}><p class="hint">Made on the API page of the other server. An operator's token can change what these pages show; a viewer's only shows it.{% if dialog.token.is_some() %} A new address needs a token too.{% endif %}</p></div>
+<div class="field field-span"><label class="label" for="{{ dialog.dom }}-ca">CA certificate</label><textarea class="input mono" id="{{ dialog.dom }}-ca" name="ca" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">{{ dialog.ca }}</textarea><p class="hint">For a panel with a certificate from a private CA, as the image makes one. Empty for the public CAs.</p></div>
+<div class="field field-span pick"><label class="label" for="{{ dialog.dom }}-open">Who may use it</label><select class="input" id="{{ dialog.dom }}-open" name="open_to"><option value="everyone"{% if !dialog.chosen %} selected{% endif %}>Every admin</option><option value="chosen"{% if dialog.chosen %} selected{% endif %}>Owners, and the admins chosen here</option></select>
+<div class="pick-chosen stack">
+<fieldset class="field choices"><legend class="label">Roles</legend><div class="chips">{% for tick in dialog.roles %}<label class="pick"><input type="checkbox" name="role" value="{{ tick.value }}"{% if tick.on %} checked{% endif %}> {{ tick.label }}</label>{% endfor %}</div></fieldset>
+{% if !dialog.admins.is_empty() %}<fieldset class="field choices"><legend class="label">Admins</legend><div class="chips">{% for tick in dialog.admins %}<label class="pick"><input type="checkbox" name="admin" value="{{ tick.value }}"{% if tick.on %} checked{% endif %}> {{ tick.label }}</label>{% endfor %}</div></fieldset>{% endif %}
+{% if !dialog.own_groups.is_empty() %}<fieldset class="field choices"><legend class="label">Admin groups</legend><div class="chips">{% for tick in dialog.own_groups %}<label class="pick"><input type="checkbox" name="admin_group" value="{{ tick.value }}"{% if tick.on %} checked{% endif %}> {{ tick.label }}</label>{% endfor %}</div></fieldset>{% endif %}
+<div class="field"><label class="label" for="{{ dialog.dom }}-groups">Groups of the sign-in provider</label><textarea class="input" id="{{ dialog.dom }}-groups" name="groups" rows="2" spellcheck="false">{{ dialog.groups }}</textarea><p class="hint">One per line, as the identity provider or directory lists them when an admin signs in.</p></div>
+</div></div>
+<fieldset class="field field-span choices"><legend class="label">Attacks</legend>
+<label class="choice"><input type="checkbox" name="signals" value="on"{% if dialog.signals %} checked{% endif %}><span><span class="choice-t">Exchange attack signals</span><span class="hint">Both servers count failed sign-ins together, block the same addresses and lock down together. Needs an operator's token.</span></span></label>
+<label class="choice"><input type="checkbox" name="locks" value="on"{% if dialog.locks %} checked{% endif %}><span><span class="choice-t">Lock the users Suricata locks</span><span class="hint">A VPN user whom Suricata locks on one server is locked on the other too.</span></span></label>
+</fieldset>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ dialog.dom }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">{% if dialog.id.is_some() %}Save{% else %}Add{% endif %}</button></div>
+</form>
+</dialog>
+{% if let Some(id) = dialog.id %}
+<dialog class="card modal" id="{{ dialog.dom }}-remove-dialog" aria-labelledby="{{ dialog.dom }}-remove-title">
+<form method="post" action="/servers/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ id }}">
+<div class="card-h"><h2 class="card-t" id="{{ dialog.dom }}-remove-title">Remove {{ dialog.name }}?</h2></div>
+<p class="card-b empty">Its token is deleted here and stays valid there: remove it on that server's API page too. The server itself keeps running.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ dialog.dom }}-remove-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog>
+{% endif %}
+{% endfor %}
+{% endblock %}

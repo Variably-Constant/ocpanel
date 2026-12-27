@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn the_check_says_what_keeps_it_from_reaching_the_provider() {
+    fn the_check_says_why_it_cannot_connect_to_the_provider() {
         let dir = TestDir::new();
         let issuer = environment(&[("OIDC_ISSUER", "https://id.example.com")]);
         let missing = dir.path().join("missing.crt");

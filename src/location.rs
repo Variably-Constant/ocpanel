@@ -8,10 +8,10 @@ use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use maxminddb::{Reader, geoip2};
 use serde::{Deserialize, Serialize};
 
 use crate::files;
+use crate::mmdb::Database;
 
 /// The version of the history file this program reads and writes.
 const FORMAT_VERSION: u32 = 1;
@@ -71,7 +71,7 @@ const MAX_AREAS: usize = 50;
 const LEARNING_SECONDS: u64 = 30 * 86_400;
 const LEARNING_SIGN_INS: u32 = 10;
 
-/// How far back the sign-in hours reach, and how close to one of them a
+/// How far back the sign-in hours go, and how close to one of them a
 /// sign-in's time of day must be to count as usual, in seconds.
 const HOURS_KEPT: u64 = 30 * 86_400;
 const HOUR_WINDOW: u64 = 2 * 3600;
@@ -103,31 +103,23 @@ pub struct Edition {
 /// City Lite or MaxMind GeoLite2 City, and a network database, DB-IP ASN Lite
 /// or GeoLite2 ASN, when one is installed.
 pub struct Atlas {
-    city: Reader<Vec<u8>>,
-    networks: Option<Reader<Vec<u8>>>,
+    city: Database,
+    networks: Option<Database>,
 }
 
 impl Atlas {
     pub fn open(city: &Path, networks: Option<&Path>) -> Result<Atlas, String> {
-        let read = |path: &Path| {
-            Reader::open_readfile(path)
-                .map_err(|error| format!("the database {} cannot be read: {error}", path.display()))
-        };
         Ok(Atlas {
-            city: read(city)?,
-            networks: networks.map(read).transpose()?,
+            city: Database::open(city)?,
+            networks: networks.map(Database::open).transpose()?,
         })
     }
 
-    /// Databases held in memory, as downloads before they are installed.
+    #[cfg(test)]
     pub fn from_bytes(city: Vec<u8>, networks: Option<Vec<u8>>) -> Result<Atlas, String> {
-        let read = |bytes: Vec<u8>| {
-            Reader::from_source(bytes)
-                .map_err(|error| format!("the data is not a database: {error}"))
-        };
         Ok(Atlas {
-            city: read(city)?,
-            networks: networks.map(read).transpose()?,
+            city: Database::from_bytes(city)?,
+            networks: networks.map(Database::from_bytes).transpose()?,
         })
     }
 
@@ -135,9 +127,9 @@ impl Atlas {
     /// call themselves, as DBIP-City-Lite or GeoLite2-ASN, and when each was
     /// built, in Unix seconds.
     pub fn editions(&self) -> (Edition, Option<Edition>) {
-        let edition = |reader: &Reader<Vec<u8>>| Edition {
-            kind: reader.metadata().database_type.clone(),
-            built: reader.metadata().build_epoch,
+        let edition = |database: &Database| Edition {
+            kind: database.kind().to_owned(),
+            built: database.built(),
         };
         (edition(&self.city), self.networks.as_ref().map(edition))
     }
@@ -146,38 +138,62 @@ impl Atlas {
     /// nowhere, as a private one.
     pub fn place(&self, address: IpAddr) -> Result<Option<Place>, String> {
         let address = address.to_canonical();
-        let record: Option<geoip2::City> = self
-            .city
-            .lookup(address)
-            .map_err(|error| format!("{address} cannot be looked up: {error}"))?
-            .decode()
-            .map_err(|error| format!("the city record of {address} cannot be read: {error}"))?;
-        let Some(record) = record else {
+        let placed = placed(&self.city, address)
+            .map_err(|error| format!("{address} cannot be looked up in the city data: {error}"))?;
+        let Some((lat, lon, country)) = placed else {
             return Ok(None);
-        };
-        let (Some(lat), Some(lon)) = (record.location.latitude, record.location.longitude) else {
-            return Ok(None);
-        };
-        let asn = match &self.networks {
-            Some(reader) => {
-                let network: Option<geoip2::Asn> = reader
-                    .lookup(address)
-                    .map_err(|error| format!("{address} cannot be looked up: {error}"))?
-                    .decode()
-                    .map_err(|error| {
-                        format!("the network record of {address} cannot be read: {error}")
-                    })?;
-                network.and_then(|network| network.autonomous_system_number)
-            }
-            None => None,
         };
         Ok(Some(Place {
             lat,
             lon,
-            country: record.country.iso_code.map(str::to_ascii_uppercase),
-            asn,
+            country,
+            asn: self.provider(address)?,
         }))
     }
+
+    /// The number of the internet provider `address` belongs to, its
+    /// autonomous system; none when the network database does not know the
+    /// address, or while there is no such database.
+    pub fn provider(&self, address: IpAddr) -> Result<Option<u32>, String> {
+        let address = address.to_canonical();
+        match &self.networks {
+            Some(networks) => network_number(networks, address).map_err(|error| {
+                format!("{address} cannot be looked up in the network data: {error}")
+            }),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The latitude, the longitude and the country a city database gives
+/// `address`; none without both of the first two.
+fn placed(city: &Database, address: IpAddr) -> Result<Option<(f64, f64, Option<String>)>, String> {
+    let Some(mut record) = city.record(address)? else {
+        return Ok(None);
+    };
+    let lat = record.decimal(&["location", "latitude"])?;
+    let lon = record.decimal(&["location", "longitude"])?;
+    let (Some(lat), Some(lon)) = (lat, lon) else {
+        return Ok(None);
+    };
+    let country = record.text(&["country", "iso_code"])?;
+    Ok(Some((
+        lat,
+        lon,
+        country.map(|code| code.to_ascii_uppercase()),
+    )))
+}
+
+/// The autonomous system number a network database gives `address`.
+fn network_number(networks: &Database, address: IpAddr) -> Result<Option<u32>, String> {
+    let Some(mut record) = networks.record(address)? else {
+        return Ok(None);
+    };
+    record
+        .number(&["autonomous_system_number"])?
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|error| format!("its autonomous system number is too large: {error}"))
 }
 
 /// The databases in `config_dir` the checks read: MaxMind's copies while a
@@ -192,28 +208,19 @@ pub fn load_atlas(config_dir: &Path, key_set: bool) -> Result<Option<Atlas>, Str
     Atlas::open(&city, networks.as_deref()).map(Some)
 }
 
-/// Checks that downloaded bytes are a city database that places a public
-/// address.
-pub fn check_city(bytes: Vec<u8>) -> Result<(), String> {
-    let atlas = Atlas::from_bytes(bytes, None)?;
-    match atlas.place(IpAddr::from([8, 8, 8, 8]))? {
+/// Checks that the download at `path` is a city database that places a
+/// public address.
+pub fn check_city(path: &Path) -> Result<(), String> {
+    match placed(&Database::open(path)?, IpAddr::from([8, 8, 8, 8]))? {
         Some(_place) => Ok(()),
         None => Err("the download places 8.8.8.8 nowhere".to_owned()),
     }
 }
 
-/// Checks that downloaded bytes are a network database that knows a public
-/// address's network.
-pub fn check_networks(bytes: Vec<u8>) -> Result<(), String> {
-    let reader = Reader::from_source(bytes)
-        .map_err(|error| format!("the data is not a database: {error}"))?;
-    let probe = IpAddr::from([8, 8, 8, 8]);
-    let record: Option<geoip2::Asn> = reader
-        .lookup(probe)
-        .map_err(|error| format!("{probe} cannot be looked up: {error}"))?
-        .decode()
-        .map_err(|error| format!("the network record of {probe} cannot be read: {error}"))?;
-    match record.and_then(|record| record.autonomous_system_number) {
+/// Checks that the download at `path` is a network database that knows a
+/// public address's network.
+pub fn check_networks(path: &Path) -> Result<(), String> {
+    match network_number(&Database::open(path)?, IpAddr::from([8, 8, 8, 8]))? {
         Some(_number) => Ok(()),
         None => Err("the download gives 8.8.8.8 no network".to_owned()),
     }
@@ -453,10 +460,11 @@ pub struct KnownDevice {
 /// One reason a sign-in scored, with what it adds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reason {
-    /// The move from the last sign-in needs more than 1,000 km/h.
+    /// The move from the last sign-in, `seconds` before, needs more than
+    /// 1,000 km/h.
     Jump {
         km: u32,
-        kmh: u32,
+        seconds: u64,
     },
     /// A session is open more than 500 km away.
     OpenElsewhere {
@@ -494,9 +502,10 @@ impl Reason {
     /// The reason in words, for the event log and the alerts.
     pub fn words(&self) -> String {
         match self {
-            Reason::Jump { km, kmh } => {
-                format!("{km} km from the last sign-in, which needs {kmh} km/h")
-            }
+            Reason::Jump { km, seconds } => format!(
+                "{km} km from the last sign-in, {} earlier",
+                crate::units::span(*seconds)
+            ),
             Reason::OpenElsewhere { km } => format!("a session is open {km} km away"),
             Reason::Far { km } => format!("{km} km from every usual place"),
             Reason::NewNetwork { asn } => format!("a network not used before (AS{asn})"),
@@ -593,7 +602,7 @@ pub struct Stored {
 impl Default for Stored {
     fn default() -> Stored {
         Stored {
-            on: false,
+            on: true,
             refresh_hours: DEFAULT_REFRESH_HOURS,
         }
     }
@@ -631,7 +640,7 @@ impl Stored {
 
 /// Whose sign-ins a history records: a VPN user's or a panel admin's, which
 /// may share a name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Vpn,
@@ -718,6 +727,14 @@ impl Learning {
         self.accounts.entry((kind, name.to_owned())).or_default()
     }
 
+    /// The internet providers recorded for each account, by number, each with
+    /// when it was last seen.
+    pub fn providers(&self) -> impl Iterator<Item = (Kind, String, BTreeMap<u32, u64>)> {
+        self.accounts
+            .iter()
+            .map(|((kind, name), history)| (*kind, name.clone(), history.networks.clone()))
+    }
+
     /// Forgets everything recorded about a removed account; whether there
     /// was anything.
     pub fn forget_account(&mut self, kind: Kind, name: &str) -> bool {
@@ -751,7 +768,7 @@ pub fn km_between(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_RADIUS_KM * a.sqrt().min(1.0).asin()
 }
 
-/// Whole kilometers or km/h, for the reasons' words.
+/// Whole kilometers, for the reasons' words.
 fn whole(value: f64) -> u32 {
     if value.is_finite() && value > 0.0 {
         value.round().min(f64::from(u32::MAX)) as u32
@@ -797,16 +814,11 @@ impl History {
                 reasons.push(Reason::OpenElsewhere { km: whole(km) });
             } else if let Some(last) = &self.last {
                 let km = km_between(last.lat, last.lon, place.lat, place.lon);
-                let hours = seen.time.saturating_sub(last.time) as f64 / 3600.0;
-                let kmh = if hours > 0.0 {
-                    km / hours
-                } else {
-                    f64::INFINITY
-                };
-                if km > FAR_KM && kmh > JUMP_KMH {
+                let seconds = seen.time.saturating_sub(last.time);
+                if km > FAR_KM && km > JUMP_KMH * seconds as f64 / 3600.0 {
                     reasons.push(Reason::Jump {
                         km: whole(km),
-                        kmh: whole(kmh.min(f64::from(u32::MAX))),
+                        seconds,
                     });
                 }
             }
@@ -904,7 +916,7 @@ impl History {
     fn new_device(&self, seen: &Sighting) -> Option<String> {
         match fingerprinted(seen) {
             Some((device, fingerprint)) => (!self.fingerprints.contains_key(&fingerprint)
-                && !self.carries_over(device))
+                && !self.known_from_earlier_records(device))
             .then(|| device.words()),
             None => seen
                 .devices
@@ -916,7 +928,7 @@ impl History {
 
     /// Whether every string a server of an earlier version records `device`
     /// by is among the account's, a new client version aside.
-    fn carries_over(&self, device: &Device) -> bool {
+    fn known_from_earlier_records(&self, device: &Device) -> bool {
         let legacy = device.legacy();
         let known: BTreeSet<String> = self
             .devices
@@ -1190,8 +1202,16 @@ mod tests {
         let now = START + 39 * DAY + 10 * HOUR;
         let score = history.score(&at(moscow(), now), &[]);
         assert!(score.points >= REFUSE_AT, "{:?}", score.reasons);
-        assert!(matches!(score.reasons[0], Reason::Jump { .. }));
+        assert_eq!(
+            score.reasons[0].words(),
+            "8824 km from the last sign-in, 1 h earlier"
+        );
         assert_eq!(history.verdict(&score, now), Verdict::Refuse);
+        let at_once = history.score(&at(moscow(), START + 39 * DAY + 9 * HOUR), &[]);
+        assert_eq!(
+            at_once.reasons[0].words(),
+            "8824 km from the last sign-in, under 1 min earlier"
+        );
         let young = learned_in_denver(5);
         let now = START + 4 * DAY + 10 * HOUR;
         let score = young.score(&at(moscow(), now), &[]);
@@ -1310,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_recorded_by_its_earlier_strings_carries_over_once() {
+    fn a_device_recorded_by_its_earlier_strings_is_recognized_once() {
         let mut history = learned_in_denver(40);
         history.fingerprints.clear();
         history.devices = ["win", "AnyConnect Windows 4.10.06079"]
@@ -1487,17 +1507,17 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_setting_survives_a_save_and_starts_off() {
+    fn a_stored_setting_survives_a_save_and_starts_on() {
         let dir = crate::testdir::TestDir::new();
         let path = dir.path().join("location-checks.json");
         assert_eq!(Stored::open(&path).unwrap(), Stored::default());
-        assert!(!Stored::default().on);
-        let on = Stored {
-            on: true,
+        assert!(Stored::default().on);
+        let off = Stored {
+            on: false,
             refresh_hours: 3,
         };
-        on.save(&path).unwrap();
-        assert_eq!(Stored::open(&path).unwrap(), on);
+        off.save(&path).unwrap();
+        assert_eq!(Stored::open(&path).unwrap(), off);
         fs::write(&path, br#"{"on":true,"refresh_hours":0}"#).unwrap();
         assert!(Stored::open(&path).is_err());
     }
@@ -1531,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_versions_history_file_loads_and_carries_its_devices_over() {
+    fn an_earlier_versions_history_file_loads_and_keeps_its_devices() {
         let dir = crate::testdir::TestDir::new();
         let path = dir.path().join("locations.json");
         let earlier = r#"{"version":1,"accounts":[{"kind":"vpn","name":"alex","history":{

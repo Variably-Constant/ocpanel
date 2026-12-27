@@ -1,6 +1,9 @@
-{{- /* Hextra 0.13.0's image hook, with one addition: a static image under
-/images/panel/ whose copy is in /images/panel/dark/ shows each in its theme
-(assets/css/custom.css). */ -}}
+{{- /* Hextra 0.13.0's image hook, with one addition for the pictures of the
+panel, the files under /images/panel/. A page shows such a picture at the size
+that the panel has on a screen, which is half of the file's pixels. If there
+is a copy of the file in /images/panel/dark/, each theme shows its own
+(assets/css/custom.css). Values behind the picture's address cut out a part
+and mark buttons in it (panel-picture.html). */ -}}
 {{- $alt := .PlainText | safeHTML -}}
 {{- $lazyLoading := .Page.Site.Params.enableImageLazyLoading | default true -}}
 {{- $enableImageZoom := .Page.Site.Params.imageZoom.enable | default false -}}
@@ -9,7 +12,7 @@
 {{- end -}}
 {{- $dest := .Destination -}}
 {{- $url := urls.Parse $dest -}}
-{{- $darkDest := "" -}}
+{{- $pictures := dict -}}
 
 {{- $isLocal := not $url.Scheme -}}
 {{- $isPage := and (eq .Page.Kind "page") (not .Page.BundleType) -}}
@@ -27,9 +30,14 @@
       {{/* Images under static directory */}}
       {{- $dest = (relURL (strings.TrimPrefix "/" $dest)) -}}
       {{- if hasPrefix $url.Path "/images/panel/" -}}
-        {{- $dark := printf "images/panel/dark/%s" (path.Base $url.Path) -}}
-        {{- if fileExists (printf "static/%s" $dark) -}}
-          {{- $darkDest = relURL $dark -}}
+        {{- $name := path.Base $url.Path -}}
+        {{- with resources.Get (printf "panel/%s" $name) -}}
+          {{- $pictures = dict "light" (partial "panel-picture.html" (dict "image" . "query" $url.Query)) -}}
+        {{- else -}}
+          {{- errorf "%s: there is no picture %s" .PageInner.File.Path $url.Path -}}
+        {{- end -}}
+        {{- with resources.Get (printf "panel/dark/%s" $name) -}}
+          {{- $pictures = merge $pictures (dict "dark" (partial "panel-picture.html" (dict "image" . "query" $url.Query))) -}}
         {{- end -}}
       {{- end -}}
     {{- end -}}
@@ -60,8 +68,9 @@
 {{- end -}}
 
 {{- $shown := "" -}}
-{{- if $darkDest -}}
-  {{- $shown = printf `<img src="%s" class="light-theme-only" alt="%s" %s%s%s /><img src="%s" class="dark-theme-only" alt="%s" %s%s%s />` ($dest | safeURL) $alt $attributes (cond $enableImageZoom " data-zoomable" "") (cond $lazyLoading ` loading="lazy"` "") ($darkDest | safeURL) $alt $attributes (cond $enableImageZoom " data-zoomable" "") (cond $lazyLoading ` loading="lazy"` "") -}}
+{{- range $theme, $picture := $pictures -}}
+  {{- $class := cond (gt (len $pictures) 1) (printf ` class="%s-theme-only"` $theme) "" -}}
+  {{- $shown = printf `%s<img src="%s"%s width="%d" height="%d" alt="%s" %s%s%s />` $shown $picture.RelPermalink $class (div $picture.Width 2) (div $picture.Height 2) $alt $attributes (cond $enableImageZoom " data-zoomable" "") (cond $lazyLoading ` loading="lazy"` "") -}}
 {{- end -}}
 
 {{- with .Title -}}

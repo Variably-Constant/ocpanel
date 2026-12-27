@@ -5,13 +5,15 @@
 use std::fmt;
 use std::fs;
 
-use data_encoding::BASE64;
+use data_encoding::{BASE64, HEXLOWER};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::pki::{self, Graded, Standing};
 use crate::serverconf::ServerConfig;
 use crate::totp;
 
@@ -39,6 +41,17 @@ pub struct Kit {
     /// The pin of the server's key, `pin-sha256:...`, as openconnect's
     /// `--servercert` takes it.
     pub pin: String,
+    /// While a new key waits to take the server key's place, its pin.
+    #[serde(default)]
+    pub next_pin: Option<String>,
+    /// The [`fingerprint`] of the server's certificate, then the new key's
+    /// while one waits, for clients that show no pin.
+    #[serde(default)]
+    pub fingerprints: Vec<String>,
+    /// The image CA's certificate, then the one that replaces it while it
+    /// waits, for clients that trust a CA rather than a pin; none on a host.
+    #[serde(default)]
+    pub authorities: Vec<CaFile>,
     /// The password the change set, if it set one.
     pub password: Option<String>,
     /// The authenticator key the change made, if it made one.
@@ -48,6 +61,10 @@ pub struct Kit {
     pub codes: bool,
     /// Whether Cisco Secure Client can connect.
     pub cisco: bool,
+    /// The file name of the AnyConnect profile ocserv sends Cisco clients,
+    /// when it sends one.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 impl Kit {
@@ -58,6 +75,14 @@ impl Kit {
             Some(secret) => format!("https://{}/?{secret}", self.address),
             None => format!("https://{}/", self.address),
         }
+    }
+
+    /// Every pin a client accepts now: the server key's, then the new key's
+    /// while one waits to take its place.
+    pub fn pins(&self) -> Vec<String> {
+        let mut pins = vec![self.pin.clone()];
+        pins.extend(self.next_pin.clone());
+        pins
     }
 }
 
@@ -116,6 +141,25 @@ impl fmt::Debug for Authenticator {
     }
 }
 
+/// A CA certificate a client installs to trust the server, as a file: its
+/// name and its PEM text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaFile {
+    pub name: String,
+    pub pem: String,
+}
+
+impl CaFile {
+    /// The media type a browser installs a CA certificate from.
+    pub const MEDIA_TYPE: &'static str = "application/x-x509-ca-cert";
+
+    /// The file in base64, as a `data:` link contains it.
+    pub fn base64(&self) -> String {
+        BASE64.encode(self.pem.as_bytes())
+    }
+}
+
 /// What every kit tells about the server. It is read before a change, so
 /// that a server that cannot be described is refused before anything
 /// changes.
@@ -124,13 +168,22 @@ pub struct Server {
     pub address: String,
     pub camouflage: Option<String>,
     pub pin: String,
+    /// While a new key waits to take the server key's place, its pin.
+    pub next_pin: Option<String>,
+    /// The [`fingerprint`] of the server's certificate, then the new key's
+    /// while one waits.
+    pub fingerprints: Vec<String>,
+    /// The image CA's certificates clients install; none on a host.
+    pub authorities: Vec<CaFile>,
     pub codes: bool,
     pub cisco: bool,
+    /// The file name of the AnyConnect profile ocserv sends Cisco clients.
+    pub profile: Option<String>,
 }
 
 impl Server {
     /// The server the running configuration `config` describes, which
-    /// clients reach at `address`, with the pin of the certificate it names.
+    /// clients connect to at `address`, with the pin of the certificate it names.
     pub fn of(config: &ServerConfig, address: &str) -> Result<Server, String> {
         let certificate = config.server_cert().ok_or_else(|| {
             "the VPN server's configuration names no server-cert, so the kit has no key pin"
@@ -142,15 +195,22 @@ impl Server {
                 certificate.display()
             )
         })?;
-        let pin = key_pin(&pem).map_err(|error| {
+        let (pin, fingerprint) = pin_and_fingerprint(&pem).map_err(|error| {
             format!("the server certificate {}: {error}", certificate.display())
         })?;
         Ok(Server {
             address: address.to_owned(),
             camouflage: config.camouflage_secret().map(str::to_owned),
             pin,
+            next_pin: None,
+            fingerprints: vec![fingerprint],
+            authorities: Vec::new(),
             codes: config.otp_file().is_some(),
             cisco: config.cisco_compatible(),
+            profile: config
+                .user_profile()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned()),
         })
     }
 
@@ -169,10 +229,14 @@ impl Server {
             address: self.address.clone(),
             camouflage: self.camouflage.clone(),
             pin: self.pin.clone(),
+            next_pin: self.next_pin.clone(),
+            fingerprints: self.fingerprints.clone(),
+            authorities: self.authorities.clone(),
             password,
             authenticator,
             codes: self.codes,
             cisco: self.cisco,
+            profile: self.profile.clone(),
         }
     }
 }
@@ -181,15 +245,34 @@ impl Server {
 /// `pem`: `pin-sha256:` and the base64 SHA-256 of its subject public key
 /// info, as `certtool --certificate-info` prints it.
 pub fn key_pin(pem: &str) -> Result<String, String> {
-    let first = CertificateDer::pem_slice_iter(pem.as_bytes())
+    let first = first_certificate(pem)?;
+    subject_public_key_info(first.as_ref()).map(pin_of)
+}
+
+/// The SHA-1 of the first certificate in `pem` in lower-case hex, as
+/// OpenConnect for Android shows it when it asks whether to trust a server.
+/// GNOME's network settings show the same value.
+pub fn fingerprint(pem: &str) -> Result<String, String> {
+    let first = first_certificate(pem)?;
+    Ok(HEXLOWER.encode(&Sha1::digest(first.as_ref())))
+}
+
+/// The [`key_pin`] and the [`fingerprint`] of the first certificate in `pem`.
+pub fn pin_and_fingerprint(pem: &str) -> Result<(String, String), String> {
+    Ok((key_pin(pem)?, fingerprint(pem)?))
+}
+
+fn first_certificate(pem: &str) -> Result<CertificateDer<'static>, String> {
+    CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
         .ok_or_else(|| "it contains no PEM certificate".to_owned())?
-        .map_err(|error| format!("its first certificate cannot be read: {error}"))?;
-    let info = subject_public_key_info(first.as_ref())?;
-    Ok(format!(
-        "pin-sha256:{}",
-        BASE64.encode(&Sha256::digest(info))
-    ))
+        .map_err(|error| format!("its first certificate cannot be read: {error}"))
+}
+
+/// The pin of the key in the DER subject public key info `info`, as
+/// [`key_pin`] gives it.
+pub fn pin_of(info: &[u8]) -> String {
+    format!("pin-sha256:{}", BASE64.encode(&Sha256::digest(info)))
 }
 
 /// One DER element at the start of some bytes.
@@ -264,7 +347,7 @@ fn subject_public_key_info(certificate: &[u8]) -> Result<&[u8], String> {
     Ok(sequence(rest, "its public key info")?.whole)
 }
 
-/// What the Certificates page shows of a certificate.
+/// What the Keys and certificates page shows of a certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Facts {
@@ -278,16 +361,69 @@ pub struct Facts {
     pub not_after: u64,
     /// The pin clients check, as `key_pin` gives it.
     pub pin: String,
+    /// Its public key, such as `P-384`, graded.
+    pub key: Graded,
+    /// How its issuer signed it, such as `ECDSA with SHA-384`.
+    pub signature: String,
+    /// How its signature stands where the signature's algorithm alone
+    /// determines that, as for SHA-1, EdDSA or ML-DSA.
+    pub signed: Option<Standing>,
+    /// The certificates after it in its file, each the issuer of the one
+    /// before it.
+    pub chain: Vec<Link>,
+    /// The worst of how its key, its signature and its chain stand.
+    pub standing: Standing,
 }
 
-/// The facts of the first certificate in `pem`.
+/// A further certificate in a certificate's file: its subject and its key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub subject: String,
+    pub key: Graded,
+}
+
+/// The facts of the first certificate in `pem`, with the certificates after
+/// it as its chain.
 pub fn certificate_facts(pem: &str) -> Result<Facts, String> {
-    let first = CertificateDer::pem_slice_iter(pem.as_bytes())
+    let mut certificates = CertificateDer::pem_slice_iter(pem.as_bytes());
+    let first = certificates
         .next()
         .ok_or_else(|| "it contains no PEM certificate".to_owned())?
         .map_err(|error| format!("its first certificate cannot be read: {error}"))?;
-    let certificate = sequence(first.as_ref(), "the certificate")?;
+    let mut facts = facts_of(first.as_ref())?;
+    for (index, further) in certificates.enumerate() {
+        let number = index + 2;
+        let further = further
+            .map_err(|error| format!("its certificate number {number} cannot be read: {error}"))?;
+        let link = facts_of(further.as_ref())
+            .map_err(|error| format!("its certificate number {number}: {error}"))?;
+        facts.standing = facts.standing.min(link.standing);
+        facts.chain.push(Link {
+            subject: link.subject,
+            key: link.key,
+        });
+    }
+    Ok(facts)
+}
+
+/// The DER certificate `der` in PEM.
+pub fn certificate_pem(der: &[u8]) -> String {
+    let body = BASE64.encode(der);
+    let mut pem = "-----BEGIN CERTIFICATE-----\n".to_owned();
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(&String::from_utf8_lossy(line));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// The facts of the DER certificate `der`, with no chain.
+pub fn facts_of(der: &[u8]) -> Result<Facts, String> {
+    let certificate = sequence(der, "the certificate")?;
     let signed = sequence(certificate.contents, "its signed part")?;
+    let algorithm = sequence(signed.rest, "its signature algorithm")?;
     let mut rest = signed.contents;
     if rest.first() == Some(&VERSION) {
         rest = element(rest)?.rest;
@@ -309,14 +445,93 @@ pub fn certificate_facts(pem: &str) -> Result<Facts, String> {
         }
         tail = field.rest;
     }
+    let key = pki::key_of(info.whole);
+    let (signature, signed) = pki::signature_of(algorithm.contents);
+    let standing = match signed {
+        Some(signed) => key.standing.min(signed),
+        None => key.standing,
+    };
     Ok(Facts {
         subject: name_of(issuer_or_subject(subject.contents)?),
         issuer: name_of(issuer_or_subject(issuer.contents)?),
         names,
         not_before: time_of(&not_before)?,
         not_after: time_of(&not_after)?,
-        pin: format!("pin-sha256:{}", BASE64.encode(&Sha256::digest(info.whole))),
+        pin: pin_of(info.whole),
+        key,
+        signature,
+        signed,
+        chain: Vec::new(),
+        standing,
     })
+}
+
+/// The key identifiers of a certificate, in lowercase hexadecimal: its own
+/// (the subject key identifier) and its issuer's (the authority key
+/// identifier), each none when the certificate does not have it. Two CAs
+/// with the same name tell apart by them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyIds {
+    pub own: Option<String>,
+    pub issuer: Option<String>,
+}
+
+/// The key identifiers of the first certificate in `pem`.
+pub fn key_ids(pem: &str) -> Result<KeyIds, String> {
+    const SUBJECT_KEY_ID: &[u8] = &[0x55, 0x1d, 0x0e];
+    const AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1d, 0x23];
+    const KEY_ID_TAG: u8 = 0x80;
+    let first = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .next()
+        .ok_or_else(|| "it contains no PEM certificate".to_owned())?
+        .map_err(|error| format!("its first certificate cannot be read: {error}"))?;
+    let certificate = sequence(first.as_ref(), "the certificate")?;
+    let signed = sequence(certificate.contents, "its signed part")?;
+    let mut rest = signed.contents;
+    if rest.first() == Some(&VERSION) {
+        rest = element(rest)?.rest;
+    }
+    for _field in [
+        "serial number",
+        "signature",
+        "issuer",
+        "validity",
+        "subject",
+        "key",
+    ] {
+        rest = element(rest)?.rest;
+    }
+    let mut ids = KeyIds {
+        own: None,
+        issuer: None,
+    };
+    while !rest.is_empty() {
+        let field = element(rest)?;
+        if field.tag == EXTENSIONS {
+            let mut list = sequence(field.contents, "its extensions")?.contents;
+            while !list.is_empty() {
+                let extension = sequence(list, "an extension")?;
+                let oid = element(extension.contents)?;
+                let mut value = element(oid.rest)?;
+                if value.tag == BOOLEAN {
+                    value = element(value.rest)?;
+                }
+                if oid.contents == SUBJECT_KEY_ID {
+                    ids.own = Some(HEXLOWER.encode(element(value.contents)?.contents));
+                } else if oid.contents == AUTHORITY_KEY_ID {
+                    let identifier = element(
+                        sequence(value.contents, "its authority key identifier")?.contents,
+                    )?;
+                    if identifier.tag == KEY_ID_TAG {
+                        ids.issuer = Some(HEXLOWER.encode(identifier.contents));
+                    }
+                }
+                list = extension.rest;
+            }
+        }
+        rest = field.rest;
+    }
+    Ok(ids)
 }
 
 /// The serial number of the first certificate in `pem`, in lowercase
@@ -506,9 +721,15 @@ lkztJL+yFuypRGe7FA==
 #[cfg(test)]
 pub const SAMPLE_PIN: &str = "pin-sha256:b4W4gGKuXa6gOB3rEP5m0MNF5t5b63qTRnJ+VrcPY/8=";
 
+/// The fingerprint of `SAMPLE_CERT`, as `openssl x509 -noout -fingerprint
+/// -sha1` prints it, in lower case and without colons.
+#[cfg(test)]
+pub const SAMPLE_FINGERPRINT: &str = "58754f43a25f453cf791ea04ea39dfbeb39b6057";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::KeyType;
 
     const EC_CERT: &str = SAMPLE_CERT;
     const EC_PIN: &str = SAMPLE_PIN;
@@ -542,6 +763,86 @@ mod tests {
         assert!(facts.not_after > facts.not_before, "{facts:?}");
         assert!(!facts.subject.is_empty() && !facts.issuer.is_empty());
         assert!(certificate_facts("no certificate here").is_err());
+    }
+
+    #[test]
+    fn a_certificate_s_key_and_signature_are_graded() {
+        let ec = certificate_facts(EC_CERT).unwrap();
+        assert_eq!(ec.key.label, "P-256");
+        assert_eq!(ec.signature, "ECDSA with SHA-256");
+        assert_eq!(ec.standing, Standing::Advisory);
+        assert!(ec.chain.is_empty());
+        let rsa = certificate_facts(RSA_CERT).unwrap();
+        assert_eq!(rsa.key.label, "RSA 2048");
+        assert_eq!(rsa.signature, "RSA with SHA-256");
+        assert_eq!(rsa.standing, Standing::Advisory);
+    }
+
+    /// A certificate for vpn.example.com with a new key of kind `leaf`,
+    /// issued by a new CA named "test CA" with a key of kind `ca`, in PEM
+    /// with the CA's certificate after it.
+    fn chain(leaf: KeyType, ca: KeyType) -> String {
+        let ca_key = crate::pki::new_key(ca).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "test CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, &ca_key).unwrap();
+        let leaf_key = crate::pki::new_key(leaf).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["vpn.example.com".to_owned()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "vpn.example.com");
+        params.use_authority_key_identifier_extension = true;
+        let certificate = params.signed_by(&leaf_key, &issuer).unwrap();
+        format!("{}{ca_pem}", certificate.pem())
+    }
+
+    #[test]
+    fn a_certificate_names_its_issuer_s_key_identifier() {
+        let pem = chain(KeyType::P384, KeyType::P384);
+        let ca_start = pem.rfind("-----BEGIN CERTIFICATE-----").unwrap();
+        let leaf = key_ids(&pem).unwrap();
+        let ca = key_ids(&pem[ca_start..]).unwrap();
+        assert!(ca.own.is_some(), "{ca:?}");
+        assert_eq!(leaf.issuer, ca.own);
+        assert_ne!(leaf.own, ca.own);
+        let other = chain(KeyType::P384, KeyType::P384);
+        assert_ne!(key_ids(&other).unwrap().issuer, ca.own);
+        assert_eq!(
+            key_ids(EC_CERT).unwrap().own.as_deref(),
+            Some("29f605d78a041743633e9ebf2e61f5813c4a2f8c")
+        );
+    }
+
+    #[test]
+    fn a_certificate_stands_no_better_than_its_chain() {
+        let facts = certificate_facts(&chain(KeyType::P384, KeyType::MlDsa87)).unwrap();
+        assert_eq!(
+            facts.key,
+            Graded {
+                label: "P-384".to_owned(),
+                standing: Standing::Interim
+            }
+        );
+        assert_eq!(facts.signature, "ML-DSA-87");
+        assert_eq!(
+            facts.chain,
+            vec![Link {
+                subject: "test CA".to_owned(),
+                key: Graded {
+                    label: "ML-DSA-87".to_owned(),
+                    standing: Standing::PostQuantum
+                }
+            }]
+        );
+        assert_eq!(facts.standing, Standing::Interim);
+        let under_p256 = certificate_facts(&chain(KeyType::MlDsa65, KeyType::P256)).unwrap();
+        assert_eq!(under_p256.key.standing, Standing::PostQuantum);
+        assert_eq!(under_p256.signature, "ECDSA with SHA-256");
+        assert_eq!(under_p256.standing, Standing::Advisory);
     }
 
     #[test]
@@ -588,6 +889,21 @@ JCUCh7WEA2exQJJhq8nysmDcE/6Cs1sc/ViBBc7kZeQzT1PvjUMqqTjuVyhNCVZm
     }
 
     #[test]
+    fn the_fingerprint_is_the_sha_1_of_the_certificate_as_openssl_computes_it() {
+        assert_eq!(
+            pin_and_fingerprint(EC_CERT).unwrap(),
+            (EC_PIN.to_owned(), SAMPLE_FINGERPRINT.to_owned())
+        );
+        assert_eq!(
+            fingerprint(&format!("{RSA_CERT}{EC_CERT}")).unwrap(),
+            "707c4120925d02e4b4235f2b0eade58cec53f4fe",
+            "of the first certificate"
+        );
+        let none = fingerprint("not a certificate").unwrap_err();
+        assert!(none.contains("no PEM certificate"), "{none}");
+    }
+
+    #[test]
     fn a_chain_is_pinned_by_its_first_certificate() {
         assert_eq!(key_pin(&format!("{EC_CERT}{RSA_CERT}")).unwrap(), EC_PIN);
         assert_eq!(key_pin(&format!("{RSA_CERT}{EC_CERT}")).unwrap(), RSA_PIN);
@@ -610,8 +926,12 @@ JCUCh7WEA2exQJJhq8nysmDcE/6Cs1sc/ViBBc7kZeQzT1PvjUMqqTjuVyhNCVZm
             address: "vpn.example.com:4443".to_owned(),
             camouflage: None,
             pin: EC_PIN.to_owned(),
+            next_pin: None,
+            fingerprints: vec![SAMPLE_FINGERPRINT.to_owned()],
+            authorities: Vec::new(),
             codes: false,
             cisco: true,
+            profile: None,
         };
         let kit = server.kit("casey", &[], None, None);
         assert_eq!(kit.url(), "https://vpn.example.com:4443/");
@@ -626,14 +946,42 @@ JCUCh7WEA2exQJJhq8nysmDcE/6Cs1sc/ViBBc7kZeQzT1PvjUMqqTjuVyhNCVZm
     }
 
     #[test]
+    fn a_kit_gives_both_pins_while_a_new_key_waits() {
+        let server = Server {
+            address: "vpn.example.com".to_owned(),
+            camouflage: None,
+            pin: EC_PIN.to_owned(),
+            next_pin: Some(RSA_PIN.to_owned()),
+            fingerprints: vec![SAMPLE_FINGERPRINT.to_owned()],
+            authorities: Vec::new(),
+            codes: false,
+            cisco: false,
+            profile: None,
+        };
+        assert_eq!(
+            server.kit("casey", &[], None, None).pins(),
+            [EC_PIN, RSA_PIN]
+        );
+        let alone = Server {
+            next_pin: None,
+            ..server
+        };
+        assert_eq!(alone.kit("casey", &[], None, None).pins(), [EC_PIN]);
+    }
+
+    #[test]
     fn debug_output_leaves_the_secrets_out() {
         let (authenticator, hex) = Authenticator::new("casey", "vpn.example.com").unwrap();
         let server = Server {
             address: "vpn.example.com".to_owned(),
             camouflage: Some("hidden-door".to_owned()),
             pin: EC_PIN.to_owned(),
+            next_pin: None,
+            fingerprints: vec![SAMPLE_FINGERPRINT.to_owned()],
+            authorities: Vec::new(),
             codes: true,
             cisco: false,
+            profile: None,
         };
         let kit = server.kit(
             "casey",

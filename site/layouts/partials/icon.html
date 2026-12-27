@@ -1,0 +1,6 @@
+{{- /* A Phosphor icon inline, hidden from assistive technology: (dict "name" "sun" "weight" "regular|duotone" "class" "extra classes"). */ -}}
+{{- $weight := .weight | default "regular" -}}
+{{- $svg := resources.Get (printf "icons/%s/%s.svg" $weight .name) -}}
+{{- if not $svg -}}{{- errorf "site: no %s icon named %s under assets/icons" $weight .name -}}{{- end -}}
+{{- $class := trim (printf "ic %s" (.class | default "")) " " -}}
+{{- replaceRE `^\s*<svg ` (printf `<svg class="%s" aria-hidden="true" focusable="false" ` $class) (trim $svg.Content "\n") | safeHTML -}}

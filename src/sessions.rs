@@ -3,9 +3,11 @@
 //! address. Tokens are kept only as their SHA-256 digests, and a restart of
 //! the helper ends every session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
+use crate::locks::Lockouts;
 use crate::secret;
 use crate::store::Role;
 
@@ -34,6 +36,14 @@ pub struct Session {
     /// When the admin last proved who they are: signing in, or entering the
     /// password again for a sensitive action.
     pub authenticated: u64,
+    /// Whether it serves one REST API request, made for a token and ended
+    /// with the request; its role is the one the token resolved to.
+    pub api: bool,
+    /// The admin's groups, as the identity provider or directory they signed
+    /// in through listed them at that sign-in: a provider's as it writes
+    /// them, a directory's as `ldapdirs::group_keys` gives them. Empty for a
+    /// sign-in that lists none, as with the panel's own password.
+    pub groups: Arc<[String]>,
 }
 
 /// The tokens issued when a session is created.
@@ -49,6 +59,9 @@ pub struct Sessions {
     by_digest: HashMap<[u8; 32], Session>,
     idle: u64,
     max: u64,
+    /// The digests of the sessions started, changed or ended since
+    /// [`Sessions::take_changes`] last took them.
+    changed: HashSet<[u8; 32]>,
 }
 
 impl Sessions {
@@ -57,7 +70,22 @@ impl Sessions {
             by_digest: HashMap::new(),
             idle,
             max,
+            changed: HashSet::new(),
         }
+    }
+
+    /// The sessions started, changed or ended since the last call,
+    /// by their tokens' digests: each as it is now, or none when it ended.
+    pub fn take_changes(&mut self) -> Vec<([u8; 32], Option<Session>)> {
+        std::mem::take(&mut self.changed)
+            .into_iter()
+            .map(|digest| (digest, self.by_digest.get(&digest).cloned()))
+            .collect()
+    }
+
+    /// Every session kept, by its token's digest.
+    pub fn every(&self) -> impl Iterator<Item = (&[u8; 32], &Session)> {
+        self.by_digest.iter()
     }
 
     /// The idle limit and the absolute limit, in seconds.
@@ -74,6 +102,33 @@ impl Sessions {
         from: IpAddr,
         now: u64,
     ) -> Result<Issued, String> {
+        self.start(admin, role, scope, from, false, now)
+    }
+
+    /// Starts a session with full access for one REST API request by
+    /// `actor`, with `role`, and returns its tokens; it is ended when the
+    /// request has its reply.
+    pub fn create_api(
+        &mut self,
+        actor: &str,
+        role: Role,
+        from: IpAddr,
+        now: u64,
+    ) -> Result<Issued, String> {
+        self.start(actor, role, Scope::Full, from, true, now)
+    }
+
+    /// Starts a session, for an API request when `api`, and returns its
+    /// tokens.
+    fn start(
+        &mut self,
+        admin: &str,
+        role: Role,
+        scope: Scope,
+        from: IpAddr,
+        api: bool,
+        now: u64,
+    ) -> Result<Issued, String> {
         self.purge(now);
         let token = secret::token()?;
         let csrf = secret::token()?;
@@ -86,9 +141,13 @@ impl Sessions {
             created: now,
             last_seen: now,
             authenticated: now,
+            api,
+            groups: Arc::default(),
         };
         let expires = self.expires(&session);
-        self.by_digest.insert(secret::digest(&token), session);
+        let digest = secret::digest(&token);
+        self.by_digest.insert(digest, session);
+        self.changed.insert(digest);
         Ok(Issued {
             token,
             csrf,
@@ -104,6 +163,7 @@ impl Sessions {
             .by_digest
             .get(&key)
             .map(|session| self.is_live(session, now))?;
+        self.changed.insert(key);
         if !live {
             self.by_digest.remove(&key);
             return None;
@@ -115,12 +175,22 @@ impl Sessions {
 
     /// Changes the scope of the session for `token`.
     pub fn set_scope(&mut self, token: &str, scope: Scope) -> bool {
-        match self.by_digest.get_mut(&secret::digest(token)) {
+        let key = secret::digest(token);
+        match self.by_digest.get_mut(&key) {
             Some(session) => {
                 session.scope = scope;
+                self.changed.insert(key);
                 true
             }
             None => false,
+        }
+    }
+
+    /// Records the groups listed at the sign-in that started the session for
+    /// `token`.
+    pub fn set_groups(&mut self, token: &str, groups: &Arc<[String]>) {
+        if let Some(session) = self.by_digest.get_mut(&secret::digest(token)) {
+            session.groups = Arc::clone(groups);
         }
     }
 
@@ -137,7 +207,9 @@ impl Sessions {
 
     /// Ends the session for `token`; false when there was none.
     pub fn end(&mut self, token: &str) -> bool {
-        self.by_digest.remove(&secret::digest(token)).is_some()
+        let key = secret::digest(token);
+        self.changed.insert(key);
+        self.by_digest.remove(&key).is_some()
     }
 
     /// Ends every session of `admin` except the one for `keep`, and returns
@@ -145,8 +217,14 @@ impl Sessions {
     pub fn end_admin(&mut self, admin: &str, keep: Option<&str>) -> usize {
         let kept = keep.map(secret::digest);
         let before = self.by_digest.len();
-        self.by_digest
-            .retain(|digest, session| session.admin != admin || Some(*digest) == kept);
+        let changed = &mut self.changed;
+        self.by_digest.retain(|digest, session| {
+            let stays = session.admin != admin || Some(*digest) == kept;
+            if !stays {
+                changed.insert(*digest);
+            }
+            stays
+        });
         before - self.by_digest.len()
     }
 
@@ -181,8 +259,14 @@ impl Sessions {
 
     fn purge(&mut self, now: u64) {
         let (idle, max) = (self.idle, self.max);
-        self.by_digest
-            .retain(|_digest, session| now < (session.last_seen + idle).min(session.created + max));
+        let changed = &mut self.changed;
+        self.by_digest.retain(|digest, session| {
+            let stays = now < (session.last_seen + idle).min(session.created + max);
+            if !stays {
+                changed.insert(*digest);
+            }
+            stays
+        });
     }
 }
 
@@ -192,6 +276,12 @@ pub struct PendingSignIn {
     pub admin: String,
     pub from: IpAddr,
     pub created: u64,
+    /// The groups the password's directory listed, for the session that
+    /// follows; empty when the panel checked the password itself.
+    pub groups: Arc<[String]>,
+    /// Whether the account signed in from there, or with the same browser,
+    /// before.
+    pub known: bool,
 }
 
 /// Sign-ins waiting for their second factor, each usable once, for a
@@ -209,8 +299,16 @@ impl Pending {
         }
     }
 
-    /// Records a pending sign-in and returns its token.
-    pub fn create(&mut self, admin: &str, from: IpAddr, now: u64) -> Result<String, String> {
+    /// Records a pending sign-in from the address `from`, a place that is
+    /// `known`, with the groups listed for `admin` so far, and returns its
+    /// token.
+    pub fn create(
+        &mut self,
+        admin: &str,
+        groups: Arc<[String]>,
+        (from, known): (IpAddr, bool),
+        now: u64,
+    ) -> Result<String, String> {
         let window = self.window;
         self.by_digest
             .retain(|_digest, pending| now < pending.created + window);
@@ -221,6 +319,8 @@ impl Pending {
                 admin: admin.to_owned(),
                 from,
                 created: now,
+                groups,
+                known,
             },
         );
         Ok(token)
@@ -244,55 +344,35 @@ impl Pending {
 }
 
 /// Failed sign-ins per address: after `max` failures, each within `window`
-/// seconds of the one before, the address is refused until `window` seconds
-/// after its last failure.
-pub struct Limiter {
-    failures: HashMap<IpAddr, Failures>,
-    max: u32,
-    window: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Failures {
-    count: u32,
-    last: u64,
-}
+/// seconds of the one before, the address is refused for `window` seconds, or
+/// longer when it was refused before and each lock lasts twice as long.
+pub struct Limiter(Lockouts<IpAddr>);
 
 impl Limiter {
     pub fn new(max: u32, window: u64) -> Limiter {
-        Limiter {
-            failures: HashMap::new(),
-            max,
-            window,
-        }
+        Limiter(Lockouts::new(max, window))
+    }
+
+    /// Sets whether each further lock of an address lasts twice as long as the
+    /// one before, and how many seconds it lasts at most by that.
+    pub fn set_growth(&mut self, double: bool, longest: u64) {
+        self.0.set_growth(double, longest);
     }
 
     /// Seconds until `from` may try again, or `None` when it may now.
     pub fn blocked(&self, from: IpAddr, now: u64) -> Option<u64> {
-        let failures = self.failures.get(&from.to_canonical())?;
-        let until = failures.last + self.window;
-        (failures.count >= self.max && now < until).then_some(until.saturating_sub(now))
+        self.0.locked(&from.to_canonical(), now)
     }
 
-    /// Counts a failed sign-in from `from`.
-    pub fn failure(&mut self, from: IpAddr, now: u64) {
-        let window = self.window;
-        self.failures
-            .retain(|_address, failures| now < failures.last + window);
-        let failures = self
-            .failures
-            .entry(from.to_canonical())
-            .or_insert(Failures {
-                count: 0,
-                last: now,
-            });
-        failures.count += 1;
-        failures.last = now;
+    /// Counts a failed sign-in from `from`; how many seconds the address is
+    /// refused for when this one locks it.
+    pub fn failure(&mut self, from: IpAddr, now: u64) -> Option<u64> {
+        self.0.failure(from.to_canonical(), now)
     }
 
     /// Forgets the failures of `from` after a successful sign-in.
     pub fn success(&mut self, from: IpAddr) {
-        self.failures.remove(&from.to_canonical());
+        self.0.success(&from.to_canonical());
     }
 }
 
@@ -309,6 +389,40 @@ mod tests {
 
     fn sessions() -> Sessions {
         Sessions::new(IDLE, MAX)
+    }
+
+    #[test]
+    fn the_changes_name_each_session_started_touched_or_ended_once() {
+        let mut sessions = sessions();
+        let from = ip("192.168.1.20");
+        let alex = sessions
+            .create("alex", Role::Owner, Scope::Full, from, 1000)
+            .unwrap();
+        let sam = sessions
+            .create("sam", Role::Viewer, Scope::Full, from, 1000)
+            .unwrap();
+        sessions.touch(&alex.token, 1010);
+        let mut changes = sessions.take_changes();
+        changes.sort_by_key(|(_digest, session)| session.as_ref().map(|it| it.admin.clone()));
+        let seen: Vec<(String, u64)> = changes
+            .iter()
+            .filter_map(|(_digest, session)| session.as_ref())
+            .map(|session| (session.admin.clone(), session.last_seen))
+            .collect();
+        assert_eq!(seen, [("alex".to_owned(), 1010), ("sam".to_owned(), 1000)]);
+        assert!(sessions.take_changes().is_empty());
+        assert!(sessions.touch("not a token", 1020).is_none());
+        assert!(sessions.take_changes().is_empty());
+        assert_eq!(sessions.end_admin("sam", None), 1);
+        let ended = sessions.take_changes();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].0, secret::digest(&sam.token));
+        assert!(ended[0].1.is_none());
+        assert!(sessions.end(&alex.token));
+        assert_eq!(
+            sessions.take_changes(),
+            [(secret::digest(&alex.token), None)]
+        );
     }
 
     #[test]
@@ -398,10 +512,15 @@ mod tests {
     fn pending_sign_ins_are_single_use_and_expire() {
         let mut pending = Pending::new(300);
         let from = ip("192.168.255.40");
-        let token = pending.create("alex", from, 1000).unwrap();
-        assert_eq!(pending.take(&token, 1299).unwrap().admin, "alex");
+        let groups: Arc<[String]> = Arc::from(["name:staff".to_owned()]);
+        let token = pending
+            .create("alex", Arc::clone(&groups), (from, true), 1000)
+            .unwrap();
+        let taken = pending.take(&token, 1299).unwrap();
+        assert_eq!((taken.admin.as_str(), &taken.groups), ("alex", &groups));
+        assert_eq!((taken.from, taken.known), (from, true));
         assert!(pending.take(&token, 1299).is_none());
-        let late = pending.create("alex", from, 1000).unwrap();
+        let late = pending.create("alex", groups, (from, false), 1000).unwrap();
         assert!(pending.take(&late, 1300).is_none());
     }
 

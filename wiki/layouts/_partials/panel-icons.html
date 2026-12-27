@@ -1,0 +1,10 @@
+{{- /* The panel's icons, read from its source file: the name of each constant in src/icons.rs with its SVG path data. */ -}}
+{{- $icons := dict -}}
+{{- with resources.Get "panel-source/icons.rs" -}}
+  {{- range findRESubmatch `pub const ([A-Z_]+): &str\s*=\s*"([^"]+)";` (string .Content) -}}
+    {{- $icons = merge $icons (dict (index . 1) (index . 2)) -}}
+  {{- end -}}
+{{- else -}}
+  {{- errorf "The panel's icons are missing: hugo.yaml mounts src/icons.rs as panel-source/icons.rs" -}}
+{{- end -}}
+{{- return $icons -}}

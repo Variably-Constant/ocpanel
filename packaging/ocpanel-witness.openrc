@@ -1,0 +1,34 @@
+#!/sbin/openrc-run
+# A failover cluster's witness on a plain host, from the ocpanel-witness
+# package: `ocpanel witness` with the witness token's settings in
+# /etc/ocpanel/witness.env and its place in the cluster in
+# /var/lib/ocpanel-witness. It keeps no shared file and needs no ocserv. Where
+# ocpanel's server is installed too, the start says that the server takes
+# precedence and the witness stays off. Its log goes to syslog under the tag
+# ocpanel-witness.
+
+description="ocpanel's failover witness"
+command="/usr/libexec/ocpanel-witness/ocpanel"
+command_args="witness"
+supervisor="supervise-daemon"
+output_logger="logger -t ocpanel-witness -p daemon.info"
+error_logger="logger -t ocpanel-witness -p daemon.err"
+
+depend() {
+	need net
+	use logger
+}
+
+start_pre() {
+	if ! reason=$("$command" witness --check); then
+		eerror "$reason"
+		return 1
+	fi
+	if [ -f /etc/ocpanel/witness.env ]; then
+		set -a
+		. /etc/ocpanel/witness.env
+		set +a
+	fi
+	export CONFIG_DIR="${CONFIG_DIR:-/var/lib/ocpanel-witness}"
+	checkpath --directory --mode 0700 "$CONFIG_DIR"
+}

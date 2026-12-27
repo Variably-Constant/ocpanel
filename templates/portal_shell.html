@@ -2,11 +2,16 @@
 {% block body %}
 <div class="portal-head"><header class="topbar portal-bar">
 <div class="brand"><img src="{{ page.logo }}" alt=""><div><div class="brand-name">OpenConnect VPN</div><div class="brand-sub">{{ bar.host }}</div></div></div>
-<nav class="tabs portal-nav" aria-label="Portal"><a class="tab{% if bar.current == "/" %} on{% endif %}" href="/"{% if bar.current == "/" %} aria-current="page"{% endif %}>Connect</a><a class="tab{% if bar.current == "/account" %} on{% endif %}" href="/account"{% if bar.current == "/account" %} aria-current="page"{% endif %}>Account</a></nav>
+<nav class="tabs portal-nav" aria-label="Portal">{% if bar.apps %}<a class="tab{% if bar.current == "/" %} on{% endif %}" href="/"{% if bar.current == "/" %} aria-current="page"{% endif %}>Apps</a>{% endif %}<a class="tab{% if bar.current == "/connect" %} on{% endif %}" href="/connect"{% if bar.current == "/connect" %} aria-current="page"{% endif %}>Connect</a><a class="tab{% if bar.current == "/account" %} on{% endif %}" href="/account"{% if bar.current == "/account" %} aria-current="page"{% endif %}>Account</a></nav>
 <div class="topbar-end">
+<details class="portal-menu" open>
+<summary class="btn btn-icon portal-menu-btn" aria-label="Signed in as {{ bar.user }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USER_GEAR }}"></path></svg></summary>
+<div class="portal-menu-items">
 <span class="portal-who">Signed in as <span class="mono">{{ bar.user }}</span></span>
 <button class="btn btn-ghost btn-icon" id="theme-toggle" type="button" aria-label="Switch the theme" data-tip="Switch the theme"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ bar.sun }}"></path></svg></button>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ bar.csrf }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Sign out" data-tip="Sign out"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ bar.sign_out }}"></path></svg></button></form>
+</div>
+</details>
 </div>
 </header></div>
 <main class="content portal-content">

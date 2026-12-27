@@ -1,0 +1,67 @@
+# The names of the pages that ocpanel, its READMEs and its website link to under
+# the folders they had until version 1.3.0. Each old address opens the page of
+# the same name in the folder it has now. The help of the panel also names
+# sections: those of move-to-post-quantum-keys whose headings end with a name in
+# braces, and one for each maker of a gateway in connect-a-gateway-with-ipsec.
+how-to:
+  - add-extra-checks-to-an-app
+  - add-two-factor-login
+  - back-up-and-restore-the-server
+  - block-attackers-with-crowdsec
+  - block-countries
+  - chart-the-metrics-in-grafana
+  - check-where-sign-ins-come-from
+  - connect-a-gateway-with-ipsec
+  - connect-sites-through-the-vpn
+  - control-what-vpn-clients-reach
+  - customize-ocserv
+  - customize-the-portals-apps-tab
+  - filter-dns-with-nextdns-or-control-d
+  - get-alerts
+  - give-clients-backup-servers
+  - hand-clients-a-proxy-auto-config-file
+  - hide-the-server-with-camouflage
+  - keep-users-signed-in-through-a-restart
+  - make-the-vpn-faster
+  - manage-several-servers
+  - manage-users
+  - move-to-post-quantum-keys
+  - offer-groups-at-sign-in
+  - onboard-users-by-email
+  - open-file-shares-through-the-portal
+  - open-linux-apps-through-the-portal
+  - open-rdp-desktops-through-the-portal
+  - open-ssh-terminals-through-the-portal
+  - open-vnc-desktops-through-the-portal
+  - open-windows-apps-through-the-portal
+  - provision-users-from-a-directory
+  - publish-web-apps-through-the-portal
+  - put-the-panel-behind-cloudflare-access
+  - read-the-metrics-with-prometheus
+  - require-a-compliant-device
+  - run-behind-a-reverse-proxy
+  - run-several-servers-behind-a-load-balancer
+  - search-the-audit-log-with-a-pattern
+  - set-data-allowances-and-last-days
+  - set-up-failover
+  - sign-in-to-apps-with-the-portal
+  - sign-in-to-the-panel-with-an-identity-provider
+  - sign-in-to-the-portal-with-an-identity-provider
+  - sign-in-with-an-ldap-directory
+  - sign-in-with-certificates
+  - sign-in-with-radius-or-oidc
+  - stop-password-attacks
+  - stream-logs-to-a-siem
+  - troubleshoot
+  - tunnel-only-some-networks
+  - upgrade-without-downtime
+  - use-a-dynamic-dns-name
+  - use-the-admin-panel
+  - use-the-rest-api
+  - use-your-own-certificate
+# Each of these opens the page named after the colon.
+tutorials:
+  getting-started: install-on-a-linux-host
+explanation:
+  - how-the-configuration-is-built
+  - security-model

@@ -7,23 +7,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::events::What;
-
-/// A netlink message header's length.
-const HEADER: usize = 16;
-/// nfnetlink's header after it: family, version and resource id.
-const NFGEN: usize = 4;
+use crate::netlink::{
+    self, AF_UNSPEC, NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, add_attribute, attributes, take,
+};
 
 /// nfnetlink's subsystem for NFLOG, and its message types.
 const SUBSYS_ULOG: u16 = 4;
 const MSG_PACKET: u16 = 0;
 const MSG_CONFIG: u16 = 1;
-
-/// Netlink's message type for an error or an acknowledgement.
-const NLMSG_ERROR: u16 = 2;
-
-/// The flags of a request the kernel acknowledges.
-const NLM_F_REQUEST: u16 = 1;
-const NLM_F_ACK: u16 = 4;
 
 /// NFLOG's configuration attributes, the command that binds a group, and the
 /// mode that copies packets.
@@ -39,9 +30,6 @@ const COPY_RANGE: u32 = 128;
 /// NFLOG's packet attributes the log reads.
 const ATTR_PAYLOAD: u16 = 9;
 const ATTR_PREFIX: u16 = 10;
-
-/// An attribute type's flag bits, which are not part of the type.
-const ATTR_TYPE_MASK: u16 = 0x3fff;
 
 /// A connection or packet a logging rule matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +55,7 @@ impl Matched {
             to: self.to.to_string(),
             protocol: protocol_name(self.protocol),
             port: self.port,
+            times: 1,
         }
     }
 }
@@ -97,80 +86,26 @@ pub enum Message {
     Other,
 }
 
-/// `length` rounded up to netlink's four-byte alignment.
-fn align(length: usize) -> usize {
-    (length + 3) & !3
-}
-
-/// The `N` bytes of `data` at `at`.
-fn take<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N], String> {
-    match data.get(at..at + N) {
-        Some(slice) => <[u8; N]>::try_from(slice)
-            .map_err(|error| format!("{N} bytes at {at} could not be read: {error}")),
-        None => Err(format!(
-            "a netlink message of {} bytes ends before byte {}",
-            data.len(),
-            at + N
-        )),
-    }
-}
-
-/// The netlink messages in `buffer`, each with its header.
-pub fn messages(buffer: &[u8]) -> Result<Vec<&[u8]>, String> {
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at + HEADER <= buffer.len() {
-        let length = u32::from_ne_bytes(take(buffer, at)?) as usize;
-        if length < HEADER || at + length > buffer.len() {
-            return Err(format!(
-                "a netlink message says it holds {length} bytes, but {} were read from where it starts",
-                buffer.len() - at
-            ));
-        }
-        found.push(&buffer[at..at + length]);
-        at += align(length);
-    }
-    Ok(found)
-}
-
 /// What the netlink message `message`, header included, says.
 pub fn read(message: &[u8]) -> Result<Message, String> {
-    let kind = u16::from_ne_bytes(take(message, 4)?);
+    let kind = netlink::kind(message)?;
     if kind == NLMSG_ERROR {
-        return match i32::from_ne_bytes(take(message, HEADER)?) {
+        return match netlink::error_number(message)? {
             0 => Ok(Message::Accepted),
-            code => Ok(Message::Refused(-code)),
+            code => Ok(Message::Refused(code)),
         };
     }
     if kind != (SUBSYS_ULOG << 8) | MSG_PACKET {
         return Ok(Message::Other);
     }
-    let mut prefix = None;
-    let mut payload = None;
-    let mut at = HEADER + NFGEN;
-    while at + 4 <= message.len() {
-        let length = usize::from(u16::from_ne_bytes(take(message, at)?));
-        let attribute = u16::from_ne_bytes(take(message, at + 2)?) & ATTR_TYPE_MASK;
-        if length < 4 || at + length > message.len() {
-            return Err(format!(
-                "an NFLOG attribute says it holds {length} bytes, past the message's end"
-            ));
-        }
-        let value = &message[at + 4..at + length];
-        match attribute {
-            ATTR_PREFIX => prefix = Some(value),
-            ATTR_PAYLOAD => payload = Some(value),
-            _ => {}
-        }
-        at += align(length);
-    }
+    let [prefix, payload] = attributes(netlink::body(message)?, [ATTR_PREFIX, ATTR_PAYLOAD])?;
     let Some(prefix) = prefix else {
         return Ok(Message::Other);
     };
     let Some((rule, allowed)) = rule_of(prefix)? else {
         return Ok(Message::Other);
     };
-    let payload = payload.ok_or_else(|| format!("rule {rule}'s log entry carries no packet"))?;
+    let payload = payload.ok_or_else(|| format!("rule {rule}'s log entry has no packet"))?;
     let (from, to, protocol, port) = packet(payload)?;
     Ok(Message::Matched(Matched {
         rule,
@@ -249,27 +184,19 @@ fn packet(payload: &[u8]) -> Result<(IpAddr, IpAddr, u8, Option<u16>), String> {
     }
 }
 
-/// A request that configures NFLOG's `group`, numbered `sequence`, carrying
-/// one attribute of type `attribute` holding `value`.
-fn config(sequence: u32, group: u16, attribute: u16, value: &[u8]) -> Result<Vec<u8>, String> {
-    let attribute_length = u16::try_from(4 + value.len())
-        .map_err(|error| format!("an NFLOG attribute is too long: {error}"))?;
-    let mut body = vec![0, 0];
-    body.extend_from_slice(&group.to_be_bytes());
-    body.extend_from_slice(&attribute_length.to_ne_bytes());
-    body.extend_from_slice(&attribute.to_ne_bytes());
-    body.extend_from_slice(value);
-    body.resize(align(body.len()), 0);
-    let length = u32::try_from(HEADER + body.len())
-        .map_err(|error| format!("an NFLOG request is too long: {error}"))?;
-    let mut message = Vec::with_capacity(HEADER + body.len());
-    message.extend_from_slice(&length.to_ne_bytes());
-    message.extend_from_slice(&((SUBSYS_ULOG << 8) | MSG_CONFIG).to_ne_bytes());
-    message.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
-    message.extend_from_slice(&sequence.to_ne_bytes());
-    message.extend_from_slice(&0u32.to_ne_bytes());
-    message.extend_from_slice(&body);
-    Ok(message)
+/// A request that configures NFLOG's `group`, numbered `sequence`, with
+/// one attribute of type `kind` containing `value`.
+fn config(sequence: u32, group: u16, kind: u16, value: &[u8]) -> Result<Vec<u8>, String> {
+    let mut attribute = Vec::new();
+    add_attribute(&mut attribute, kind, value)?;
+    netlink::request(
+        (SUBSYS_ULOG << 8) | MSG_CONFIG,
+        NLM_F_REQUEST | NLM_F_ACK,
+        sequence,
+        AF_UNSPEC,
+        group,
+        &attribute,
+    )
 }
 
 /// The requests that bind `group` to this socket and have the kernel copy
@@ -283,48 +210,32 @@ pub fn requests(group: u16) -> Result<[Vec<u8>; 2], String> {
     ])
 }
 
-/// Reads NFLOG's `group` until the socket fails, handing `found` each match,
+/// Reads NFLOG's `group` until the socket fails, passing `found` each match,
 /// or why a message could not be read or matches were lost; the kernel
 /// refusing the group ends it with the reason.
 #[cfg(target_os = "linux")]
 pub fn listen(group: u16, mut found: impl FnMut(Result<Matched, String>)) -> Result<(), String> {
-    use std::os::fd::AsRawFd;
-
     use nix::errno::Errno;
-    use nix::sys::socket::{
-        AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind, recv, sendto,
-        socket,
-    };
 
-    let socket = socket(
-        AddressFamily::Netlink,
-        SockType::Raw,
-        SockFlag::SOCK_CLOEXEC,
-        SockProtocol::NetlinkNetFilter,
-    )
-    .map_err(|error| format!("a netfilter netlink socket could not be opened: {error}"))?;
-    let fd = socket.as_raw_fd();
-    let kernel = NetlinkAddr::new(0, 0);
-    bind(fd, &kernel)
-        .map_err(|error| format!("the netfilter netlink socket could not be bound: {error}"))?;
+    let socket = netlink::Socket::open()?;
     for request in requests(group)? {
-        sendto(fd, &request, &kernel, MsgFlags::empty())
-            .map_err(|error| format!("NFLOG group {group} could not be asked for: {error}"))?;
+        socket.send(&request).map_err(|error| {
+            format!("the request for NFLOG group {group} could not be sent: {error}")
+        })?;
     }
     let mut buffer = vec![0u8; 1 << 16];
     loop {
-        let length = match recv(fd, &mut buffer, MsgFlags::empty()) {
+        let length = match socket.wait(&mut buffer) {
             Ok(length) => length,
-            Err(Errno::EINTR) => continue,
             Err(Errno::ENOBUFS) => {
                 found(Err(
-                    "the kernel dropped logged matches the socket could not hold".to_owned(),
+                    "the kernel dropped logged matches the socket had no room for".to_owned(),
                 ));
                 continue;
             }
             Err(error) => return Err(format!("NFLOG group {group} could not be read: {error}")),
         };
-        let messages = match messages(&buffer[..length]) {
+        let messages = match netlink::messages(&buffer[..length]) {
             Ok(messages) => messages,
             Err(error) => {
                 found(Err(error));
@@ -351,35 +262,26 @@ pub fn listen(group: u16, mut found: impl FnMut(Result<Matched, String>)) -> Res
 mod tests {
     use super::*;
 
-    /// A netlink message of `kind` holding `body`.
-    fn message(kind: u16, body: &[u8]) -> Vec<u8> {
-        let mut message = Vec::new();
-        message.extend_from_slice(&((HEADER + body.len()) as u32).to_ne_bytes());
-        message.extend_from_slice(&kind.to_ne_bytes());
-        message.extend_from_slice(&0u16.to_ne_bytes());
-        message.extend_from_slice(&7u32.to_ne_bytes());
-        message.extend_from_slice(&0u32.to_ne_bytes());
-        message.extend_from_slice(body);
+    /// The netlink message by which the kernel reports the error number
+    /// `code`, negated as the kernel writes it, or with 0 that it accepted a
+    /// request.
+    fn reply(code: i32) -> Vec<u8> {
+        let mut message = netlink::request(NLMSG_ERROR, 0, 7, 0, 0, &[]).unwrap();
+        message.truncate(netlink::HEADER);
+        message.extend_from_slice(&code.to_ne_bytes());
         message
     }
 
     /// An NFLOG packet message with `prefix` and `payload`, among other
     /// attributes the kernel sends.
     fn logged(prefix: &str, payload: &[u8]) -> Vec<u8> {
-        let mut body = vec![2, 0, 0, 7];
-        let mut attribute = |kind: u16, value: &[u8]| {
-            body.extend_from_slice(&((4 + value.len()) as u16).to_ne_bytes());
-            body.extend_from_slice(&kind.to_ne_bytes());
-            body.extend_from_slice(value);
-            body.resize(align(body.len()), 0);
-        };
-        attribute(1, &[0x08, 0x00, 3, 0]);
-        attribute(4, &3u32.to_be_bytes());
-        let mut prefix = prefix.as_bytes().to_vec();
-        prefix.push(0);
-        attribute(ATTR_PREFIX, &prefix);
-        attribute(ATTR_PAYLOAD, payload);
-        message((SUBSYS_ULOG << 8) | MSG_PACKET, &body)
+        let prefix = [prefix.as_bytes(), &[0]].concat();
+        let mut body = Vec::new();
+        add_attribute(&mut body, 1, &[0x08, 0x00, 3, 0]).unwrap();
+        add_attribute(&mut body, 4, &3u32.to_be_bytes()).unwrap();
+        add_attribute(&mut body, ATTR_PREFIX, &prefix).unwrap();
+        add_attribute(&mut body, ATTR_PAYLOAD, payload).unwrap();
+        netlink::request((SUBSYS_ULOG << 8) | MSG_PACKET, 0, 7, 2, 7, &body).unwrap()
     }
 
     fn ipv4(protocol: u8, from: [u8; 4], to: [u8; 4], port: u16) -> Vec<u8> {
@@ -443,6 +345,7 @@ mod tests {
                 to: "10.88.0.1".to_owned(),
                 protocol: "ICMP".to_owned(),
                 port: None,
+                times: 1,
             }
         );
     }
@@ -457,11 +360,10 @@ mod tests {
 
     #[test]
     fn acknowledgements_refusals_and_other_messages_are_told_apart() {
-        let ack = message(NLMSG_ERROR, &[0, 0, 0, 0]);
-        assert_eq!(read(&ack), Ok(Message::Accepted));
-        let refused = message(NLMSG_ERROR, &(-16i32).to_ne_bytes());
-        assert_eq!(read(&refused), Ok(Message::Refused(16)));
-        assert_eq!(read(&message(0x0201, &[0; 4])), Ok(Message::Other));
+        assert_eq!(read(&reply(0)), Ok(Message::Accepted));
+        assert_eq!(read(&reply(-16)), Ok(Message::Refused(16)));
+        let other = netlink::request(0x0201, 0, 7, 0, 0, &[]).unwrap();
+        assert_eq!(read(&other), Ok(Message::Other));
         let packet = ipv4(6, [192, 168, 255, 3], [10, 88, 0, 1], 22);
         assert_eq!(read(&logged("ulogd", &packet)), Ok(Message::Other));
         assert!(
@@ -471,22 +373,6 @@ mod tests {
         );
         assert!(read(&logged("pol x allow", &packet)).is_err());
         assert!(read(&logged("pol 3 allow", &[0x45, 0])).is_err());
-    }
-
-    #[test]
-    fn a_buffer_splits_into_its_messages() {
-        let mut buffer = message(NLMSG_ERROR, &[0, 0, 0, 0]);
-        buffer.extend(logged(
-            "pol 3 allow",
-            &ipv4(6, [192, 168, 255, 3], [10, 88, 0, 1], 22),
-        ));
-        let found = messages(&buffer).unwrap();
-        assert_eq!(found.len(), 2);
-        assert_eq!(read(found[0]), Ok(Message::Accepted));
-        assert_eq!(matched(found[1]).port, Some(22));
-        let mut short = buffer.clone();
-        short.truncate(buffer.len() - 3);
-        assert!(messages(&short).is_err());
     }
 
     #[test]

@@ -1,0 +1,21 @@
+{{ define "main" }}
+<div class="page-head">
+<div class="wrap">
+<h1>{{ .Title }}</h1>
+{{- with .Params.lede }}
+<p>{{ . }}</p>
+{{- end }}
+</div>
+</div>
+<div class="wrap content install-page">
+<ul class="systems" aria-label="Systems">
+{{- range hugo.Data.install }}
+<li><a href="#install-{{ .id }}">{{ .name }}</a></li>
+{{- end }}
+</ul>
+{{- range hugo.Data.install }}
+{{ partial "install-system.html" . }}
+{{- end }}
+{{ .Content }}
+</div>
+{{ end }}

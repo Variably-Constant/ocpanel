@@ -7,15 +7,34 @@
 <h1 id="signin-title">OpenConnect admin</h1>
 <p>{{ host }}</p>
 </div>
+{% if let Some((admin, password)) = demo %}
+<div class="callout callout-ok" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEY }}"></path></svg><span>Sign in to this demo as {{ admin }} with the password {{ password }}.</span></div>
+{% endif %}
+{% if let Some(done) = done %}
+<div class="callout callout-ok" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg><span>{{ done }}</span></div>
+{% endif %}
 {% if let Some(error) = error %}
 <div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning }}"></path></svg><span>{{ error }}</span></div>
+{% endif %}
+{% if let Some(email) = access_unlinked %}
+<div class="callout" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::INFO }}"></path></svg><span>{% if email.is_empty() %}Signed in to Cloudflare Access.{% else %}Signed in to Cloudflare Access as {{ email }}.{% endif %} Link it on your Account page to sign in with it here.</span></div>
+{% endif %}
+{% if !providers.is_empty() || access_continue.is_some() %}
+<div class="provider-row">
+{% if let Some(admin) = access_continue %}<form method="post" action="/login/access"><button class="btn btn-icon" type="submit" aria-label="Continue as {{ admin }} with Cloudflare Access" data-tip="Continue as {{ admin }} with Cloudflare Access">{{ crate::brands::mark(&crate::identities::Preset::CloudflareAccess)|safe }}</button></form>
+{% endif %}
+{% for provider in providers %}<a class="btn btn-icon" href="/signin/provider/{{ provider.id }}" aria-label="Sign in with {{ provider.name }}" data-tip="Sign in with {{ provider.name }}">{{ crate::brands::mark(provider.preset)|safe }}</a>
+{% endfor %}
+</div>
 {% endif %}
 <form class="stack" method="post" action="/login">
 <div class="field"><label class="label" for="name">Admin name</label><input class="input" id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{ name }}"></div>
 <div class="field"><label class="label" for="password">Password</label><input class="input" id="password" name="password" type="password" autocomplete="current-password" required></div>
+{% if !directories.is_empty() %}<div class="field"><label class="label" for="directory">Password from</label><select class="input" id="directory" name="directory"><option value="">This panel</option>{% for option in directories %}<option value="{{ option.id }}"{% if option.id == directory %} selected{% endif %}>{{ option.name }}</option>{% endfor %}</select></div>{% endif %}
 <button class="btn btn-primary btn-block" type="submit" aria-label="Sign in" data-tip="Sign in"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg></button>
 </form>
 <p class="signin-foot">A second factor is required outside the trusted networks.</p>
+{% if owners_only %}<p class="signin-foot">{% if directories.is_empty() %}Only owners sign in with a password.{% else %}Only owners sign in with this panel's password.{% endif %}</p>{% endif %}
 </section>
 </main>
 {% endblock %}

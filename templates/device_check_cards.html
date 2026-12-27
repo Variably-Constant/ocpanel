@@ -1,0 +1,64 @@
+<section class="card" aria-labelledby="device-last-title">
+<div class="card-h"><h2 class="card-t" id="device-last-title">Last check</h2><span class="cell-sub">Connected devices, every {{ check.minutes }} minutes</span></div>
+<div class="card-b stack"><p class="empty">{% if let Some(at) = check.checked %}Checked <time datetime="{{ at.iso }}" data-local-time="">{{ at.text }} UTC</time>. {% endif %}{{ check.status }}</p>
+{% for problem in check.problems %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ problem }}</span></div>{% endfor %}</div>
+{% if check.connected && shell.accepts_changes() %}<div class="card-f"><form method="post" action="/settings/device-check/check"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Check the devices now" data-tip="Check now"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button></form></div>{% endif %}
+</section>
+<section class="card" aria-labelledby="device-ca-title">
+<div class="card-h"><h2 class="card-t" id="device-ca-title">Devices' CA</h2><span class="cell-sub">Issues the certificate that names each device</span></div>
+<div class="card-b stack">
+{% if let Some(ca) = check.ca %}
+{% if !ca.certificates.is_empty() %}<dl class="kv">{% for row in ca.certificates %}<dt>{{ row.name }}</dt><dd>{% if row.ended %}<span class="pill pill-bad">Ended</span>{% else %}Ends{% endif %} <time datetime="{{ row.ends.iso }}" data-local-time="date">{{ row.ends.text }} UTC</time></dd>{% endfor %}</dl>{% endif %}
+{% if let Some(problem) = ca.problem %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ problem }}</span></div>{% endif %}
+{% if let Some(line) = ca.line %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>ocserv does not use it yet. Add this line to ocserv's configuration and reload ocserv: <span class="mono">{{ line }}</span></span></div>{% endif %}
+{% if let Some(file) = ca.elsewhere %}<p class="hint">ocserv's configuration names <span class="mono wrap-any">{{ file }}</span>. Change it there.</p>{% endif %}
+{% else %}<p class="empty">Not set. ocserv asks no device for a certificate.</p>
+{% endif %}
+</div>
+{% if check.changes_ca() && shell.accepts_changes() %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="device-ca-dialog" command="show-modal" aria-label="Set the devices' CA" data-tip="Set the CA"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::UPLOAD_SIMPLE }}"></path></svg></button>{% if check.ca.is_some() %}<button class="btn btn-sm btn-icon" type="button" commandfor="remove-device-ca-dialog" command="show-modal" aria-label="Remove the devices' CA" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>{% endif %}
+<dialog class="card modal" id="device-ca-dialog" aria-labelledby="device-ca-dialog-title">
+<form method="post" action="/settings/device-check/ca" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="device-ca-dialog-title">Set the devices' CA</h2></div>
+<div class="card-b stack">
+<p class="empty">Enter the certificate of the CA that issues your devices' certificates.{% if check.ca.is_some() %} It replaces the one set now.{% endif %}</p>
+<div class="field"><label class="label" for="device-ca-text">Certificate</label><textarea class="input mono" id="device-ca-text" name="certificate" rows="5" autocapitalize="none" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea><p class="hint">In PEM. Add a second one to accept devices from both.</p></div>
+<div class="field"><label class="label" for="device-ca-file">Or its file</label><input class="input" id="device-ca-file" name="file" type="file" accept=".cer,.crt,.der,.pem"><p class="hint">PEM or DER.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="device-ca-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Set</button></div>
+</form>
+</dialog>
+{% if check.ca.is_some() %}<dialog class="card modal" id="remove-device-ca-dialog" aria-labelledby="remove-device-ca-title">
+<form method="post" action="/settings/device-check/ca/remove"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="remove-device-ca-title">Remove the devices' CA</h2></div>
+<div class="card-b stack"><p class="empty">ocserv asks no device for a certificate any longer, so no device can be checked.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-device-ca-dialog" command="close">Keep it</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog>{% endif %}</div>{% endif %}
+</section>
+<section class="card" aria-labelledby="device-groups-title">
+<div class="card-h"><h2 class="card-t" id="device-groups-title">Groups</h2><span class="cell-sub">Their members connect only from a compliant device</span></div>
+<div class="card-b">{% if check.groups.is_empty() %}<p class="empty">None. Turn it on in the settings of a <a href="/groups">group</a>.</p>{% else %}<ul class="plain">{% for group in check.groups %}<li><a href="/groups/{{ group }}">{{ group }}</a></li>{% endfor %}</ul>{% endif %}</div>
+</section>
+<section class="card" aria-labelledby="device-apps-title">
+<div class="card-h"><h2 class="card-t" id="device-apps-title">Apps</h2><span class="cell-sub">They open only on a compliant device that is connected to the VPN</span></div>
+<div class="card-b">{% if check.apps.is_empty() %}<p class="empty">None. Turn it on in the <strong>Extra checks</strong> of an <a href="/web-apps">app</a>.</p>{% else %}<ul class="plain">{% for app in check.apps %}<li>{{ app.title }} <span class="cell-sub">{{ app.name }}</span></li>{% endfor %}</ul>{% endif %}</div>
+</section>
+<section class="card" aria-labelledby="devices-title">
+<div class="card-h"><h2 class="card-t" id="devices-title">Devices</h2><span class="cell-sub">{{ check.summary }}</span></div>
+{% if check.devices.is_empty() %}<p class="card-b empty">None yet. A device is listed once it was looked up.</p>
+{% else %}<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Device</th><th scope="col">Entra ID</th><th scope="col">User</th><th scope="col">Checked</th></tr></thead>
+<tbody>
+{% for row in check.devices %}<tr>
+<td><div>{{ row.name }}</div>{% if !row.system.is_empty() %}<div class="cell-sub">{{ row.system }}</div>{% endif %}{% if let Some(id) = row.id %}<div class="cell-sub mono">{{ id }}</div>{% endif %}</td>
+<td data-label="Entra ID"><span class="pill {{ row.class }}">{{ row.rating }}</span></td>
+<td data-label="User">{% if let Some(user) = row.user %}<div>{{ user }}</div>{% endif %}<div class="cell-sub">{% if row.connected %}Connected{% else %}Not connected{% endif %}</div></td>
+<td data-label="Checked"><time datetime="{{ row.at.iso }}" data-local-time="">{{ row.at.text }} UTC</time></td>
+</tr>{% endfor %}
+</tbody>
+</table>
+</div>
+{% if check.previous.is_some() || check.next.is_some() %}<nav class="card-b pager" aria-label="Pages of devices">{% if let Some(previous) = check.previous %}<a class="btn btn-sm btn-icon" href="{{ previous }}" aria-label="Previous devices" data-tip="Previous"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a>{% endif %}{% if let Some(next) = check.next %}<a class="btn btn-sm btn-icon" href="{{ next }}" aria-label="Next devices" data-tip="Next"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></a>{% endif %}</nav>{% endif %}
+{% endif %}
+</section>

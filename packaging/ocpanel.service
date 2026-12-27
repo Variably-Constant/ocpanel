@@ -1,20 +1,30 @@
 # ocpanel on a plain host: the root helper, which starts the unprivileged
 # web process itself and starts it again whenever it exits. Its settings
 # are in /etc/ocpanel/ocpanel.env, which install.sh writes from ocserv.conf.
+# It starts before ocserv, so its firewall is loaded when the first client
+# connects, and after the services that load the host's own firewall.
 [Unit]
-Description=ocpanel, the web admin panel of ocserv
-After=network-online.target ocserv.service
+Description=ocpanel, a web admin panel and user portal for an OpenConnect VPN server
+After=network-online.target nftables.service iptables.service ip6tables.service netfilter-persistent.service firewalld.service ufw.service ocpanel-failover.service ocpanel-ids.service
 Wants=network-online.target
+Before=ocserv.service
 
 [Service]
 Type=simple
 EnvironmentFile=/etc/ocpanel/ocpanel.env
 ExecStartPre=/usr/bin/ocpanel restore-staged
+ExecStartPre=-/usr/bin/ocpanel host-options
 ExecStartPre=/usr/bin/ocpanel host-firewall
 ExecStart=/usr/bin/ocpanel helper
 Restart=on-failure
+# Only the helper gets the stop signal, so a command it has started can
+# finish. The web process ends with the helper.
+KillMode=mixed
+# The files there about the VPN's sessions stay when ocpanel stops, since
+# ocserv keeps the sessions.
 RuntimeDirectory=ocpanel
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 StateDirectory=ocpanel
 StateDirectoryMode=0700
 

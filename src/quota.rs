@@ -4,7 +4,7 @@
 //!
 //! A user's own allowance overrides their groups'; without one, every one
 //! of their groups' allowances applies, each on its own, and the first one
-//! reached cuts them off. A user's own last day overrides their groups' too;
+//! used up cuts them off. A user's own last day overrides their groups' too;
 //! without one, the earliest of their groups' applies. A GB is 10^9 bytes,
 //! as data plans count them.
 
@@ -13,7 +13,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tz::TimeZone;
 
@@ -341,33 +340,15 @@ pub struct Quotas {
     pub groups: BTreeMap<String, Limit>,
 }
 
-/// What the JSON file at `path` contains; the default when there is no file.
-fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
-    }
-}
-
-/// Writes `value` to `path` as JSON, readable by root alone.
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let json =
-        serde_json::to_vec_pretty(value).map_err(|error| format!("{}: {error}", path.display()))?;
-    files::write_private(path, &json)
-}
-
 impl Quotas {
     /// The quotas kept at `path`; none yet when the file does not exist.
     pub fn read(path: &Path) -> Result<Quotas, String> {
-        read_json(path)
+        files::read_json(path)
     }
 
     /// Writes these quotas to `path`, readable by root alone.
     pub fn write(&self, path: &Path) -> Result<(), String> {
-        write_json(path, self)
+        files::write_private_json(path, self)
     }
 
     /// Sets the user's or group's limit, forgetting it once it is empty.
@@ -629,12 +610,12 @@ pub struct Counted {
 impl Counted {
     /// The counts kept at `path`; none yet when the file does not exist.
     pub fn read(path: &Path) -> Result<Counted, String> {
-        read_json(path)
+        files::read_json(path)
     }
 
     /// Writes these counts to `path`, readable by root alone.
     pub fn write(&self, path: &Path) -> Result<(), String> {
-        write_json(path, self)
+        files::write_private_json(path, self)
     }
 
     /// What each of `sessions` moved beyond its last count, by user, in the
@@ -737,12 +718,12 @@ pub struct Usage {
 impl Usage {
     /// The usage kept at `path`; none yet when the file does not exist.
     pub fn read(path: &Path) -> Result<Usage, String> {
-        read_json(path)
+        files::read_json(path)
     }
 
     /// Writes this usage to `path`, readable by root alone.
     pub fn write(&self, path: &Path) -> Result<(), String> {
-        write_json(path, self)
+        files::write_private_json(path, self)
     }
 
     /// Adds `bytes` that `user`'s sessions moved by `at`, in Unix seconds,
@@ -981,12 +962,12 @@ pub type Refused = BTreeMap<String, String>;
 
 /// The refused users listed at `path`; none when there is no list.
 pub fn read_refused(path: &Path) -> Result<Refused, String> {
-    read_json(path)
+    files::read_json(path)
 }
 
 /// Lists `refused` at `path`, readable by root alone.
 pub fn write_refused(path: &Path, refused: &Refused) -> Result<(), String> {
-    write_json(path, refused)
+    files::write_private_json(path, refused)
 }
 
 #[cfg(test)]
@@ -1229,13 +1210,18 @@ mod tests {
             remote_ip: None,
             vpn_ipv4: None,
             vpn_ipv6: None,
+            server_ipv4: None,
+            server_ipv6: None,
             user_agent: None,
             hostname: None,
             connected_at,
             received: Some(received),
             sent: Some(sent),
             udp: false,
+            tls_group: None,
             method: None,
+            device: None,
+            sign_in: None,
         }
     }
 

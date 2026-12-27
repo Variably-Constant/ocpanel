@@ -2,43 +2,144 @@
 //! read, and a few, which other accounts must read, everyone may.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 /// Replaces `path` with `bytes` atomically: a crash leaves either the old file
 /// or the new one, never a mixture. The file is created with mode 0600.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_whole(path, bytes, false)
+    write_whole(path, false, |file| file.write_all(bytes))
+}
+
+/// Writes `value` to `path` as compact JSON, as [`write_private`] does, but
+/// piece by piece, so that a large value is not in memory twice.
+pub fn stream_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    write_whole(path, false, |file| {
+        serde_json::to_writer(file, value)?;
+        Ok(())
+    })
+}
+
+/// What the JSON file at `path` contains; the default when there is no file.
+pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// Writes `value` to `path` as JSON, as [`write_private`] does.
+pub fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let json =
+        serde_json::to_vec_pretty(value).map_err(|error| format!("{}: {error}", path.display()))?;
+    write_private(path, &json)
+}
+
+/// Replaces `path` with `bytes` in one rename of `temporary`, with mode 0600,
+/// without waiting for the disk: for a copy that is made again when a power
+/// cut loses it.
+pub fn replace_unsynced(path: &Path, temporary: &Path, bytes: &[u8]) -> Result<(), String> {
+    private_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(temporary)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|error| format!("{}: {error}", temporary.display()))?;
+    fs::rename(temporary, path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Sets the time the file at `path` was last written to `at`, in seconds
+/// since the Unix epoch, and makes a missing one, empty and with mode 0600.
+pub fn touch_private(path: &Path, at: u64) -> Result<(), String> {
+    private_options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_secs(at)))
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Replaces `path` with `bytes` atomically, as [`write_private`] does, for a
 /// file other accounts read: it gets mode 0644 whatever the umask.
 pub fn write_readable(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_whole(path, bytes, true)
+    write_whole(path, true, |file| file.write_all(bytes))
 }
 
-fn write_whole(path: &Path, bytes: &[u8], readable: bool) -> Result<(), String> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = Path::new(&temporary);
-    match fs::remove_file(temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", temporary.display())),
-    }
-    let mut file = private_options()
-        .write(true)
-        .create_new(true)
-        .open(temporary)
-        .map_err(|error| format!("{}: {error}", temporary.display()))?;
+/// Replaces `path` atomically with what `fill` writes, with mode 0644 when
+/// everyone may read it and else 0600.
+fn write_whole(
+    path: &Path,
+    readable: bool,
+    fill: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
+) -> Result<(), String> {
+    let temporary = beside(path);
+    let file = create_again(&temporary)?;
     if readable {
-        make_readable(&file, temporary)?;
+        make_readable(&file, &temporary)?;
     }
-    file.write_all(bytes)
+    let mut writer = BufWriter::new(&file);
+    fill(&mut writer)
+        .and_then(|()| writer.flush())
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("{}: {error}", temporary.display()))?;
-    fs::rename(temporary, path).map_err(|error| format!("{}: {error}", path.display()))?;
-    sync_parent(path)
+    rename_into_place(&temporary, path)
+}
+
+/// Replaces `path` atomically with what `fill` writes, with mode 0600, once
+/// `check` has read the new file where it was written and accepts it. When
+/// either fails, `path` stays as it was and the new file is removed.
+pub fn write_checked(
+    path: &Path,
+    fill: impl FnOnce(&mut BufWriter<&File>) -> Result<(), String>,
+    check: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let temporary = beside(path);
+    let file = create_again(&temporary)?;
+    let mut writer = BufWriter::new(&file);
+    let made = fill(&mut writer)
+        .and_then(|()| {
+            writer
+                .flush()
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("{}: {error}", temporary.display()))
+        })
+        .and_then(|()| check(&temporary));
+    match made {
+        Ok(()) => rename_into_place(&temporary, path),
+        Err(why) => match fs::remove_file(&temporary) {
+            Ok(()) => Err(why),
+            Err(error) => Err(format!(
+                "{why}; and {} could not be removed: {error}",
+                temporary.display()
+            )),
+        },
+    }
+}
+
+/// Where the new contents of `path` are written before they replace it.
+fn beside(path: &Path) -> PathBuf {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    PathBuf::from(temporary)
+}
+
+/// Creates `path` with mode 0600, in place of one an interrupted write left.
+fn create_again(path: &Path) -> Result<File, String> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    }
+    create_private(path)
 }
 
 /// Gives `file`, open at `path`, mode 0644.

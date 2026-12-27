@@ -1,0 +1,66 @@
+{% extends "portal_shell.html" %}
+{% import "portal_host_sign_in.html" as host_sign_in %}
+{% macro icon(path) %}<svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ path }}"></path></svg>{% endmacro %}
+{% macro column(by, label) %}<th scope="col" data-sort="{{ by }}"><button class="th-sort" type="button">{{ label }}<svg class="sort-ic" viewBox="0 0 256 256" aria-hidden="true"><path></path></svg></button></th>{% endmacro %}
+{% block head %}
+<script src="{{ sign_in.url }}" integrity="{{ sign_in.integrity }}" defer></script>
+<script src="{{ script.url }}" integrity="{{ script.integrity }}" defer></script>
+{% endblock %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">{{ host_title }}</h1>{% if !place.is_empty() %}<p class="sub mono wrap-any">{{ place }}</p>{% endif %}</div>
+{% if problem.is_none() %}{% call host_sign_in::state() %}{% endcall %}{% endif %}</div>
+{% if let Some(problem) = problem %}
+<div class="callout callout-warn" role="status">{% call icon(crate::icons::WARNING) %}{% endcall %}<span>{{ problem }}</span></div>
+{% else %}
+<div class="callout callout-warn" id="files-problem" role="alert" hidden>{% call icon(crate::icons::WARNING) %}{% endcall %}<span class="files-words" id="files-problem-text"></span><button class="btn btn-sm btn-icon" type="button" id="files-problem-close" aria-label="Close" data-tip="Close">{% call icon(crate::icons::X) %}{% endcall %}</button></div>
+<section class="card files-work" id="files-work" aria-labelledby="files-work-title" hidden>
+<div class="card-h"><h2 class="card-t"><span id="files-work-title" role="status"></span></h2><div class="card-h-end"><button class="btn btn-sm btn-icon" type="button" id="files-work-end" aria-label="Stop all" data-tip="Stop all">{% call icon(crate::icons::X) %}{% endcall %}</button></div></div>
+<p class="card-b empty" id="files-work-waits" hidden>The rest are uploaded once you connect again.</p>
+<ul class="files-jobs" id="files-jobs"></ul>
+</section>
+<section class="stack" id="files" aria-label="Files" data-socket="/files/{{ name }}/socket" data-files="/files/{{ name }}/" data-title="{{ host_title }}" hidden>
+<div class="app-search files-find">{% call icon(crate::icons::MAGNIFYING_GLASS) %}{% endcall %}<label class="sr-only" for="files-find">Search this folder</label><input class="input" type="search" id="files-find" placeholder="Search this folder" autocomplete="off" spellcheck="false"><label class="sr-only" for="files-order">Order</label><select class="input files-order" id="files-order"><option value="name">Name, A to Z</option><option value="name-down">Name, Z to A</option><option value="modified-down">Newest first</option><option value="modified">Oldest first</option><option value="size-down">Largest first</option><option value="size">Smallest first</option></select></div>
+<div class="card" id="files-card">
+<div class="card-h"><nav class="files-nav" aria-label="Folder"><ol class="files-path" id="files-path"></ol></nav><div class="card-h-end"><span class="pill" id="files-read-only" hidden>Read-only</span><button class="btn btn-sm btn-icon" type="button" id="files-again" aria-label="Refresh" data-tip="Refresh">{% call icon(crate::icons::ARROWS_CLOCKWISE) %}{% endcall %}</button><button class="btn btn-sm btn-icon" type="button" id="files-new" aria-label="New folder" data-tip="New folder" hidden>{% call icon(crate::icons::PLUS) %}{% endcall %}</button><button class="btn btn-sm btn-icon" type="button" id="files-upload" aria-label="Upload files" data-tip="Upload files" hidden>{% call icon(crate::icons::UPLOAD_SIMPLE) %}{% endcall %}</button><input type="file" id="files-chosen" aria-label="Files to upload" multiple hidden></div></div>
+<div class="table-wrap"><table class="t files-t" id="files-table" data-up="{{ crate::icons::CARET_UP }}" data-down="{{ crate::icons::CARET_DOWN }}">
+<thead><tr>{% call column("name", "Name") %}{% endcall %}{% call column("size", "Size") %}{% endcall %}{% call column("modified", "Changed") %}{% endcall %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+<tbody id="files-rows"></tbody></table></div>
+<p class="card-b empty" id="files-none" hidden></p>
+<div id="files-more"></div>
+<div class="card-f files-foot"><span class="cell-sub" id="files-count" role="status"></span><span class="cell-sub" id="files-limit"></span></div>
+</div>
+</section>
+<template id="files-step"><li>{% call icon(crate::icons::CARET_RIGHT) %}{% endcall %}<button class="files-enter" type="button"></button></li></template>
+<template id="files-row"><tr>
+<td class="wrap"><div class="files-item"><span data-part="folder">{% call icon(crate::icons::FOLDER) %}{% endcall %}</span><span data-part="file">{% call icon(crate::icons::FILE_TEXT) %}{% endcall %}</span><div class="files-words"><button class="files-enter" type="button" data-part="enter"></button><a class="name-link" data-part="get"></a><span data-part="name"></span> <span class="cell-sub" data-part="link">Link</span><span class="cell-sub" data-part="read-only">Read-only</span></div></div></td>
+<td class="files-fact" data-part="size"></td><td class="files-fact" data-part="modified"></td>
+<td class="actions"><div class="row-actions"><span class="pill pill-info" data-part="busy">Deleting</span><a class="btn btn-sm btn-icon" target="_blank" rel="noopener" data-part="show" data-tip="Open">{% call icon(crate::icons::EYE) %}{% endcall %}</a><a class="btn btn-sm btn-icon" download data-part="download" data-tip="Download">{% call icon(crate::icons::DOWNLOAD_SIMPLE) %}{% endcall %}</a><button class="btn btn-sm btn-icon" type="button" data-part="rename" data-tip="Rename">{% call icon(crate::icons::PENCIL_SIMPLE) %}{% endcall %}</button><button class="btn btn-sm btn-icon btn-danger" type="button" data-part="delete" data-tip="Delete">{% call icon(crate::icons::TRASH) %}{% endcall %}</button></div></td>
+</tr></template>
+<template id="files-job"><li class="files-job"><div class="files-words"><div data-part="name"></div><div class="cell-sub" data-part="state"></div></div><svg class="quota-meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true" data-part="meter"><rect class="quota-track" width="100" height="6" rx="3"></rect><rect class="quota-fill" width="0" height="6" rx="3"></rect></svg><div class="row-actions"><button class="btn btn-sm btn-icon" type="button" data-part="again" data-tip="Try again">{% call icon(crate::icons::ARROWS_CLOCKWISE) %}{% endcall %}</button><button class="btn btn-sm btn-icon" type="button" data-part="end">{% call icon(crate::icons::X) %}{% endcall %}</button></div></li></template>
+<dialog class="card modal" id="files-new-dialog" aria-labelledby="files-new-title">
+<form method="dialog">
+<div class="card-h"><h2 class="card-t" id="files-new-title">New folder</h2></div>
+<div class="card-b stack"><div class="field"><label class="label" for="files-new-name">Name</label><input class="input" id="files-new-name" name="name" autocomplete="off" spellcheck="false" required></div><p class="callout callout-warn" role="alert" hidden></p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="files-new-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Create</button></div>
+</form></dialog>
+<dialog class="card modal" id="files-rename-dialog" aria-labelledby="files-rename-title">
+<form method="dialog">
+<div class="card-h"><h2 class="card-t files-words" id="files-rename-title"></h2></div>
+<div class="card-b stack"><div class="field"><label class="label" for="files-rename-name">New name</label><input class="input" id="files-rename-name" name="name" autocomplete="off" spellcheck="false" required></div><p class="callout callout-warn" role="alert" hidden></p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="files-rename-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Rename</button></div>
+</form></dialog>
+<dialog class="card modal" id="files-delete-dialog" aria-labelledby="files-delete-title">
+<form method="dialog">
+<div class="card-h"><h2 class="card-t files-words" id="files-delete-title"></h2></div>
+<div class="card-b"><p class="empty" id="files-delete-folder">The folder and everything in it are deleted for good.</p><p class="empty" id="files-delete-file">It is deleted for good.</p><p class="empty" id="files-delete-read-only">It is marked as read-only. It is deleted for good.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="files-delete-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Delete</button></div>
+</form></dialog>
+<dialog class="card modal" id="files-replace-dialog" aria-labelledby="files-replace-title">
+<form method="dialog">
+<div class="card-h"><h2 class="card-t files-words" id="files-replace-title"></h2></div>
+<div class="card-b stack"><p class="empty">The folder has a file with this name already.</p><label class="choice" id="files-replace-all"><input type="checkbox" name="all"><span class="choice-t">Do the same for the other files</span></label></div>
+<div class="card-f"><button class="btn" type="button" id="files-replace-skip" autofocus>Skip</button><button class="btn btn-danger" type="submit">Replace</button></div>
+</form></dialog>
+{% call host_sign_in::dialogs(host_title, user, key_files) %}{% endcall %}
+{% endif %}
+{% endblock %}

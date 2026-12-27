@@ -1,0 +1,13 @@
+{{- /* The Security page. Its front matter lists the topics, in the form that partials/topics.html takes. */ -}}
+{{ define "main" }}
+<div class="page-head">
+<div class="wrap">
+<h1>{{ .Title }}</h1>
+<p>{{ .Params.lede }}</p>
+{{ partial "jump.html" .Params.topics }}
+</div>
+</div>
+<div class="wrap topics">
+{{ partial "topics.html" (dict "page" . "topics" .Params.topics) }}
+</div>
+{{ end }}

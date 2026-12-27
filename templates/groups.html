@@ -1,6 +1,6 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Groups</h1><p class="sub">Settings shared by the users in a group: routes, DNS servers, bandwidth limits and route restriction</p></div></div>
+<div class="page-h"><div><h1 class="h1">Groups</h1><p class="sub">Settings shared by the users in a group: routes, DNS servers, bandwidth limits and route restriction</p></div>{% if can_operate && readable %}<button class="btn btn-primary btn-icon" type="button" commandfor="new-group-dialog" command="show-modal" aria-label="Create group" data-tip="Create group"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
@@ -11,14 +11,14 @@
 <div class="callout"><span>The groups offered at sign-in are not changed here. {{ locked }}</span></div>
 {% endif %}
 {% if can_operate && readable %}
-<section class="card" aria-labelledby="new-group-title">
-<div class="card-h"><h2 class="card-t" id="new-group-title">New group</h2></div>
-<form class="card-b form-grid" method="post" action="/groups">
+<dialog class="card modal" id="new-group-dialog" aria-labelledby="new-group-title">
+<form method="post" action="/groups">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<div class="field"><label class="label" for="group-name">Group name</label><input class="input" id="group-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Add users to it on the VPN users page.</p></div>
-<div class="form-end"><button class="btn btn-primary btn-icon" type="submit" aria-label="Create group" data-tip="Create group"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
+<div class="card-h"><h2 class="card-t" id="new-group-title">New group</h2></div>
+<div class="card-b stack"><div class="field"><label class="label" for="group-name">Group name</label><input class="input" id="group-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Add users to it on the VPN users page.</p></div></div>
+<div class="card-f"><button class="btn" type="button" commandfor="new-group-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Create group</button></div>
 </form>
-</section>
+</dialog>
 {% endif %}
 {% if cards.is_empty() %}
 <section class="card"><p class="card-b empty">No groups yet.{% if can_operate && readable %} Create one above, or give users a group on the VPN users page.{% endif %}</p></section>
@@ -28,7 +28,7 @@
 <section class="card group-card" id="{{ crate::search::anchor("group", card.name.as_str()) }}" aria-labelledby="group-{{ loop.index }}">
 <div class="card-h"><h2 class="card-t" id="group-{{ loop.index }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ group_icon }}"></path></svg>{{ card.name }}</h2>{% if card.own %}<span class="pill pill-info">Own settings</span>{% else %}<span class="pill pill-mute">Server settings</span>{% endif %}</div>
 <div class="card-b"><p class="cell-sub group-members">{{ card.members }}</p>
-<dl class="kv"><dt>Tunnel</dt><dd>{{ card.tunnel }}</dd><dt>DNS</dt><dd>{{ card.dns }}</dd><dt>Bandwidth</dt><dd>{{ card.bandwidth }}</dd><dt>Restricted to routes</dt><dd>{{ card.restricted }}</dd><dt>At sign-in</dt><dd>{{ card.sign_in }}</dd></dl></div>
+<dl class="kv"><dt>Tunnel</dt><dd>{{ card.tunnel }}</dd><dt>DNS</dt><dd>{{ card.dns }}</dd><dt>Bandwidth</dt><dd>{{ card.bandwidth }}</dd><dt>Restricted to routes</dt><dd>{{ card.restricted }}</dd>{% if card.uncovered %}<dt>Firewall</dt><dd><span class="pill pill-warn" data-tip="No enabled allow rule matches this group">No allow rule</span></dd>{% endif %}<dt>At sign-in</dt><dd>{{ card.sign_in }}</dd></dl></div>
 {% if readable || can_offer %}<div class="card-f">{% if readable %}<a class="btn btn-sm btn-icon" href="/groups/{{ card.name }}" aria-label="{% if can_operate %}Change settings{% else %}View settings{% endif %} of {{ card.name }}" data-tip="{% if can_operate %}Change settings{% else %}View settings{% endif %}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SLIDERS }}"></path></svg></a>{% endif %}
 {% if can_offer %}<button class="btn btn-sm btn-icon" type="button" commandfor="sign-in-{{ loop.index }}-dialog" command="show-modal" aria-label="Sign-in choice for {{ card.name }}" data-tip="Sign-in choice"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg></button>
 <dialog class="card modal" id="sign-in-{{ loop.index }}-dialog" aria-labelledby="sign-in-{{ loop.index }}-title">

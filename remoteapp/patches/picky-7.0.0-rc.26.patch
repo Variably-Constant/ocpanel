@@ -1,0 +1,108 @@
+picky 7.0.0-rc.26 on rsa 0.10.0 and pkcs1 0.8.0, which fix RUSTSEC-2023-0071
+(Marvin); the published crate pins rsa 0.10.0-rc.18 and pkcs1 0.8.0-rc.4.
+rsa 0.10.0 keeps PKCS#1 v1.5 behind its pkcs1v15 feature, which picky's JWE
+and signatures use, its primes() gives Odd<BoxedUint>, its key types are
+PrivateKey and PublicKey, and new_with_size_limits takes the modulus sizes a
+public key may have.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -254,7 +254,7 @@
+ ]
+
+ [dependencies.pkcs1]
+-version = "=0.8.0-rc.4"
++version = "0.8.0"
+
+ [dependencies.rand]
+ version = "0.10"
+@@ -273,8 +273,8 @@
+ default-features = false
+
+ [dependencies.rsa]
+-version = "=0.10.0-rc.18"
+-features = ["std"]
++version = "0.10.0"
++features = ["std", "pkcs1v15"]
+
+ [dependencies.serde]
+ version = "1"
+--- a/src/jose/jwe.rs
++++ b/src/jose/jwe.rs
+@@ -16,7 +16,7 @@
+ use crypto_common::Generate as _;
+ use rand::rngs::{StdRng, SysRng};
+ use rand_core::{Rng as _, SeedableRng as _};
+-use rsa::{Oaep, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
++use rsa::{Oaep, Pkcs1v15Encrypt, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+ use serde::{Deserialize, Serialize};
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+--- a/src/key/mod.rs
++++ b/src/key/mod.rs
+@@ -15,7 +15,7 @@
+ use rand::rngs::{StdRng, SysRng};
+ use rand_core::SeedableRng as _;
+ use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
+-use rsa::{RsaPrivateKey, RsaPublicKey};
++use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+ use thiserror::Error;
+ use zeroize::Zeroize;
+
+@@ -188,10 +188,10 @@
+     fn try_from(v: &PrivateKey) -> Result<Self, Self::Error> {
+         match &v.as_inner().private_key {
+             private_key_info::PrivateKeyValue::Rsa(OctetStringAsn1Container(key)) => {
+-                Ok(RsaPublicKey::new_with_max_size(
++                Ok(RsaPublicKey::new_with_size_limits(
+                     BoxedUint::from_be_slice_vartime(key.modulus.as_unsigned_bytes_be()),
+                     BoxedUint::from_be_slice_vartime(key.public_exponent.as_unsigned_bytes_be()),
+-                    8192,
++                    RsaPublicKey::MIN_SIZE..=8192,
+                 )?)
+             }
+             _ => Err(KeyError::Rsa {
+@@ -684,7 +684,9 @@
+         let public_exponent = key.e();
+         let private_exponent = key.d();
+
+-        Self::from_rsa_components(modulus, public_exponent, private_exponent, key.primes())
++        let primes: Vec<BoxedUint> = key.primes().iter().map(|prime| BoxedUint::clone(prime)).collect();
++
++        Self::from_rsa_components(modulus, public_exponent, private_exponent, &primes)
+     }
+
+     /// Generates new ec key pair with specified supported curve.
+@@ -865,10 +867,10 @@
+         use picky_asn1_x509::PublicKey as InnerPublicKey;
+
+         match &v.as_inner().subject_public_key {
+-            InnerPublicKey::Rsa(BitStringAsn1Container(key)) => Ok(RsaPublicKey::new_with_max_size(
++            InnerPublicKey::Rsa(BitStringAsn1Container(key)) => Ok(RsaPublicKey::new_with_size_limits(
+                 BoxedUint::from_be_slice_vartime(key.modulus.as_unsigned_bytes_be()),
+                 BoxedUint::from_be_slice_vartime(key.public_exponent.as_unsigned_bytes_be()),
+-                8192,
++                RsaPublicKey::MIN_SIZE..=8192,
+             )?),
+             InnerPublicKey::Ec(_) => Err(KeyError::UnsupportedAlgorithm {
+                 algorithm: "elliptic curves",
+--- a/src/signature.rs
++++ b/src/signature.rs
+@@ -136,7 +136,7 @@
+         match self {
+             SignatureAlgorithm::RsaPkcs1v15(picky_hash_algo) => {
+                 use rsa::signature::SignatureEncoding as _;
+-                use rsa::{RsaPrivateKey, pkcs1v15};
++                use rsa::{PrivateKey as RsaPrivateKey, pkcs1v15};
+
+                 let rsa_private_key = RsaPrivateKey::try_from(private_key)?;
+
+@@ -312,7 +312,7 @@
+         match self {
+             SignatureAlgorithm::RsaPkcs1v15(picky_hash_algo) => {
+                 use rsa::signature::Verifier as _;
+-                use rsa::{RsaPublicKey, pkcs1v15};
++                use rsa::{PublicKey as RsaPublicKey, pkcs1v15};
+
+                 let rsa_public_key = RsaPublicKey::try_from(public_key)?;
+                 let signature = pkcs1v15::Signature::try_from(signature)?;

@@ -1,0 +1,49 @@
+{% extends "shell.html" %}
+{% import "server_choices.html" as server_choices %}
+{% import "password_choice.html" as password_choice %}
+{% block content %}
+{% include "servers_head.html" %}
+{% if total > 0 %}
+<form class="card audit-filter" method="get" action="/servers/users" aria-label="Filter the users">
+<div class="card-b audit-fields"><div class="field"><label class="label" for="all-users-q">Search</label><input class="input" id="all-users-q" name="q" type="search" value="{{ q }}" placeholder="A name or a group" autocomplete="off" spellcheck="false"></div></div>
+<div class="card-f audit-actions"><span class="cell-sub" role="status">{{ rows.len() }} of {{ total }} shown</span>{% if !q.is_empty() %}<a class="btn btn-sm btn-icon" href="/servers/users" aria-label="Clear the filter" data-tip="Clear the filter"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ERASER }}"></path></svg></a>{% endif %}<button class="btn btn-sm btn-primary btn-icon" type="submit" aria-label="Apply the filter" data-tip="Apply the filter"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg></button></div>
+</form>
+{% endif %}
+<section class="card" aria-labelledby="all-users-title">
+<div class="card-h"><h2 class="card-t" id="all-users-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS }}"></path></svg>VPN users</h2>{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="all-users-add-dialog" command="show-modal" aria-label="Add a user" data-tip="Add a user"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USER_PLUS }}"></path></svg></button>{% endif %}</div>
+{% if rows.is_empty() %}
+<p class="card-b empty">{% if total == 0 %}No VPN users.{% else %}No user matches the filter.{% endif %}</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">User</th><th scope="col">Servers</th><th scope="col">Groups</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td class="wrap"><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><a class="name-link" href="{{ row.href }}">{{ row.name }}</a></div></td>
+<td class="wrap" data-label="Servers"><div class="chips">{% for place in row.places %}<span class="pill {% if place.locked %}pill-bad{% else %}pill-ok{% endif %}">{{ place.server }}{% if place.locked %}, locked{% endif %}</span>{% endfor %}</div></td>
+<td class="wrap" data-label="Groups">{% for line in row.groups %}<div>{{ line }}</div>{% endfor %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+<p class="hint">Click a name to change the user on one or more servers.</p>
+{% if can_operate %}
+<dialog class="card modal modal-wide" id="all-users-add-dialog" aria-labelledby="all-users-add-title">
+<form method="post" action="/servers/add-user"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="all-users-add-title">Add a user</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="all-users-name">User name</label><input class="input" id="all-users-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="all-users-groups">Groups</label><input class="input" id="all-users-groups" name="groups" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Optional. Separate several with commas.</p></div>
+<div class="field field-span"><label class="label" for="all-users-email">Email</label><input class="input" id="all-users-email" name="email" type="email" placeholder="name@example.com" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Optional.</p></div>
+{% call server_choices::choices(spots) %}{% endcall %}
+{% call password_choice::choice("all-users", min_length) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="all-users-add-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add user</button></div>
+</form>
+</dialog>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,8 @@
+{{- /* Links to the topics of a page. The context is the list of topics, each with id and title. */ -}}
+<nav class="jump" aria-label="On this page">
+<ul>
+{{- range . }}
+<li><a href="#{{ .id }}">{{ .title }}</a></li>
+{{- end }}
+</ul>
+</nav>

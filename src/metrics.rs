@@ -130,6 +130,26 @@ impl Tokens {
     }
 }
 
+/// A Grafana dashboard file that charts these metrics.
+pub struct Dashboard {
+    /// The name it downloads as, which also ends its address on the panel.
+    pub name: &'static str,
+    pub text: &'static str,
+}
+
+/// The Grafana dashboard, in Grafana's Classic model and in its V2 Resource
+/// model.
+pub const DASHBOARDS: [Dashboard; 2] = [
+    Dashboard {
+        name: "ocpanel-grafana-classic.json",
+        text: include_str!("../assets/grafana/ocpanel-grafana-classic.json"),
+    },
+    Dashboard {
+        name: "ocpanel-grafana-v2.json",
+        text: include_str!("../assets/grafana/ocpanel-grafana-v2.json"),
+    },
+];
+
 /// What the metrics are made of, read at one moment.
 pub struct Figures<'a> {
     pub status: &'a Status,
@@ -143,12 +163,26 @@ pub struct Figures<'a> {
     /// Packets and bytes the country rules dropped since the helper started;
     /// none while the rules are off and have dropped nothing.
     pub country_drops: Option<(u64, u64)>,
+    /// What the attack protection counts and does; none while it is off.
+    pub attacks: Option<Attacks>,
+}
+
+/// What the attack protection counts and does at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attacks {
+    /// The failed sign-ins from unknown networks within the last 10 minutes.
+    pub failed_sign_ins: u64,
+    /// Whether so many fail that they count as an attack.
+    pub under_way: bool,
+    pub locked_down: bool,
+    /// The accounts locked for sign-ins from unknown networks.
+    pub locked_accounts: u64,
 }
 
 /// The figures in Prometheus's text format, version 0.0.4.
 pub fn render(figures: &Figures) -> String {
     let mut text = Text::default();
-    let up_help = "Whether occtl reached the VPN server: 1 when it did.";
+    let up_help = "Whether occtl connected to the VPN server: 1 when it did.";
     match figures.status {
         Status::Offline => text.one("ocserv_up", GAUGE, up_help, 0),
         Status::Online {
@@ -231,14 +265,46 @@ pub fn render(figures: &Figures) -> String {
             bytes,
         );
     }
+    if let Some(attacks) = &figures.attacks {
+        attack_figures(&mut text, attacks);
+    }
     if figures.per_user && matches!(figures.status, Status::Online { .. }) {
         user_figures(&mut text, figures.sessions);
     }
     text.0
 }
 
+/// The attack protection's figures.
+fn attack_figures(text: &mut Text, attacks: &Attacks) {
+    let families = [
+        (
+            "ocpanel_attack_failed_sign_ins",
+            "Failed sign-ins from unknown networks within the last 10 minutes.",
+            attacks.failed_sign_ins,
+        ),
+        (
+            "ocpanel_attack_under_way",
+            "Whether many sign-ins fail: 1 while they count as an attack.",
+            u64::from(attacks.under_way),
+        ),
+        (
+            "ocpanel_attack_lockdown",
+            "Whether the server is locked down: 1 while passwords work from known networks alone.",
+            u64::from(attacks.locked_down),
+        ),
+        (
+            "ocpanel_attack_locked_accounts",
+            "Accounts locked for sign-ins from unknown networks.",
+            attacks.locked_accounts,
+        ),
+    ];
+    for (name, help, value) in families {
+        text.one(name, GAUGE, help, value);
+    }
+}
+
 /// The current statistics period's figures, which ocserv zeroes at every
-/// stats-reset-time.
+/// server-stats-reset-time.
 fn period_figures(text: &mut Text, period: &Period) {
     if let Some(since) = period.since {
         text.one(
@@ -418,6 +484,10 @@ fn escaped(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::Value;
+
     use super::*;
     use crate::occtl::{Control, Fake};
     use crate::testdir::TestDir;
@@ -508,9 +578,20 @@ mod tests {
             per_user: false,
             blocked: 3,
             country_drops: Some((40, 2400)),
+            attacks: Some(Attacks {
+                failed_sign_ins: 57,
+                under_way: true,
+                locked_down: false,
+                locked_accounts: 2,
+            }),
         });
         for line in [
-            "# HELP ocserv_up Whether occtl reached the VPN server: 1 when it did.",
+            "# TYPE ocpanel_attack_failed_sign_ins gauge",
+            "ocpanel_attack_failed_sign_ins 57",
+            "ocpanel_attack_under_way 1",
+            "ocpanel_attack_lockdown 0",
+            "ocpanel_attack_locked_accounts 2",
+            "# HELP ocserv_up Whether occtl connected to the VPN server: 1 when it did.",
             "# TYPE ocserv_up gauge",
             "ocserv_up 1",
             "ocserv_start_time_seconds 1795600000",
@@ -571,6 +652,7 @@ mod tests {
             per_user: true,
             blocked: 0,
             country_drops: None,
+            attacks: None,
         });
         for line in [
             "# TYPE ocserv_user_sessions gauge",
@@ -585,6 +667,67 @@ mod tests {
             );
         }
         assert!(!text.contains("ocpanel_country_dropped"), "{text}");
+        assert!(!text.contains("ocpanel_attack_"), "{text}");
+    }
+
+    /// The metric families the PromQL queries in `value` read, wherever
+    /// they sit in a dashboard file: every query keeps its expression under
+    /// the key `expr`.
+    fn charted<'a>(value: &'a Value, families: &mut BTreeSet<&'a str>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    match field {
+                        Value::String(expr) if key == "expr" => {
+                            let words = expr.split(|c: char| {
+                                !(c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                            });
+                            families.extend(words.filter(|word| {
+                                word.starts_with("ocserv_") || word.starts_with("ocpanel_")
+                            }));
+                        }
+                        other => charted(other, families),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    charted(item, families);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+
+    #[test]
+    fn both_grafana_dashboards_chart_every_family_served_and_no_other() {
+        let (status, period, sessions) = sample();
+        let text = render(&Figures {
+            status: &status,
+            period: period.as_ref(),
+            sessions: &sessions,
+            per_user: true,
+            blocked: 3,
+            country_drops: Some((40, 2400)),
+            attacks: Some(Attacks {
+                failed_sign_ins: 0,
+                under_way: false,
+                locked_down: true,
+                locked_accounts: 0,
+            }),
+        });
+        let served: BTreeSet<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .filter_map(|rest| rest.split(' ').next())
+            .collect();
+        assert_eq!(served.len(), 32, "{text}");
+        for dashboard in &DASHBOARDS {
+            let file: Value = serde_json::from_str(dashboard.text).unwrap();
+            let mut families = BTreeSet::new();
+            charted(&file, &mut families);
+            assert_eq!(families, served, "{}", dashboard.name);
+        }
     }
 
     #[test]
@@ -596,10 +739,11 @@ mod tests {
             per_user: true,
             blocked: 1,
             country_drops: None,
+            attacks: None,
         });
         assert_eq!(
             text,
-            "# HELP ocserv_up Whether occtl reached the VPN server: 1 when it did.\n\
+            "# HELP ocserv_up Whether occtl connected to the VPN server: 1 when it did.\n\
              # TYPE ocserv_up gauge\n\
              ocserv_up 0\n\
              # HELP ocpanel_blocked_networks Addresses and networks the panel's firewall \

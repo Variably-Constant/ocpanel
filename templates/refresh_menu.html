@@ -1,0 +1,5 @@
+<button class="btn btn-ghost btn-icon refresh-every" type="button" popovertarget="refresh-pop" aria-label="Refresh automatically" data-tip="Refresh automatically" data-refresh-menu><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_DOWN }}"></path></svg><span class="refresh-word" aria-hidden="true" data-refresh-word></span></button>
+<div class="menu-pop refresh-pop" id="refresh-pop" popover aria-labelledby="refresh-pop-title" data-refresh-pop>
+<h2 class="menu-pop-t" id="refresh-pop-title">Refresh automatically</h2>
+{% for (seconds, label, word) in crate::app::REFRESHES %}<button class="nav-item" type="button" aria-pressed="false" data-refresh-every="{{ seconds }}" data-word="{{ word }}">{{ label }}<svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK }}"></path></svg></button>
+{% endfor %}</div>

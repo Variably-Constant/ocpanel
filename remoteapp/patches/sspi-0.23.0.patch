@@ -1,0 +1,35 @@
+sspi 0.23.0 on rsa 0.10.0 and pkcs1 0.8.0, which fix RUSTSEC-2023-0071
+(Marvin); the published crate pins rsa 0.10.0-rc.18 and, on macOS and iOS,
+pkcs1 0.8.0-rc.4. encode_digest, which only the PKCS#11 smart card sign-in
+calls, is built only where that sign-in is, which excludes wasm32.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -181,7 +181,7 @@
+ default-features = false
+
+ [dependencies.rsa]
+-version = "=0.10.0-rc.18"
++version = "0.10.0"
+ default-features = false
+
+ [dependencies.rustls]
+@@ -271,7 +271,7 @@
+ version = "0.3"
+
+ [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.pkcs1]
+-version = "=0.8.0-rc.4"
++version = "0.8.0"
+
+ [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.tokio]
+ version = "1.52"
+--- a/src/smartcard.rs
++++ b/src/smartcard.rs
+@@ -231,6 +231,7 @@
+ /// with the digest inside. Smart card will sign encoded [DigestInfo] structure.
+ ///
+ /// `sspi-rs` uses SHA1 during scard logon. Thus, input `digest` must be SHA1 hash of the data we want to sign.
++#[cfg(not(target_arch = "wasm32"))]
+ fn encode_digest(digest: Vec<u8>) -> Result<Vec<u8>> {
+     use picky_asn1::wrapper::OctetStringAsn1;
+     use picky_asn1_x509::{AlgorithmIdentifier, DigestInfo};

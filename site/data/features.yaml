@@ -1,0 +1,43 @@
+# The ten cards on the home page. icon is Phosphor's name in
+# assets/icons/duotone. page is the page under /features/ that the card opens,
+# with the section of the feature.
+- icon: users-three
+  title: VPN users and groups
+  line: Give each user or group its own networks, limits and data allowance. Invite new users by email.
+  page: users-and-groups/
+- icon: shield-star
+  title: Admins and roles
+  line: Give each admin a role. Admins sign in with a second factor or with their company account.
+  page: users-and-groups/#admins
+- icon: app-window
+  title: Apps in the browser
+  line: Users open internal websites, terminals, desktops and files in the browser, without a VPN client.
+  page: portal-and-apps/
+- icon: fingerprint
+  title: Single sign-on
+  line: Users sign in to apps such as Grafana and Gitea with their account at the user portal.
+  page: portal-and-apps/#single-sign-on
+- icon: wall
+  title: Firewall and networks
+  line: Decide who can connect to which computer. Connect other networks through a router or an IPsec tunnel.
+  page: network-and-firewall/
+- icon: bell-ringing
+  title: Attacks and alerts
+  line: The server stops password attacks and unusual sign-ins, and sends you a message about them.
+  page: protection/
+- icon: hard-drives
+  title: Failover
+  line: A second server takes over when the first one fails. Users do not have to sign in again.
+  page: several-servers/
+- icon: archive
+  title: Backups and audit log
+  line: Save the whole server in one encrypted file. See who changed what, and when.
+  page: operation-and-automation/#backups
+- icon: certificate
+  title: Post-quantum keys
+  line: The panel rates every key of the server and shows you which ones to replace.
+  page: protection/#post-quantum-keys
+- icon: seal-check
+  title: Signed packages
+  line: Install ocpanel on Debian, Ubuntu, Fedora, RHEL and Alpine, or use the Docker image.
+  page: operation-and-automation/#packages

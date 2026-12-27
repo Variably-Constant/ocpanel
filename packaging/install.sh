@@ -3,7 +3,7 @@
 # this script: the ocpanel binary, the session hook and the service files.
 # It writes /etc/ocpanel/ocpanel.env from ocserv.conf, starts ocpanel's
 # service under systemd or OpenRC, and makes the session hook ocserv's
-# connect-script and disconnect-script; the hook hands each session on to
+# connect-script and disconnect-script; the hook passes each session on to
 # the script ocserv.conf named before. --uninstall puts those scripts back
 # and removes ocpanel, keeping its settings and data unless --purge. An
 # existing /etc/ocpanel/ocpanel.env is kept, so running this again upgrades.
@@ -21,7 +21,7 @@ usage='Usage: install.sh [--packaged] [--hostname <name>] [--port <port>]
                   [--config <ocserv.conf>] [--service <ocserv service>]
        install.sh [--packaged] --uninstall [--purge]
 
---allow names the networks that may reach the panel besides loopback and
+--allow names the networks that may connect to the panel besides loopback and
 VPN clients, and --lan those where a password alone signs in, each a
 comma-separated list such as 192.168.1.0/24,fd00::/64.'
 
@@ -170,12 +170,14 @@ make_account() {
 
 # Writes /etc/ocpanel/ocpanel.env from ocserv.conf and this script's options.
 write_env() {
-    if command -v nft >/dev/null 2>&1; then
+    if nft_error=$(nft list tables 2>&1 >/dev/null); then
         firewall=nftables
-    elif command -v iptables >/dev/null 2>&1; then
+    elif command -v iptables >/dev/null 2>&1 && command -v ipset >/dev/null 2>&1; then
         firewall=iptables
+    elif command -v nft >/dev/null 2>&1; then
+        die "nftables does not work here ($nft_error), and without it ocpanel's firewall needs iptables and ipset; install both, then run this command again"
     else
-        die "neither nft nor iptables is installed; ocpanel needs one for its firewall"
+        die "ocpanel's firewall needs nftables; install the package nftables, then run this command again"
     fi
     if [ -z "$name" ]; then
         name=$(hostname -f 2>/dev/null || hostname)
@@ -231,23 +233,52 @@ write_env() {
     say "wrote $env_file"
 }
 
-# Installs ocpanel's service, with the binary's path in it, unless the
-# package already has, then enables and starts it.
+# Whether the env file turns failover on, so ocpanel-failover runs before
+# ocserv.
+failover_on() {
+    grep -q -E "^FAILOVER_ENABLED='?true'?$" "$env_file"
+}
+
+# Installs ocpanel's service, its failover start and Suricata's service, with
+# the binary's path in them, unless the package already has, then enables and
+# starts ocpanel's, and with failover on, the failover start first. The panel
+# enables Suricata's with the intrusion detection; one that runs restarts, to
+# run with this ocpanel.
 start_service() {
     case $init in
         systemd)
             if [ "$packaged" != true ]; then
-                sed "s|/usr/bin/ocpanel|$bin|g" "$here/ocpanel.service" >/etc/systemd/system/ocpanel.service
-                chmod 0644 /etc/systemd/system/ocpanel.service
+                for unit in ocpanel ocpanel-failover ocpanel-ids; do
+                    sed "s|/usr/bin/ocpanel|$bin|g" "$here/$unit.service" >"/etc/systemd/system/$unit.service"
+                    chmod 0644 "/etc/systemd/system/$unit.service"
+                done
             fi
             systemctl daemon-reload
+            systemctl try-restart ocpanel-ids.service
+            # ocserv restarts after the failover start, so it runs with every
+            # setting that wrote, those a reload leaves for a restart too.
+            if failover_on; then
+                systemctl enable ocpanel-failover.service
+                systemctl restart ocpanel-failover.service
+                systemctl restart "$service"
+            fi
             systemctl enable ocpanel.service
             systemctl restart ocpanel.service
             ;;
         openrc)
             if [ "$packaged" != true ]; then
-                sed "s|/usr/bin/ocpanel|$bin|g" "$here/ocpanel.openrc" >/etc/init.d/ocpanel
-                chmod 0755 /etc/init.d/ocpanel
+                for unit in ocpanel ocpanel-failover ocpanel-ids; do
+                    sed "s|/usr/bin/ocpanel|$bin|g" "$here/$unit.openrc" >"/etc/init.d/$unit"
+                    chmod 0755 "/etc/init.d/$unit"
+                done
+            fi
+            if rc-service ocpanel-ids status >/dev/null 2>&1; then
+                rc-service ocpanel-ids restart
+            fi
+            if failover_on; then
+                rc-update add ocpanel-failover default
+                rc-service ocpanel-failover restart
+                rc-service "$service" restart
             fi
             rc-update add ocpanel default
             rc-service ocpanel restart
@@ -263,15 +294,25 @@ reload_ocserv() {
     fi
 }
 
+# Whether the env file contains a witness's role, which belongs on a host
+# without ocserv, in the ocpanel-witness package's settings.
+witness_on() {
+    [ -f "$env_file" ] && grep -q -E "^FAILOVER_ROLE='?witness'?$" "$env_file"
+}
+
 install_ocpanel() {
     if [ "$packaged" = true ]; then
         for file in "$bin" "$hook"; do
             [ -x "$file" ] || die "$file is missing; reinstall ocpanel's package"
         done
     else
-        for file in ocpanel session-hook ocpanel.service ocpanel.openrc; do
+        for file in ocpanel session-hook ocpanel.service ocpanel.openrc ocpanel-failover.service \
+            ocpanel-failover.openrc ocpanel-ids.service ocpanel-ids.openrc; do
             [ -f "$here/$file" ] || die "$here/$file is missing; run this from ocpanel's release archive"
         done
+    fi
+    if witness_on; then
+        die "FAILOVER_ROLE=witness in $env_file is a witness's setting; a witness runs on a host without ocserv, from the ocpanel-witness package, with its settings in $env_dir/witness.env"
     fi
     [ -f "$conf" ] || die "$conf does not exist; name ocserv's configuration with --config"
     command -v occtl >/dev/null 2>&1 || die "occtl is not installed; ocpanel reads ocserv's sessions with it"
@@ -303,43 +344,66 @@ install_ocpanel() {
     fi
     (
         set -a
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         set +a
         "$bin" check-config
     ) || die "ocpanel refuses the settings in $env_file; correct them and run this again"
-    start_service
+    # The service writes into the file as it starts, so the copy comes first.
     if [ ! -f "$conf.before-ocpanel" ]; then
         cp -p "$conf" "$conf.before-ocpanel"
     fi
+    start_service
     "$bin" set-ocserv-option "$conf" connect-script "$hook"
     "$bin" set-ocserv-option "$conf" disconnect-script "$hook"
     case $(option use-occtl | tail -n 1) in
         true | yes) ;;
         *)
             "$bin" set-ocserv-option "$conf" use-occtl true
-            say "set use-occtl = true in $conf; ocpanel sees ocserv's sessions after ocserv restarts, which ends them"
+            say "set use-occtl = true in $conf; ocpanel shows ocserv's sessions after ocserv restarts, which ends them"
             ;;
     esac
     reload_ocserv "run ocpanel's session hook"
     address=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf 'https://%s:%s' "$PANEL_HOSTNAME" "${PANEL_PORT:-8443}"
     )
-    say "installed; the panel answers at $address once this host's firewall lets its port in"
+    say "installed; the panel opens at $address once this host's firewall lets its port in"
+    if grep -q -x 0 /proc/sys/net/ipv4/ip_forward; then
+        say "this host does not forward packets, so VPN clients can connect to this host only; for other networks, set Translate client addresses (NAT) to On in the panel, under Settings, Tunnel and firewall"
+    fi
     case $init in
         systemd) say "the first admin's one-time password: journalctl -u ocpanel | grep 'one-time password'" ;;
         openrc) say "the first admin's one-time password: grep 'one-time password' /var/log/messages" ;;
     esac
 }
 
-# Gives the option $1 back the script ocpanel's hook handed on to, $2, or
-# removes it when there was none.
+# Gives the option $1 back the script ocpanel's hook passed sessions on to,
+# $2, or removes it when there was none.
 put_back() {
     if [ -n "$2" ]; then
         "$bin" set-ocserv-option "$conf" "$1" "$2"
     else
         "$bin" set-ocserv-option "$conf" "$1"
     fi
+}
+
+# Removes the option $1 when it names a file or a directory in $2, where
+# ocpanel's own files are, which a purge deletes.
+take_out() {
+    case $(option "$1" | tail -n 1) in
+        "$2"/*) "$bin" set-ocserv-option "$conf" "$1" ;;
+    esac
+}
+
+# Removes the option $1 unless ocserv.conf had it before setup.
+take_out_new() {
+    if [ -f "$conf.before-ocpanel" ] &&
+        [ -n "$("$bin" ocserv-option "$conf.before-ocpanel" "$1")" ]; then
+        return 0
+    fi
+    "$bin" set-ocserv-option "$conf" "$1"
 }
 
 uninstall_ocpanel() {
@@ -351,14 +415,17 @@ uninstall_ocpanel() {
         die "$env_file does not exist; ocpanel is not installed here"
     fi
     connect=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf '%s' "${OCPANEL_CONNECT_SCRIPT:-}"
     )
     disconnect=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf '%s' "${OCPANEL_DISCONNECT_SCRIPT:-}"
     )
     conf=$(
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         printf '%s' "$OCSERV_CONFIG"
     )
@@ -366,17 +433,27 @@ uninstall_ocpanel() {
     if [ -f "$conf" ]; then
         put_back connect-script "$connect"
         put_back disconnect-script "$disconnect"
+        for own in session-dir session-peer-dir device-ca-cert; do
+            take_out "$own" "$data_dir"
+        done
+        take_out_new packet-bursts
         reload_ocserv "stop running ocpanel's session hook"
     else
         say "$conf is gone, so there are no scripts to put back in it"
     fi
     case $init in
         systemd)
+            # ocpanel's own service goes first, since it turns Suricata's on.
             if [ "$packaged" = true ]; then
-                systemctl disable --now ocpanel.service
-            elif [ -f /etc/systemd/system/ocpanel.service ]; then
-                systemctl disable --now ocpanel.service
-                rm -f /etc/systemd/system/ocpanel.service
+                systemctl disable --now ocpanel.service ocpanel-failover.service
+                systemctl disable --now ocpanel-ids.service
+            else
+                for unit in ocpanel ocpanel-failover ocpanel-ids; do
+                    if [ -f "/etc/systemd/system/$unit.service" ]; then
+                        systemctl disable --now "$unit.service"
+                        rm -f "/etc/systemd/system/$unit.service"
+                    fi
+                done
                 systemctl daemon-reload
             fi
             ;;
@@ -390,22 +467,44 @@ uninstall_ocpanel() {
                     rm -f /etc/init.d/ocpanel
                 fi
             fi
+            for unit in ocpanel-failover ocpanel-ids; do
+                [ -f "/etc/init.d/$unit" ] || continue
+                if rc-service "$unit" status >/dev/null 2>&1; then
+                    rc-service "$unit" stop
+                fi
+                if rc-update show default | grep -q -w -e "$unit"; then
+                    rc-update del "$unit" default
+                fi
+                if [ "$packaged" != true ]; then
+                    rm -f "/etc/init.d/$unit"
+                fi
+            done
             ;;
     esac
+    if ! "$bin" host-tunnels --remove; then
+        say "ocpanel's IPsec tunnels could not be ended; their connections in strongSwan are named ocpanel-*, and their interfaces vpnsite*"
+    fi
     if ! (
         set -a
+        # shellcheck source=/dev/null # the env file setup wrote
         . "$env_file"
         set +a
         "$bin" host-firewall --remove
     ); then
-        say "ocpanel's firewall could not be taken out; its tables or chains are named vpn_gateway, VPN_* and vpn_countries"
+        say "ocpanel's firewall could not be taken out; its tables or chains are named vpn_gateway, vpn_countries, vpn_lockdown, vpn_dns, vpn_ids and VPN_*"
     fi
+    rm -rf /run/ocpanel /run/ocpanel-ids
     if [ "$packaged" != true ]; then
         rm -f "$bin" "$hook"
         rmdir "$libexec"
     fi
     if [ "$purge" = true ]; then
-        rm -rf "$env_dir" "$data_dir"
+        rm -rf "$data_dir"
+        rm -f "$env_file"
+        # The ocpanel-witness package's witness.env stays beside it.
+        if [ -z "$(ls -A "$env_dir")" ]; then
+            rmdir "$env_dir"
+        fi
         say "removed ocpanel, its settings and its data"
     else
         say "removed ocpanel; its settings stay in $env_dir and its data in $data_dir"

@@ -1,0 +1,18 @@
+{{- /* An address a page once had. It opens the page the front matter's "to"
+names by its file name, at the same heading. The script is a file, because the
+web server's content security policy refuses inline scripts. */ -}}
+{{- $script := resources.Get "js/forward.js" | fingerprint -}}
+{{- range partial "page-named.html" (dict "name" .Params.to "from" .Path) -}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ .Title }}</title>
+<link rel="canonical" href="{{ .Permalink }}">
+<meta name="robots" content="noindex">
+<script src="{{ $script.RelPermalink }}" integrity="{{ $script.Data.Integrity }}" data-to="{{ .RelPermalink }}"></script>
+<noscript><meta http-equiv="refresh" content="0; url={{ .RelPermalink }}"></noscript>
+</head>
+<body><p><a href="{{ .RelPermalink }}">{{ .Title }}</a></p></body>
+</html>
+{{- end -}}

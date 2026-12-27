@@ -5,17 +5,23 @@
 //! disconnect, and when an admin applies a policy.
 //!
 //! Each end of a rule that names addresses becomes a set of its own, filled
-//! with the networks it holds and the VPN addresses of the users and groups
-//! it names, so a rule stays as it is while sessions come and go. Each rule
-//! counts its matches in a named counter, which outlives the rebuilds, so a
-//! rule's count starts over only when the rule goes or the firewall starts.
+//! with the networks it contains and the VPN addresses of the users and groups
+//! it names, so a rule stays as it is while sessions come and go. An end that
+//! names domain names gets a second set, a `dom_` one, for the addresses of
+//! those names, which a rebuild makes and leaves as it is: `domain_watch`
+//! fills it. Each rule counts its matches in a named counter, which outlives
+//! the rebuilds, so a rule's count starts over only when the rule goes or the
+//! firewall starts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use crate::conntrack::{Connection, ICMP, ICMPV6, TCP, UDP};
+use crate::domains::{self, Followed, Table};
 use crate::firewall::TABLE;
-use crate::net::Network;
-use crate::policy::{Action, Address, Day, Entry, Members, Policy, Rule, Schedule};
+use crate::net::{Network, any_contains};
+use crate::policy::{Action, Address, Day, Entry, Members, Policy, Ports, Rule, Schedule};
+use crate::quota::When;
 
 /// The NFLOG group logged matches go to, which the helper reads.
 pub const LOG_GROUP: u16 = 7;
@@ -45,8 +51,9 @@ pub struct Input<'a> {
     /// could send as any other, so a rule that allows only some sources
     /// opens nothing.
     pub checked: bool,
-    /// The server's time zone's offset east of UTC, in minutes, now.
-    pub utc_offset: i32,
+    /// The server's date, after whose day a rule is no longer in force, and
+    /// its time zone's offset, which the rules' hours are moved to UTC by.
+    pub time: &'a ServerTime,
 }
 
 /// The name of the counter of the rule `id`.
@@ -59,13 +66,77 @@ pub const END_COUNTER: &str = "pol_end";
 
 /// The offset east of UTC, in minutes, that `zone` has at `now`, in Unix
 /// seconds.
-pub fn utc_offset(zone: &tz::TimeZone, now: u64) -> Result<i32, String> {
+fn utc_offset(zone: &tz::TimeZone, now: u64) -> Result<i32, String> {
     let seconds = i64::try_from(now).map_err(|error| format!("{now} is too far on: {error}"))?;
     let offset = zone
         .find_local_time_type(seconds)
         .map_err(|error| format!("the time zone has no offset for {now}: {error}"))?
         .ut_offset();
     Ok(offset / 60)
+}
+
+/// A moment as the firewall reads schedules: the day of the week and the
+/// minutes since midnight, in UTC, and the server's time zone's offset east
+/// of UTC, in minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    pub day: Day,
+    pub minute: u16,
+    pub offset: i32,
+}
+
+impl Moment {
+    /// Unix seconds `now` on a server in `zone`: 1 January 1970 was a
+    /// Thursday.
+    pub fn at(zone: &tz::TimeZone, now: u64) -> Result<Moment, String> {
+        let days = now / 86_400;
+        Ok(Moment {
+            day: Day::ALL[((days + 3) % 7) as usize],
+            minute: ((now % 86_400) / 60) as u16,
+            offset: utc_offset(zone, now)?,
+        })
+    }
+
+    /// Whether `schedule` covers it.
+    pub fn within(self, schedule: &Schedule) -> bool {
+        utc_windows(schedule, self.offset).iter().any(|window| {
+            window.days.contains(&self.day)
+                && window.start <= self.minute
+                && self.minute < window.end
+        })
+    }
+
+    /// The day and time in the server's time zone, such as "Monday 09:30".
+    pub fn local(self) -> String {
+        let minutes = self.day as i32 * 1440 + i32::from(self.minute) + self.offset;
+        let into_week = minutes.rem_euclid(WEEK);
+        let into_day = into_week % 1440;
+        format!(
+            "{} {:02}:{:02}",
+            Day::ALL[(into_week / 1440) as usize].name(),
+            into_day / 60,
+            into_day % 60
+        )
+    }
+}
+
+/// A moment on the server's clock, as the firewall's rules and the portal's
+/// apps read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerTime {
+    /// The date in the server's time zone, written YYYY-MM-DD.
+    pub today: String,
+    pub moment: Moment,
+}
+
+impl ServerTime {
+    /// Unix seconds `now` on a server in `zone`.
+    pub fn at(zone: &tz::TimeZone, now: u64) -> Result<ServerTime, String> {
+        Ok(ServerTime {
+            today: When::at(zone, now)?.date(),
+            moment: Moment::at(zone, now)?,
+        })
+    }
 }
 
 /// The set of one end of the rule `id`, the source or the destination, of
@@ -78,16 +149,34 @@ fn set_name(id: u64, source: bool, v4: bool) -> String {
     )
 }
 
+/// The set of the domain names at one end of the rule `id`, without the
+/// digit of its family.
+fn names_end(id: u64, source: bool) -> String {
+    format!("dom_{id}_{}", if source { 's' } else { 'd' })
+}
+
+/// Whether the policy made the set `name`: one of networks and sessions, or
+/// one of domain names' addresses.
+pub fn is_policy_set(name: &str) -> bool {
+    name.starts_with("pol_") || name.starts_with("dom_")
+}
+
 /// What one end of a rule matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Side {
     /// Every address.
     Any,
-    /// Whatever a tunnel carries: as a destination, a packet routed into a
+    /// Whatever comes through a tunnel: as a destination, a packet routed into a
     /// tunnel.
     Tunnel,
-    /// The addresses of each family; empty where it holds none.
-    Addresses { v4: Vec<String>, v6: Vec<String> },
+    /// The addresses of each family; empty where it has none.
+    Addresses {
+        v4: Vec<Network>,
+        v6: Vec<Network>,
+        /// Whether domain names are among them, whose addresses are in sets
+        /// of their own.
+        named: bool,
+    },
 }
 
 impl Side {
@@ -100,40 +189,87 @@ impl Side {
             return Side::Tunnel;
         }
         let (v4, v6) = addresses(&members, sessions);
-        Side::Addresses { v4, v6 }
+        Side::Addresses {
+            v4,
+            v6,
+            named: !members.domains.is_empty(),
+        }
+    }
+
+    /// [`Side::of`] with every address that `known` still has for the domain
+    /// names among them.
+    fn opened(input: &Input, address: &Address, known: &Table) -> Side {
+        match Side::of(input.policy, input.sessions, address) {
+            Side::Addresses {
+                mut v4,
+                mut v6,
+                named: true,
+            } => {
+                let (four, six): (Vec<Network>, Vec<Network>) = known
+                    .ever(&input.policy.members(address).domains)
+                    .into_iter()
+                    .map(Network::host)
+                    .partition(Network::is_ipv4);
+                v4.extend(four);
+                v6.extend(six);
+                Side::Addresses {
+                    v4,
+                    v6,
+                    named: true,
+                }
+            }
+            other => other,
+        }
     }
 }
 
-/// The networks and session addresses `members` holds, IPv4 and IPv6, each
-/// once, sorted.
-fn addresses(members: &Members, sessions: &Sessions) -> (Vec<String>, Vec<String>) {
-    let mut v4 = BTreeSet::new();
-    let mut v6 = BTreeSet::new();
-    let mut add = |network: Network| match network.is_ipv4() {
-        true => v4.insert(network),
-        false => v6.insert(network),
+/// The domain names the rules of `input` name, for the firewall's sets of
+/// their addresses, and `servers` as the DNS servers whose replies count.
+pub fn followed(input: &Input, servers: BTreeSet<IpAddr>) -> Followed {
+    let mut followed = Followed {
+        servers,
+        ..Followed::default()
     };
-    for network in &members.networks {
-        add(*network);
-    }
-    let held = members
-        .users
-        .iter()
-        .filter_map(|user| sessions.users.get(user))
-        .chain(
-            members
-                .groups
-                .iter()
-                .filter_map(|group| sessions.groups.get(group)),
-        );
-    for addresses in held {
-        for address in addresses {
-            add(Network::host(*address));
+    for rule in &input.policy.rules {
+        for (address, source) in [(&rule.from, true), (&rule.to, false)] {
+            let domains = input.policy.members(address).domains;
+            if domains.is_empty() || !enforceable(rule, input.checked) {
+                continue;
+            }
+            if rule.last_day.is_some() {
+                followed.dated.extend(domains.iter().cloned());
+            }
+            if enforced(rule, input) {
+                followed.ends.insert(names_end(rule.id, source), domains);
+            }
         }
     }
-    let text =
-        |set: BTreeSet<Network>| set.into_iter().map(|network| network.to_string()).collect();
-    (text(v4), text(v6))
+    followed
+}
+
+/// The networks and session addresses `members` contains, IPv4 and IPv6, each
+/// once, sorted.
+fn addresses(members: &Members, sessions: &Sessions) -> (Vec<Network>, Vec<Network>) {
+    let users = members
+        .users
+        .iter()
+        .filter_map(|user| sessions.users.get(user));
+    let groups = members
+        .groups
+        .iter()
+        .filter_map(|group| sessions.groups.get(group));
+    let hosts = users
+        .chain(groups)
+        .flatten()
+        .map(|address| Network::host(*address));
+    let networks: BTreeSet<Network> = members.networks.iter().copied().chain(hosts).collect();
+    networks.into_iter().partition(Network::is_ipv4)
+}
+
+/// `networks` as nft takes a set's elements.
+fn elements(networks: &[Network]) -> String {
+    let texts: Vec<String> = networks.iter().map(ToString::to_string).collect();
+    texts.join(", ")
 }
 
 /// The protocol matches one rule needs: one per protocol its service
@@ -241,13 +377,19 @@ fn schedule_matches(rule: &Rule, utc_offset: i32) -> Vec<String> {
     }
 }
 
-/// Whether the firewall enforces `rule`: it is on, and, as an allow rule
+/// Whether the firewall can enforce `rule`: it is on, and, as an allow rule
 /// that lets only some sources through, relies on the source check.
-fn enforced(rule: &Rule, checked: bool) -> bool {
+fn enforceable(rule: &Rule, checked: bool) -> bool {
     rule.enabled
         && (checked
             || rule.action == Action::Deny
             || matches!(rule.from, Address::Anywhere | Address::Clients))
+}
+
+/// Whether the firewall enforces `rule` for `input`: it can, and the rule's
+/// last day has not passed.
+fn enforced(rule: &Rule, input: &Input) -> bool {
+    enforceable(rule, input.checked) && !rule.ended(&input.time.today)
 }
 
 /// The statements that end a rule: its counter, its log and its verdict.
@@ -269,19 +411,21 @@ fn verdict(rule: &Rule) -> String {
 
 /// The nft commands that make the firewall's policy part match `input` in
 /// one transaction: the chain emptied, the sets the policy no longer needs
-/// deleted and the others made and filled, a counter for each rule, the
-/// rules added in order and the deny that ends the list, then the counters
-/// of rules that are gone deleted. `sets` and `counters` name the sets and
-/// counters the firewall's table has now.
+/// deleted and the others made and filled, but for those of domain names'
+/// addresses, which are made where they are missing, a counter for each
+/// rule, the rules added in order and the deny that ends the list, then the
+/// counters of rules that are gone deleted. `sets` and `counters` name the
+/// sets and counters the firewall's table has now.
 pub fn nft_commands(input: &Input, sets: &[String], counters: &[String]) -> String {
     let table = format!("inet {TABLE}");
     let mut commands = format!("flush chain {table} {CHAIN}\n");
-    let mut wanted_sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut wanted_sets: BTreeMap<String, String> = BTreeMap::new();
+    let mut names_sets: BTreeSet<String> = BTreeSet::new();
     let mut rules = String::new();
     let mut wanted_counters = BTreeSet::new();
     for rule in &input.policy.rules {
         wanted_counters.insert(counter_name(rule.id));
-        if !enforced(rule, input.checked) {
+        if !enforced(rule, input) {
             continue;
         }
         let from = Side::of(input.policy, input.sessions, &rule.from);
@@ -293,48 +437,60 @@ pub fn nft_commands(input: &Input, sets: &[String], counters: &[String]) -> Stri
             _ => vec![None],
         };
         for family in families {
-            let mut side = |end: &Side, source: bool| -> Option<String> {
+            // The matches of one end, one for each set it reads; none when it
+            // has no address of the family.
+            let mut side = |end: &Side, source: bool| -> Vec<String> {
                 match (end, family) {
-                    (Side::Any, _) => Some(String::new()),
-                    (Side::Tunnel, _) => Some(match source {
+                    (Side::Any, _) => vec![String::new()],
+                    (Side::Tunnel, _) => vec![match source {
                         true => String::new(),
                         false => "oifname \"vpns*\" ".to_owned(),
-                    }),
-                    (Side::Addresses { v4, v6 }, Some(v4_family)) => {
-                        let elements = if v4_family { v4 } else { v6 };
-                        if elements.is_empty() {
-                            return None;
+                    }],
+                    (Side::Addresses { v4, v6, named }, Some(v4_family)) => {
+                        let networks = if v4_family { v4 } else { v6 };
+                        let mut read = Vec::new();
+                        if !networks.is_empty() {
+                            let set = set_name(rule.id, source, v4_family);
+                            wanted_sets.insert(set.clone(), elements(networks));
+                            read.push(set);
                         }
-                        let set = set_name(rule.id, source, v4_family);
-                        wanted_sets.insert(set.clone(), elements.clone());
+                        if *named {
+                            let set = domains::set_of(&names_end(rule.id, source), v4_family);
+                            names_sets.insert(set.clone());
+                            read.push(set);
+                        }
+                        let ip = if v4_family { "ip" } else { "ip6" };
                         let field = if source { "saddr" } else { "daddr" };
-                        Some(format!(
-                            "{} {field} @{set} ",
-                            if v4_family { "ip" } else { "ip6" }
-                        ))
+                        read.iter()
+                            .map(|set| format!("{ip} {field} @{set} "))
+                            .collect()
                     }
-                    (Side::Addresses { .. }, None) => None,
+                    (Side::Addresses { .. }, None) => Vec::new(),
                 }
             };
-            let source = side(&from, true);
-            let destination = side(&to, false);
-            let (Some(source), Some(destination)) = (source, destination) else {
-                continue;
-            };
-            for protocol in protocol_matches(input.policy, rule, family) {
-                for when in schedule_matches(rule, input.utc_offset) {
-                    rules.push_str(&format!(
-                        "add rule {table} {CHAIN} {source}{destination}{protocol}{when}{}\n",
-                        verdict(rule)
-                    ));
+            let sources = side(&from, true);
+            let destinations = side(&to, false);
+            for source in &sources {
+                for destination in &destinations {
+                    for protocol in protocol_matches(input.policy, rule, family) {
+                        for when in schedule_matches(rule, input.time.moment.offset) {
+                            rules.push_str(&format!(
+                                "add rule {table} {CHAIN} {source}{destination}{protocol}{when}{}\n",
+                                verdict(rule)
+                            ));
+                        }
+                    }
                 }
             }
         }
     }
     for set in sets {
-        if set.starts_with("pol_") && !wanted_sets.contains_key(set) {
+        if is_policy_set(set) && !wanted_sets.contains_key(set) && !names_sets.contains(set) {
             commands.push_str(&format!("delete set {table} {set}\n"));
         }
+    }
+    for set in &names_sets {
+        commands.push_str(&domains::nft_set(set));
     }
     for (set, elements) in &wanted_sets {
         let kind = match set.ends_with('4') {
@@ -343,8 +499,7 @@ pub fn nft_commands(input: &Input, sets: &[String], counters: &[String]) -> Stri
         };
         commands.push_str(&format!(
             "add set {table} {set} {{ type {kind}; flags interval; auto-merge; }}\n\
-             flush set {table} {set}\nadd element {table} {set} {{ {} }}\n",
-            elements.join(", ")
+             flush set {table} {set}\nadd element {table} {set} {{ {elements} }}\n"
         ));
     }
     wanted_counters.insert(END_COUNTER.to_owned());
@@ -363,18 +518,35 @@ pub fn nft_commands(input: &Input, sets: &[String], counters: &[String]) -> Stri
     commands
 }
 
-/// The sets one family's policy rules read, by name, with their networks.
-pub type IpsetSets = BTreeMap<String, Vec<String>>;
+/// The ipset sets the policy's rules read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IpsetSets {
+    /// Those of networks and sessions, by name, each with what it contains.
+    pub networks: BTreeMap<String, Vec<Network>>,
+    /// Those of domain names' addresses, which `domain_watch` fills.
+    pub names: BTreeSet<String>,
+}
 
-/// One end of a rule as iptables matches it, and the set it reads, by name
-/// and with its networks, when it reads one.
-type IptablesEnd = (String, Option<(String, Vec<String>)>);
+impl IpsetSets {
+    pub fn is_empty(&self) -> bool {
+        self.networks.is_empty() && self.names.is_empty()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.networks.contains_key(name) || self.names.contains(name)
+    }
+
+    pub fn extend(&mut self, other: IpsetSets) {
+        self.networks.extend(other.networks);
+        self.names.extend(other.names);
+    }
+}
 
 /// The rules of the VPN_POLICY chain of one family, as iptables-restore
 /// reads them, for an input that declares the chain, and the ipset sets
 /// they read: an end that names addresses matches a set of them, which
 /// `ipset_script` loads and the sync refills as sessions come and go, so a
-/// rule stays one rule whatever its ends hold. Every rule carries a
+/// rule stays one rule whatever its ends contain. Every rule has a
 /// comment naming the policy rule, which the hit counts add up by.
 pub fn iptables_input(input: &Input, v4: bool) -> (String, IpsetSets) {
     let allow = match crate::firewall::plain_host() {
@@ -385,65 +557,79 @@ pub fn iptables_input(input: &Input, v4: bool) -> (String, IpsetSets) {
 }
 
 /// [`iptables_input`] with `allow` as the target of an allow rule: ACCEPT
-/// in the image, and on a plain host RETURN, which hands the packet on to
+/// in the image, and on a plain host RETURN, which passes the packet on to
 /// the admin's own FORWARD rules rather than accepting it past them.
 fn iptables_rules(input: &Input, v4: bool, allow: &str) -> (String, IpsetSets) {
     let mut lines = String::new();
-    let mut sets = IpsetSets::new();
+    let mut sets = IpsetSets::default();
     for rule in &input.policy.rules {
-        if !enforced(rule, input.checked) {
+        if !enforced(rule, input) {
             continue;
         }
         let from = Side::of(input.policy, input.sessions, &rule.from);
         let to = Side::of(input.policy, input.sessions, &rule.to);
-        let side = |end: &Side, source: bool| -> Option<IptablesEnd> {
+        // The matches of one end, one for each set it reads; none when it has
+        // no address of the family.
+        let side = |end: &Side, source: bool, sets: &mut IpsetSets| -> Vec<String> {
             match end {
-                Side::Any => Some((String::new(), None)),
-                Side::Tunnel => Some((
-                    match source {
-                        true => String::new(),
-                        false => "-o vpns+ ".to_owned(),
-                    },
-                    None,
-                )),
-                Side::Addresses { v4: four, v6: six } => {
-                    let elements = if v4 { four } else { six };
-                    if elements.is_empty() {
-                        return None;
+                Side::Any => vec![String::new()],
+                Side::Tunnel => vec![match source {
+                    true => String::new(),
+                    false => "-o vpns+ ".to_owned(),
+                }],
+                Side::Addresses {
+                    v4: four,
+                    v6: six,
+                    named,
+                } => {
+                    let networks = if v4 { four } else { six };
+                    let mut read = Vec::new();
+                    if !networks.is_empty() {
+                        let set = set_name(rule.id, source, v4);
+                        sets.networks.insert(set.clone(), networks.clone());
+                        read.push(set);
                     }
-                    let set = set_name(rule.id, source, v4);
+                    if *named {
+                        let set = domains::set_of(&names_end(rule.id, source), v4);
+                        sets.names.insert(set.clone());
+                        read.push(set);
+                    }
                     let direction = if source { "src" } else { "dst" };
-                    Some((
-                        format!("-m set --match-set {set} {direction} "),
-                        Some((set, elements.clone())),
-                    ))
+                    read.iter()
+                        .map(|set| format!("-m set --match-set {set} {direction} "))
+                        .collect()
                 }
             }
         };
-        let (Some((source, source_set)), Some((destination, destination_set))) =
-            (side(&from, true), side(&to, false))
-        else {
+        let mut read = IpsetSets::default();
+        let sources = side(&from, true, &mut read);
+        let destinations = side(&to, false, &mut read);
+        if sources.is_empty() || destinations.is_empty() {
             continue;
-        };
-        sets.extend(source_set);
-        sets.extend(destination_set);
+        }
+        sets.extend(read);
         let comment = format!("-m comment --comment \"pol {}\" ", rule.id);
-        for protocol in iptables_protocols(input.policy, rule, v4) {
-            for when in iptables_schedule(rule, input.utc_offset) {
-                let matched =
-                    format!("-A VPN_POLICY {source}{destination}{protocol}{when}{comment}");
-                if rule.log {
-                    lines.push_str(&format!(
-                        "{matched}-j NFLOG --nflog-group {LOG_GROUP} --nflog-prefix \"pol {} {}\"\n",
-                        rule.id,
-                        rule.action.word()
-                    ));
+        for (source, destination) in sources
+            .iter()
+            .flat_map(|source| destinations.iter().map(move |end| (source, end)))
+        {
+            for protocol in iptables_protocols(input.policy, rule, v4) {
+                for when in iptables_schedule(rule, input.time.moment.offset) {
+                    let matched =
+                        format!("-A VPN_POLICY {source}{destination}{protocol}{when}{comment}");
+                    if rule.log {
+                        lines.push_str(&format!(
+                            "{matched}-j NFLOG --nflog-group {LOG_GROUP} --nflog-prefix \"pol {} {}\"\n",
+                            rule.id,
+                            rule.action.word()
+                        ));
+                    }
+                    let target = match rule.action {
+                        Action::Allow => allow,
+                        Action::Deny => "DROP",
+                    };
+                    lines.push_str(&format!("{matched}-j {target}\n"));
                 }
-                let target = match rule.action {
-                    Action::Allow => allow,
-                    Action::Deny => "DROP",
-                };
-                lines.push_str(&format!("{matched}-j {target}\n"));
             }
         }
     }
@@ -451,13 +637,16 @@ fn iptables_rules(input: &Input, v4: bool, allow: &str) -> (String, IpsetSets) {
     (lines, sets)
 }
 
-/// The `ipset -exist restore` script that loads `sets`, the policy's
-/// hash:net sets, IPv4 or IPv6 by their names' last digit: each made where
-/// missing, and its -next twin made, filled, swapped in and dropped, so the
-/// rules only ever read whole sets.
-pub fn ipset_script(sets: &IpsetSets) -> Result<String, String> {
+/// The `ipset -exist restore` script that loads `sets`, IPv4 or IPv6 by
+/// their names' last digit. A set of networks is made where missing, and its
+/// -next twin made, filled, swapped in and dropped, so the rules only ever
+/// read whole sets; one of domain names' addresses is only made.
+pub fn ipset_script(sets: &IpsetSets) -> String {
     let mut script = String::new();
-    for (name, elements) in sets {
+    for name in &sets.names {
+        script.push_str(&domains::ipset_set(name));
+    }
+    for (name, networks) in &sets.networks {
         let family = match name.ends_with('4') {
             true => "inet",
             false => "inet6",
@@ -466,14 +655,12 @@ pub fn ipset_script(sets: &IpsetSets) -> Result<String, String> {
         script.push_str(&format!(
             "create {name} {kind}\ncreate {name}-next {kind}\nflush {name}-next\n"
         ));
-        for element in elements {
-            for part in Network::parse(element)?.ipset_parts() {
-                script.push_str(&format!("add {name}-next {part}\n"));
-            }
+        for part in networks.iter().flat_map(Network::ipset_parts) {
+            script.push_str(&format!("add {name}-next {part}\n"));
         }
         script.push_str(&format!("swap {name}-next {name}\ndestroy {name}-next\n"));
     }
-    Ok(script)
+    script
 }
 
 /// The iptables protocol matches of `rule`'s service for one family: TCP
@@ -532,6 +719,115 @@ fn iptables_schedule(rule: &Rule, utc_offset: i32) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The policy's rules as they judge the connections that are open, to find
+/// those that a rule let through whose last day has passed.
+pub struct EndedRules {
+    rules: Vec<OpenRule>,
+    /// The sessions' VPN addresses and the networks behind them: the rules
+    /// judge the connections these open.
+    inside: Vec<Network>,
+    /// The server's own addresses: the rules judge no connection to them.
+    own: Vec<IpAddr>,
+}
+
+/// A rule as it judges an open connection.
+struct OpenRule {
+    id: u64,
+    action: Action,
+    /// Whether its last day has passed.
+    ended: bool,
+    /// Whether it is in force on some days and at some hours only.
+    scheduled: bool,
+    from: Side,
+    to: Side,
+    /// The protocols and ports it covers; none when it covers every one.
+    entries: Option<BTreeSet<Entry>>,
+}
+
+impl EndedRules {
+    /// The rules of `input` for the connections `inside` opens to addresses
+    /// other than `own`, a domain name's addresses being all that `known`
+    /// has for it; none while there is no allow rule whose last day has
+    /// passed.
+    pub fn of(
+        input: &Input,
+        inside: Vec<Network>,
+        own: Vec<IpAddr>,
+        known: &Table,
+    ) -> Option<EndedRules> {
+        let rules: Vec<OpenRule> = input
+            .policy
+            .rules
+            .iter()
+            .filter(|rule| enforceable(rule, input.checked))
+            .map(|rule| OpenRule {
+                id: rule.id,
+                action: rule.action,
+                ended: rule.ended(&input.time.today),
+                scheduled: rule.schedule.is_some(),
+                from: Side::opened(input, &rule.from, known),
+                to: Side::opened(input, &rule.to, known),
+                entries: input.policy.entries(&rule.service),
+            })
+            .collect();
+        rules
+            .iter()
+            .any(|rule| rule.ended && rule.action == Action::Allow)
+            .then_some(EndedRules { rules, inside, own })
+    }
+
+    /// The allow rule past its last day that let `connection` through; none
+    /// when a rule in force lets it through too, at whatever hour, or no
+    /// such rule did. A deny rule in force at every hour keeps the rules
+    /// after it from letting it through.
+    pub fn over(&self, connection: &Connection) -> Option<u64> {
+        if !any_contains(&self.inside, connection.from) || self.own.contains(&connection.to) {
+            return None;
+        }
+        let mut over = None;
+        for rule in &self.rules {
+            if !self.matches(rule, connection) {
+                continue;
+            }
+            match (rule.ended, rule.action) {
+                (true, Action::Allow) => over = over.or(Some(rule.id)),
+                (false, Action::Allow) => return None,
+                (false, Action::Deny) if !rule.scheduled => break,
+                (_, Action::Deny) => {}
+            }
+        }
+        over
+    }
+
+    /// Whether `connection` is one `rule` covers, at whatever hour.
+    fn matches(&self, rule: &OpenRule, connection: &Connection) -> bool {
+        let at = |side: &Side, address: IpAddr| match side {
+            Side::Any => true,
+            Side::Tunnel => any_contains(&self.inside, address),
+            Side::Addresses { v4, v6, .. } => {
+                any_contains(v4, address) || any_contains(v6, address)
+            }
+        };
+        let to_ports = |protocol: u8, ports: &Ports| {
+            connection.protocol == protocol
+                && connection
+                    .port
+                    .is_some_and(|port| (ports.first..=ports.last).contains(&port))
+        };
+        let covers = |entry: &Entry| match entry {
+            Entry::Tcp(ports) => to_ports(TCP, ports),
+            Entry::Udp(ports) => to_ports(UDP, ports),
+            Entry::Icmp => matches!(connection.protocol, ICMP | ICMPV6),
+        };
+        at(&rule.from, connection.from)
+            && at(&rule.to, connection.to)
+            && rule
+                .entries
+                .as_ref()
+                .is_none_or(|entries| entries.iter().any(covers))
+    }
 }
 
 /// The names of the counters in the firewall's table, from what
@@ -622,10 +918,31 @@ mod tests {
             enabled: true,
             log: false,
             schedule: None,
+            last_day: None,
             remark: String::new(),
             kept: None,
             by: "alex".to_owned(),
             created: 1,
+        }
+    }
+
+    /// `rule` with a last day the day before `morning`.
+    fn ended(rule: Rule) -> Rule {
+        Rule {
+            last_day: Some("2026-12-23".to_owned()),
+            ..rule
+        }
+    }
+
+    /// A morning on a server in UTC.
+    fn morning() -> ServerTime {
+        ServerTime {
+            today: "2026-12-24".to_owned(),
+            moment: Moment {
+                day: Day::Thursday,
+                minute: 600,
+                offset: 0,
+            },
         }
     }
 
@@ -661,6 +978,7 @@ mod tests {
                     Network::parse("10.2.0.0/24").unwrap(),
                     Network::parse("fd00:2::/64").unwrap(),
                 ],
+                domains: Vec::new(),
                 note: String::new(),
             }],
             devices: vec![Device {
@@ -713,7 +1031,7 @@ mod tests {
             policy: &policy,
             sessions: &sessions,
             checked: true,
-            utc_offset: 0,
+            time: &morning(),
         };
         let commands = nft_commands(
             &input,
@@ -774,7 +1092,7 @@ mod tests {
             policy: &policy,
             sessions: &sessions,
             checked: false,
-            utc_offset: 0,
+            time: &morning(),
         };
         let commands = nft_commands(&input, &[], &[]);
         assert!(!commands.contains("pol_4_s4"), "{commands}");
@@ -798,7 +1116,7 @@ mod tests {
             policy: &policy,
             sessions: &none,
             checked: true,
-            utc_offset: 0,
+            time: &morning(),
         };
         let commands = nft_commands(&input, &[], &[]);
         assert!(!commands.contains("pol_r6\" drop"), "{commands}");
@@ -809,6 +1127,334 @@ mod tests {
             ..input
         };
         assert!(!nft_commands(&with, &[], &[]).contains("pol_5_s6"));
+    }
+
+    #[test]
+    fn a_rule_past_its_last_day_leaves_the_firewall_and_keeps_its_counter() {
+        let (mut policy, sessions) = sample();
+        policy.rules[0] = ended(policy.rules[0].clone());
+        policy.rules[1].last_day = Some(morning().today);
+        let input = Input {
+            policy: &policy,
+            sessions: &sessions,
+            checked: true,
+            time: &morning(),
+        };
+        let commands = nft_commands(&input, &[], &[]);
+        assert!(!commands.contains("pol_4_"), "{commands}");
+        assert!(commands.contains("@pol_5_s4"), "{commands}");
+        assert!(
+            commands.contains("add counter inet vpn_gateway pol_r4\n"),
+            "{commands}"
+        );
+        let (lines, sets) = iptables_input(&input, true);
+        assert!(!lines.contains("\"pol 4\""), "{lines}");
+        assert!(lines.contains("\"pol 5\""), "{lines}");
+        assert!(!sets.contains("pol_4_s4"), "{sets:?}");
+    }
+
+    fn domain(text: &str) -> Address {
+        Address::Domain(crate::domains::Domain::parse(text).unwrap())
+    }
+
+    /// A policy whose rule 3 lets the group staff connect to a network and
+    /// two domains by HTTPS, and whose rule 4 keeps every client from a
+    /// domain.
+    fn with_domains() -> Policy {
+        let policy = Policy {
+            rules: vec![
+                Rule {
+                    service: Service::Entries(vec![Entry::Tcp(Ports::parse("443").unwrap())]),
+                    ..rule(
+                        3,
+                        Action::Allow,
+                        Address::Group("staff".to_owned()),
+                        Address::Object("office".to_owned()),
+                    )
+                },
+                rule(4, Action::Deny, Address::Clients, domain("*.example.org")),
+            ],
+            networks: vec![NetworkObject {
+                name: "office".to_owned(),
+                networks: vec![Network::parse("10.2.0.0/24").unwrap()],
+                domains: ["files.example.com", "*.example.net"]
+                    .map(|text| crate::domains::Domain::parse(text).unwrap())
+                    .to_vec(),
+                note: String::new(),
+            }],
+            ..Policy::default()
+        };
+        policy.check().unwrap();
+        policy
+    }
+
+    #[test]
+    fn domain_names_get_sets_of_their_own_that_a_rebuild_leaves_as_they_are() {
+        let policy = with_domains();
+        let (_, sessions) = sample();
+        let input = Input {
+            policy: &policy,
+            sessions: &sessions,
+            checked: true,
+            time: &morning(),
+        };
+        let has = ["dom_3_d4", "dom_9_d4", "pol_3_d4"].map(str::to_owned);
+        let commands = nft_commands(&input, &has, &[]);
+        for line in [
+            "delete set inet vpn_gateway dom_9_d4",
+            "add set inet vpn_gateway dom_3_d4 { type ipv4_addr; }",
+            "add set inet vpn_gateway dom_3_d6 { type ipv6_addr; }",
+            "add set inet vpn_gateway dom_4_d4 { type ipv4_addr; }",
+            "add rule inet vpn_gateway firewall_policy ip saddr @pol_3_s4 ip daddr @pol_3_d4 tcp dport { 443 } counter name \"pol_r3\" accept",
+            "add rule inet vpn_gateway firewall_policy ip saddr @pol_3_s4 ip daddr @dom_3_d4 tcp dport { 443 } counter name \"pol_r3\" accept",
+            "add rule inet vpn_gateway firewall_policy ip6 saddr @pol_3_s6 ip6 daddr @dom_3_d6 tcp dport { 443 } counter name \"pol_r3\" accept",
+            "add rule inet vpn_gateway firewall_policy ip daddr @dom_4_d4 counter name \"pol_r4\" drop",
+            "add rule inet vpn_gateway firewall_policy ip6 daddr @dom_4_d6 counter name \"pol_r4\" drop",
+        ] {
+            assert!(
+                commands.lines().any(|command| command == line),
+                "{line}\n{commands}"
+            );
+        }
+        for absent in ["flush set inet vpn_gateway dom_", "vpn_gateway dom_3_d4 {}"] {
+            assert!(!commands.contains(absent), "{commands}");
+        }
+        assert!(!commands.contains("delete set inet vpn_gateway dom_3"));
+        let (lines, sets) = iptables_input(&input, true);
+        let staff = "-A VPN_POLICY -m set --match-set pol_3_s4 src -m set --match-set";
+        for set in ["pol_3_d4", "dom_3_d4"] {
+            let line = format!(
+                "{staff} {set} dst -p tcp -m multiport --dports 443 -m comment --comment \"pol 3\" -j ACCEPT\n"
+            );
+            assert!(lines.contains(&line), "{line}\n{lines}");
+        }
+        assert!(
+            lines.contains("-A VPN_POLICY -m set --match-set dom_4_d4 dst -m comment"),
+            "{lines}"
+        );
+        assert_eq!(
+            sets.names,
+            ["dom_3_d4", "dom_4_d4"].map(str::to_owned).into()
+        );
+        assert!(sets.contains("dom_3_d4") && sets.contains("pol_3_d4") && !sets.is_empty());
+        let script = ipset_script(&sets);
+        assert!(
+            script.starts_with(
+                "create dom_3_d4 hash:ip family inet maxelem 4294967295\n\
+                 create dom_4_d4 hash:ip family inet maxelem 4294967295\n\
+                 create pol_3_d4 hash:net family inet maxelem 4294967295\n"
+            ),
+            "{script}"
+        );
+        assert!(!script.contains("dom_3_d4-next"), "{script}");
+    }
+
+    #[test]
+    fn the_domains_of_the_rules_in_force_are_followed() {
+        let mut policy = with_domains();
+        let (_, sessions) = sample();
+        let servers: BTreeSet<IpAddr> = [ip("10.0.0.53")].into();
+        let of = |policy: &Policy, checked: bool| {
+            let input = Input {
+                policy,
+                sessions: &sessions,
+                checked,
+                time: &morning(),
+            };
+            followed(&input, servers.clone())
+        };
+        let all = of(&policy, true);
+        assert_eq!(all.servers, servers);
+        assert_eq!(all.ends.keys().collect::<Vec<_>>(), ["dom_3_d", "dom_4_d"]);
+        assert_eq!(all.ends["dom_3_d"].len(), 2);
+        assert!(all.dated.is_empty());
+        assert_eq!(all.exact(), ["files.example.com".to_owned()].into());
+        let unchecked = of(&policy, false);
+        assert_eq!(unchecked.ends.keys().collect::<Vec<_>>(), ["dom_4_d"]);
+        policy.rules[0] = ended(policy.rules[0].clone());
+        policy.rules[1].enabled = false;
+        let past = of(&policy, true);
+        assert!(past.ends.is_empty());
+        assert_eq!(past.dated.len(), 2);
+    }
+
+    #[test]
+    fn a_rule_to_a_domain_past_its_last_day_ends_the_connections_to_every_address_it_had() {
+        let (_, sessions) = sample();
+        let mut policy = with_domains();
+        policy.rules[0] = ended(policy.rules[0].clone());
+        let input = Input {
+            policy: &policy,
+            sessions: &sessions,
+            checked: true,
+            time: &morning(),
+        };
+        let mut known = Table::default();
+        for (name, address) in [
+            ("files.example.com", "203.0.113.5"),
+            ("other.example.com", "203.0.113.6"),
+        ] {
+            known.note(
+                &crate::domains::tests::domain(name),
+                ip(address),
+                crate::domains::tests::given(name, 10, 20),
+            );
+        }
+        let inside = vec![Network::parse("192.168.255.0/24").unwrap()];
+        let rules = EndedRules::of(&input, inside, Vec::new(), &known).unwrap();
+        for (to, port, over) in [
+            ("203.0.113.5", 443, Some(3)),
+            ("10.2.0.9", 443, Some(3)),
+            ("203.0.113.5", 80, None),
+            ("203.0.113.6", 443, None),
+        ] {
+            let connection = Connection {
+                from: ip("192.168.255.3"),
+                to: ip(to),
+                protocol: TCP,
+                port: Some(port),
+            };
+            assert_eq!(rules.over(&connection), over, "{to} {port}");
+        }
+    }
+
+    /// The rule that ends `connection` with `rules` as the policy's, beside
+    /// the objects and sessions of `sample`; none when no rule could end
+    /// any. The VPN is 192.168.255.0/24 and fd3e::/64, and the server has
+    /// 10.2.0.1 in the lab's network.
+    fn over(rules: Vec<Rule>, connection: &Connection) -> Option<Option<u64>> {
+        let (sample, sessions) = sample();
+        let policy = Policy { rules, ..sample };
+        let input = Input {
+            policy: &policy,
+            sessions: &sessions,
+            checked: true,
+            time: &morning(),
+        };
+        let inside = ["192.168.255.0/24", "fd3e::/64"].map(|text| Network::parse(text).unwrap());
+        EndedRules::of(
+            &input,
+            inside.to_vec(),
+            vec![ip("10.2.0.1")],
+            &Table::default(),
+        )
+        .map(|rules| rules.over(connection))
+    }
+
+    #[test]
+    fn a_connection_ends_when_only_rules_past_their_last_day_let_it_through() {
+        let allow = |id| {
+            rule(
+                id,
+                Action::Allow,
+                Address::Group("staff".to_owned()),
+                Address::Object("servers".to_owned()),
+            )
+        };
+        let deny = |id| rule(id, Action::Deny, Address::Clients, Address::Anywhere);
+        let at_night = |rule: Rule| Rule {
+            schedule: Some(Schedule {
+                days: Day::ALL.into_iter().collect(),
+                start: Minute::parse("22:00").unwrap(),
+                end: Minute::parse("06:00").unwrap(),
+            }),
+            ..rule
+        };
+        let off = |rule: Rule| Rule {
+            enabled: false,
+            ..rule
+        };
+        let connection = Connection {
+            from: ip("192.168.255.3"),
+            to: ip("10.0.0.5"),
+            protocol: TCP,
+            port: Some(443),
+        };
+        for (rules, expected) in [
+            (vec![allow(1)], None),
+            (vec![ended(deny(1))], None),
+            (vec![off(ended(allow(1)))], None),
+            (vec![ended(allow(1))], Some(Some(1))),
+            (vec![ended(at_night(allow(1)))], Some(Some(1))),
+            (vec![ended(allow(1)), ended(allow(2))], Some(Some(1))),
+            (vec![ended(allow(1)), allow(2)], Some(None)),
+            (vec![ended(allow(1)), at_night(allow(2))], Some(None)),
+            (vec![at_night(allow(1)), ended(allow(2))], Some(None)),
+            (vec![ended(allow(1)), off(allow(2))], Some(Some(1))),
+            (vec![ended(allow(1)), deny(2), allow(3)], Some(Some(1))),
+            (
+                vec![ended(allow(1)), at_night(deny(2)), allow(3)],
+                Some(None),
+            ),
+            (vec![ended(allow(1)), ended(deny(2)), allow(3)], Some(None)),
+            (vec![deny(1), ended(allow(2))], Some(None)),
+            (vec![at_night(deny(1)), ended(allow(2))], Some(Some(2))),
+        ] {
+            assert_eq!(over(rules.clone(), &connection), expected, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn a_rule_past_its_last_day_ends_only_the_connections_it_covers() {
+        let web = Rule {
+            service: Service::Named("web".to_owned()),
+            ..ended(rule(
+                4,
+                Action::Allow,
+                Address::Group("staff".to_owned()),
+                Address::Object("servers".to_owned()),
+            ))
+        };
+        let between = ended(rule(6, Action::Allow, Address::Clients, Address::Clients));
+        let rules = vec![web, between];
+        for (from, to, protocol, port, expected) in [
+            ("192.168.255.3", "10.0.0.5", TCP, Some(443), Some(4)),
+            ("192.168.255.3", "10.2.0.77", TCP, Some(8080), Some(4)),
+            ("192.168.255.3", "10.0.0.5", ICMP, None, Some(4)),
+            ("fd3e::3", "fd00:2::9", ICMPV6, None, Some(4)),
+            ("192.168.255.3", "10.0.0.5", TCP, Some(8081), None),
+            ("192.168.255.3", "10.0.0.5", UDP, Some(443), None),
+            ("192.168.255.3", "10.0.0.6", TCP, Some(443), None),
+            ("192.168.255.7", "10.0.0.5", TCP, Some(443), None),
+            ("192.168.255.3", "10.2.0.1", TCP, Some(443), None),
+            ("203.0.113.9", "10.0.0.5", TCP, Some(443), None),
+            ("192.168.255.7", "192.168.255.3", UDP, Some(5000), Some(6)),
+            ("192.168.255.7", "192.168.255.3", 47, None, Some(6)),
+            ("203.0.113.9", "192.168.255.3", TCP, Some(22), None),
+        ] {
+            let connection = Connection {
+                from: ip(from),
+                to: ip(to),
+                protocol,
+                port,
+            };
+            assert_eq!(
+                over(rules.clone(), &connection),
+                Some(expected),
+                "{connection:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_moment_has_its_day_and_minute_in_utc_and_the_server_s_offset() {
+        let zone = |text: &str| tz::TimeZone::from_posix_tz(text).unwrap();
+        for (now, day, minute) in [
+            (0, Day::Thursday, 0),
+            (4 * 86_400 + 9 * 3_600, Day::Monday, 540),
+            (1_796_688_842, Day::Tuesday, 14),
+        ] {
+            let moment = Moment {
+                day,
+                minute,
+                offset: 0,
+            };
+            assert_eq!(Moment::at(&zone("UTC0"), now), Ok(moment), "{now}");
+        }
+        let ahead = ServerTime::at(&zone("<+0530>-5:30"), 4 * 86_400 + 19 * 3_600).unwrap();
+        assert_eq!(ahead.today, "1970-01-06");
+        assert_eq!(ahead.moment.offset, 330);
+        assert_eq!(ahead.moment.local(), "Tuesday 00:30");
     }
 
     #[test]
@@ -886,7 +1532,7 @@ mod tests {
             policy: &policy,
             sessions: &sessions,
             checked: true,
-            utc_offset: 0,
+            time: &morning(),
         };
         let rules: Vec<String> = nft_commands(&input, &[], &[])
             .lines()
@@ -909,7 +1555,7 @@ mod tests {
             policy: &policy,
             sessions: &sessions,
             checked: true,
-            utc_offset: 0,
+            time: &morning(),
         };
         let (image, _) = iptables_rules(&input, true, "ACCEPT");
         let (host, _) = iptables_rules(&input, true, "RETURN");
@@ -926,7 +1572,7 @@ mod tests {
             policy: &policy,
             sessions: &sessions,
             checked: true,
-            utc_offset: 0,
+            time: &morning(),
         };
         let (lines, sets) = iptables_input(&input, true);
         let staff_to_servers = "-m set --match-set pol_4_s4 src -m set --match-set pol_4_d4 dst";
@@ -943,10 +1589,11 @@ mod tests {
                  -A VPN_POLICY -m comment --comment \"pol end\" -j DROP\n"
             )
         );
-        assert_eq!(sets["pol_4_s4"], ["192.168.255.3/32"]);
-        assert_eq!(sets["pol_4_d4"], ["10.0.0.5/32", "10.2.0.0/24"]);
-        assert_eq!(sets["pol_5_s4"], ["192.168.255.7/32"]);
-        assert_eq!(sets.len(), 4);
+        let networks = &sets.networks;
+        assert_eq!(elements(&networks["pol_4_s4"]), "192.168.255.3/32");
+        assert_eq!(elements(&networks["pol_4_d4"]), "10.0.0.5/32, 10.2.0.0/24");
+        assert_eq!(elements(&networks["pol_5_s4"]), "192.168.255.7/32");
+        assert_eq!((networks.len(), sets.names.len()), (4, 0));
         let (v6, v6_sets) = iptables_input(&input, false);
         assert!(
             v6.contains(
@@ -955,8 +1602,8 @@ mod tests {
             "{v6}"
         );
         assert!(!v6.contains("pol 5\""), "{v6}");
-        assert!(!v6_sets.contains_key("pol_5_s6"), "{v6_sets:?}");
-        let script = ipset_script(&v6_sets).unwrap();
+        assert!(!v6_sets.contains("pol_5_s6"), "{v6_sets:?}");
+        let script = ipset_script(&v6_sets);
         assert!(
             script.starts_with(
                 "create pol_4_d6 hash:net family inet6 maxelem 4294967295\n\

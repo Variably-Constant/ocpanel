@@ -1,0 +1,7 @@
+{{- /* A button or a tab of the panel by its name, with its icon: ui "Save". The names are in data/buttons.yaml. An icon's name as the second word is used instead: ui "Clear all" "ARCHIVE". */ -}}
+{{- $name := .Get 0 -}}
+{{- $buttons := hugo.Data.buttons -}}
+{{- $icon := or (.Get 1) (index (merge $buttons.always $buttons.tabs $buttons.marked) $name) -}}
+{{- if not $icon -}}{{- errorf "%s: data/buttons.yaml has no button or tab named %q" .Position $name -}}{{- end -}}
+{{- partial "named-button.html" (dict "name" $name "icon" $icon) -}}
+{{- /**/ -}}

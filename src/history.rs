@@ -8,17 +8,20 @@
 //! back.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::fs;
-use std::io::ErrorKind;
+use std::fmt;
+use std::fs::File;
+use std::io::{BufReader, ErrorKind};
+use std::marker::PhantomData;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::events::{EventLog, Logged};
 use crate::files;
 use crate::occtl::Session;
 
-/// The file in the data directory that carries the history from the
+/// The file in the data directory that keeps the history from the
 /// helper's stop to its next start.
 pub const SAVED_FILE: &str = "history.json";
 
@@ -47,6 +50,8 @@ pub struct History {
     /// Each session's counters (sent, received) at the previous sample.
     previous: HashMap<u64, (u64, u64)>,
     previous_time: Option<u64>,
+    /// How many samples have been added, kept or not.
+    taken: u64,
 }
 
 impl History {
@@ -61,6 +66,7 @@ impl History {
             samples: VecDeque::new(),
             previous: HashMap::new(),
             previous_time: None,
+            taken: 0,
         })
     }
 
@@ -69,14 +75,33 @@ impl History {
         self.interval
     }
 
+    /// How many samples the history keeps at most.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn samples(&self) -> Vec<Sample> {
         self.samples.iter().cloned().collect()
+    }
+
+    /// How many samples have been added, kept or not: the place of the
+    /// newest in the order they were added.
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// The newest `count` samples kept, oldest first.
+    pub fn newest(&self, count: usize) -> impl Iterator<Item = &Sample> {
+        self.samples
+            .iter()
+            .skip(self.samples.len().saturating_sub(count))
     }
 
     /// Fills the history with `samples` as if they had been taken, for the
     /// development server's charts.
     #[cfg(debug_assertions)]
     pub fn backfill(&mut self, samples: Vec<Sample>) {
+        self.taken += samples.len() as u64;
         self.samples.extend(samples);
         while self.samples.len() > self.capacity {
             self.samples.pop_front();
@@ -121,6 +146,7 @@ impl History {
             to_clients: elapsed.map(|seconds| sent_total / seconds),
             from_clients: elapsed.map(|seconds| received_total / seconds),
         });
+        self.taken += 1;
         while self.samples.len() > self.capacity {
             self.samples.pop_front();
         }
@@ -132,11 +158,12 @@ impl History {
     /// Takes in `samples` a stop saved, on a history nothing has been
     /// recorded in: those of the hours it keeps at `now`, and none later than
     /// `now`, in time order. The next sample sets a new baseline, since no
-    /// session's counters are carried over.
+    /// session's counters are kept.
     pub fn restore(&mut self, mut samples: Vec<Sample>, now: u64) {
         let oldest = now.saturating_sub(self.keep);
         samples.retain(|sample| (oldest..=now).contains(&sample.time));
         samples.sort_by_key(|sample| sample.time);
+        self.taken += samples.len() as u64;
         self.samples.extend(samples);
         while self.samples.len() > self.capacity {
             self.samples.pop_front();
@@ -153,16 +180,59 @@ struct Saving<'a> {
     cleared: &'a BTreeSet<u64>,
 }
 
-/// The history as `read_saved` reads it: each entry apart, so one that no
-/// longer parses is left out alone.
+/// The history as `read_saved` reads it.
 #[derive(Deserialize)]
 struct Saved {
     #[serde(default)]
-    samples: Vec<serde_json::Value>,
+    samples: Entries<Sample>,
     #[serde(default)]
-    events: Vec<serde_json::Value>,
+    events: Entries<Logged>,
     #[serde(default)]
-    cleared: Vec<serde_json::Value>,
+    cleared: Entries<u64>,
+}
+
+/// The entries of a saved list. Each is read apart from the others, so one
+/// that no longer parses is left out alone.
+struct Entries<T> {
+    read: Vec<T>,
+    /// Why each entry left out could not be read.
+    unreadable: Vec<String>,
+}
+
+impl<T> Default for Entries<T> {
+    fn default() -> Entries<T> {
+        Entries {
+            read: Vec::new(),
+            unreadable: Vec::new(),
+        }
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Entries<T> {
+    fn deserialize<D: Deserializer<'de>>(list: D) -> Result<Entries<T>, D::Error> {
+        list.deserialize_seq(EntriesReader(PhantomData))
+    }
+}
+
+struct EntriesReader<T>(PhantomData<T>);
+
+impl<'de, T: DeserializeOwned> Visitor<'de> for EntriesReader<T> {
+    type Value = Entries<T>;
+
+    fn expecting(&self, text: &mut fmt::Formatter<'_>) -> fmt::Result {
+        text.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Entries<T>, A::Error> {
+        let mut entries = Entries::default();
+        while let Some(value) = list.next_element::<serde_json::Value>()? {
+            match serde_json::from_value(value) {
+                Ok(entry) => entries.read.push(entry),
+                Err(error) => entries.unreadable.push(error.to_string()),
+            }
+        }
+        Ok(entries)
+    }
 }
 
 /// What a stop saved, as the next start reads it.
@@ -188,45 +258,37 @@ pub fn save(
         events: log.kept().collect(),
         cleared,
     };
-    let bytes = serde_json::to_vec(&saving)
-        .map_err(|error| format!("the history could not be encoded: {error}"))?;
-    files::write_private(path, &bytes)
+    files::stream_private_json(path, &saving)
 }
 
 /// Reads what `save` left at `path`, or nothing when there is no file. An
 /// entry that no longer parses is left out, with the reason.
 pub fn read_saved(path: &Path) -> Result<Restored, String> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Restored::default()),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    let saved: Saved =
-        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut restored = Restored::default();
-    for value in saved.samples {
-        match serde_json::from_value(value) {
-            Ok(sample) => restored.samples.push(sample),
-            Err(error) => restored.unreadable.push(format!("a sample: {error}")),
-        }
+    let saved: Saved = serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut unreadable = Vec::new();
+    for (what, reasons) in [
+        ("a sample", saved.samples.unreadable),
+        ("an event", saved.events.unreadable),
+        ("a cleared refusal", saved.cleared.unreadable),
+    ] {
+        unreadable.extend(
+            reasons
+                .into_iter()
+                .map(|reason| format!("{what}: {reason}")),
+        );
     }
-    for value in saved.events {
-        match serde_json::from_value(value) {
-            Ok(logged) => restored.events.push(logged),
-            Err(error) => restored.unreadable.push(format!("an event: {error}")),
-        }
-    }
-    for value in saved.cleared {
-        match serde_json::from_value(value) {
-            Ok(number) => {
-                restored.cleared.insert(number);
-            }
-            Err(error) => restored
-                .unreadable
-                .push(format!("a cleared refusal: {error}")),
-        }
-    }
-    Ok(restored)
+    Ok(Restored {
+        samples: saved.samples.read,
+        events: saved.events.read,
+        cleared: saved.cleared.read.into_iter().collect(),
+        unreadable,
+    })
 }
 
 #[cfg(test)]
@@ -322,7 +384,7 @@ mod tests {
         save(&path, &history, &log, &cleared).unwrap();
         let restored = read_saved(&path).unwrap();
         assert_eq!(restored.samples, history.samples());
-        assert_eq!(restored.events, log.after(None));
+        assert!(restored.events.iter().eq(log.kept()));
         assert_eq!((restored.cleared, restored.unreadable.len()), (cleared, 0));
     }
 
@@ -388,8 +450,8 @@ mod tests {
         let numbers: Vec<u64> = log.kept().map(|logged| logged.number).collect();
         assert_eq!(numbers, [7, 9]);
         log.add(refusal(0, now).event, None);
-        assert_eq!(log.after(Some(9)).len(), 1);
-        assert_eq!(log.after(Some(9))[0].number, 10);
+        let after: Vec<u64> = log.after(9).map(|logged| logged.number).collect();
+        assert_eq!(after, [10]);
     }
 
     #[test]

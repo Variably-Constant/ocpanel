@@ -52,6 +52,7 @@ impl Service {
             per_user,
             blocked,
             country_drops: self.country_drops()?,
+            attacks: self.attack_figures(now),
         }))
     }
 
@@ -62,11 +63,11 @@ impl Service {
         let (packets, bytes) = self.alerts.drops_since_start();
         match (self.read_drops)() {
             Counter::Read {
-                packets: held_packets,
-                bytes: held_bytes,
+                packets: counted_packets,
+                bytes: counted_bytes,
             } => Ok(Some((
-                packets.saturating_add(held_packets),
-                bytes.saturating_add(held_bytes),
+                packets.saturating_add(counted_packets),
+                bytes.saturating_add(counted_bytes),
             ))),
             Counter::Absent if packets == 0 && bytes == 0 => Ok(None),
             Counter::Absent => Ok(Some((packets, bytes))),
@@ -117,7 +118,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let outcome = if matches!(self.role_of(&session)?, Role::Owner) {
             self.metrics_tokens.add(name, &session.admin, now)
         } else {
             Err(METRICS_OWNERS.to_owned())
@@ -170,7 +171,7 @@ impl Service {
         if !matches!(session.scope, Scope::Full) {
             return Ok(Response::Denied);
         }
-        let outcome = if matches!(self.admin_of(&session)?.role, Role::Owner) {
+        let outcome = if matches!(self.role_of(&session)?, Role::Owner) {
             match self.metrics_tokens.remove(id)? {
                 Some(removed) => Ok(removed.name),
                 None => Err(format!("there is no metrics token numbered {id}")),

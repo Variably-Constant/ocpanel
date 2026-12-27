@@ -1,0 +1,31 @@
+{% extends "portal_shell.html" %}
+{% block head %}
+<script type="importmap">{{ import_map|safe }}</script>
+<script type="module" src="{{ script.url }}" integrity="{{ script.integrity }}"></script>
+{% endblock %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">{{ desktop_title }}</h1>{% if !place.is_empty() %}<p class="sub mono">{{ place }}</p>{% endif %}</div>
+{% if problem.is_none() %}<div class="act-row"><span class="pill pill-mute" id="vnc-state" role="status">Not connected</span><button class="btn btn-icon" type="button" id="vnc-keys" aria-label="Send Ctrl+Alt+Del" data-tip="Ctrl+Alt+Del" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEYBOARD }}"></path></svg></button><button class="btn btn-icon" type="button" id="vnc-full" aria-label="Full screen" data-tip="Full screen" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CORNERS_OUT }}"></path></svg></button><button class="btn btn-primary" type="button" id="vnc-connect" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUGS }}"></path></svg>Connect</button></div>{% endif %}</div>
+{% if let Some(problem) = problem %}
+<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ problem }}</span></div>
+{% else %}
+<div class="callout" id="vnc-note" role="status" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::INFO }}"></path></svg><span id="vnc-note-text"></span></div>
+<div class="callout callout-warn" id="vnc-problem" role="alert" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span><span id="vnc-problem-text"></span> <span class="cell-sub" id="vnc-problem-detail"></span></span></div>
+<section class="card desk-card" id="vnc-card" aria-label="Desktop" hidden><div class="desk" id="desktop" data-socket="/vnc/{{ name }}/socket" data-known-key="{{ known_key }}"></div></section>
+<dialog class="card modal" id="vnc-credentials-dialog" aria-labelledby="vnc-credentials-title">
+<form id="vnc-credentials-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="vnc-credentials-title">Sign in to {{ desktop_title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field" data-credential="username" hidden><label class="label" for="vnc-username">User name</label><input class="input" id="vnc-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+<div class="field" data-credential="password" hidden><label class="label" for="vnc-password">Password</label><input class="input" id="vnc-password" name="password" type="password" autocomplete="current-password"><p class="hint">The desktop's own password.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" id="vnc-credentials-cancel">Cancel</button><button class="btn btn-primary" type="submit">Sign in</button></div>
+</form></dialog>
+<dialog class="card modal" id="vnc-server-dialog" aria-labelledby="vnc-server-title">
+<form id="vnc-server-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="vnc-server-title">Server key of {{ desktop_title }}</h2></div>
+<div class="card-b stack"><dl class="kv"><dt>Status</dt><dd><span class="pill" id="vnc-server-state"></span></dd><dt>Type</dt><dd id="vnc-server-type"></dd><dt>Signature</dt><dd class="mono" id="vnc-server-fingerprint"></dd></dl><p class="hint" id="vnc-server-hint"></p></div>
+<div class="card-f"><button class="btn" type="button" id="vnc-server-decline">Decline</button><button class="btn btn-primary" type="submit">Accept</button></div>
+</form></dialog>
+{% endif %}
+{% endblock %}

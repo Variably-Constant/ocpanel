@@ -1,0 +1,2 @@
+{{- /* A command block with a copy button, hidden until site.js runs: (dict "id" "..." "code" "..."). */ -}}
+<div class="code"><pre id="{{ .id }}"><code>{{ .code }}</code></pre><button class="copy-btn" type="button" data-copy="{{ .id }}" hidden>{{ partial "icon.html" (dict "name" "copy") }}<span class="copy-label" aria-live="polite">Copy</span></button></div>

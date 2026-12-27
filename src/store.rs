@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::files;
+use crate::identities::LinkedIdentity;
+use crate::locks::{Lengths, Row};
 
 /// The version of admins.json this program reads and writes.
 const FORMAT_VERSION: u32 = 1;
@@ -15,14 +17,14 @@ const FORMAT_VERSION: u32 = 1;
 pub const MAX_NAME_LEN: usize = 64;
 
 /// What an admin may do in the panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// Everything, including settings, certificates, admins and the audit log.
     Owner,
-    /// VPN users, groups, sessions and bans.
+    /// VPN users, groups, sessions, bans, sites, firewall rules and apps.
     Operator,
-    /// Reads the dashboard, sessions, users and events.
+    /// Reads what an operator reads.
     Viewer,
 }
 
@@ -51,6 +53,10 @@ pub struct Admin {
     pub failed_logins: u32,
     /// Unix time until which sign-in is refused.
     pub locked_until: Option<u64>,
+    /// The account's lockouts in a row; left out of the file while there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Row::is_empty")]
+    pub lockouts: Row,
     /// Unix time the account was created.
     pub created: u64,
     /// Unix time of the last successful sign-in.
@@ -64,6 +70,15 @@ pub struct Admin {
     /// made at their first passkey and left out of the file until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_user: Option<String>,
+    /// The outside identities linked to the account, each signing in through
+    /// its provider; left out of the file while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<LinkedIdentity>,
+    /// The provider whose group mappings set the role at the last sign-in
+    /// through it; none while the role is an owner's choice, which setting
+    /// the role by hand makes it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_from: Option<String>,
 }
 
 /// A passkey an admin registered: the name they gave it, when it was added
@@ -83,6 +98,26 @@ impl Admin {
     /// passkey, or both.
     pub fn has_second_factor(&self) -> bool {
         self.totp_secret.is_some() || !self.passkeys.is_empty()
+    }
+
+    /// Counts a wrong password or code. The one that makes it `max` in a row
+    /// locks the account, and how many seconds it is locked for is returned.
+    pub fn mistaken(&mut self, max: u32, lengths: &Lengths, now: u64) -> Option<u64> {
+        self.failed_logins += 1;
+        if self.failed_logins < max {
+            return None;
+        }
+        self.failed_logins = 0;
+        let length = self.lockouts.next(lengths, now);
+        self.locked_until = Some(now + length);
+        Some(length)
+    }
+
+    /// Forgets the wrong passwords and the locks, as a sign-in does.
+    pub fn forgiven(&mut self) {
+        self.failed_logins = 0;
+        self.locked_until = None;
+        self.lockouts = Row::default();
     }
 }
 
@@ -200,15 +235,14 @@ impl Store {
 }
 
 /// The accounts in `bytes`, an admins.json, without what signing in
-/// changes: the wrong passwords counted, a lockout, the last authenticator
+/// changes: the wrong passwords counted, the lockouts, the last authenticator
 /// step, the last sign-in and when each passkey was last used. Two servers
 /// with the same view have the same admins, whatever sign-ins each saw.
 pub fn config_view(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut file: StoreFile =
         serde_json::from_slice(bytes).map_err(|error| format!("admins.json: {error}"))?;
     for admin in &mut file.admins {
-        admin.failed_logins = 0;
-        admin.locked_until = None;
+        admin.forgiven();
         admin.last_totp_step = None;
         admin.last_login = None;
         for passkey in &mut admin.passkeys {
@@ -258,11 +292,58 @@ mod tests {
             enrollment_open: true,
             failed_logins: 0,
             locked_until: None,
+            lockouts: Row::default(),
             created: 1,
             last_login: None,
             passkeys: Vec::new(),
             passkey_user: None,
+            identities: Vec::new(),
+            role_from: None,
         }
+    }
+
+    #[test]
+    fn each_lock_of_an_account_lasts_twice_as_long_until_a_sign_in() {
+        const LENGTHS: Lengths = Lengths {
+            first: 900,
+            longest: 86_400,
+            double: true,
+        };
+        let mut alex = admin("alex");
+        let mistakes = |alex: &mut Admin, now: u64| {
+            (0..5)
+                .map(|_mistake| alex.mistaken(5, &LENGTHS, now))
+                .collect::<Vec<Option<u64>>>()
+        };
+        assert_eq!(
+            mistakes(&mut alex, 1000),
+            [None, None, None, None, Some(900)]
+        );
+        assert_eq!((alex.failed_logins, alex.locked_until), (0, Some(1900)));
+        assert_eq!(mistakes(&mut alex, 2000)[4], Some(1800));
+        assert_eq!(alex.locked_until, Some(3800));
+        alex.forgiven();
+        assert_eq!(alex, admin("alex"));
+        assert_eq!(mistakes(&mut alex, 4000)[4], Some(900));
+    }
+
+    #[test]
+    fn a_row_of_lockouts_is_kept_and_an_empty_one_is_left_out() {
+        let dir = TestDir::new();
+        let path = dir.path().join("admins.json");
+        let mut store = Store::open(&path).unwrap();
+        store.add(admin("alex")).unwrap();
+        store.save().unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("lockouts"));
+        store.get_mut("alex").unwrap().lockouts = Row {
+            locks: 2,
+            ended: 3800,
+        };
+        store.save().unwrap();
+        let reloaded = Store::open(&path).unwrap();
+        assert_eq!(reloaded.get("alex").unwrap().lockouts.locks, 2);
+        let view = config_view(&fs::read(&path).unwrap()).unwrap();
+        assert!(!String::from_utf8(view).unwrap().contains("lockouts"));
     }
 
     #[test]

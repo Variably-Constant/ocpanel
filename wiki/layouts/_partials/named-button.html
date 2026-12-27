@@ -1,0 +1,6 @@
+{{- /* A button or a tab of the panel in running text, as its icon and its name in bold: (dict "name" <the name> "icon" <the icon's name in src/icons.rs>). The icon and the first word of the name stay on one line. */ -}}
+{{- $path := index (partialCached "panel-icons.html" "panel-icons") .icon -}}
+{{- if not $path -}}{{- errorf "data/buttons.yaml gives the button %q the icon %s, which src/icons.rs does not have" .name .icon -}}{{- end -}}
+{{- $words := split .name " " -}}
+<strong class="ui-name"><span class="ui-first"><svg class="ui-icon" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="{{ $path }}"></path></svg>{{ index $words 0 }}</span>{{ range after 1 $words }} {{ . }}{{ end }}</strong>
+{{- /**/ -}}

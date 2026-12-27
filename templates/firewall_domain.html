@@ -1,0 +1,28 @@
+{% extends "shell.html" %}
+{% block content %}
+<div class="page-h"><div><p class="crumb"><a href="/firewall?tab=addresses">Firewall</a></p><h1 class="h1 wrap-any">{{ domain }}</h1><p class="sub">Its addresses in the firewall</p></div></div>
+<section class="card" aria-labelledby="domain-addresses-title">
+<div class="card-h"><h2 class="card-t" id="domain-addresses-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TREE_STRUCTURE }}"></path></svg>Addresses</h2><span class="pill {% if rows.is_empty() %}pill-mute">None{% else %}pill-info">{{ total }}{% endif %}</span></div>
+{% if rows.is_empty() %}
+<p class="card-b empty">DNS has given no address for it yet.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Address</th><th scope="col">Name</th><th scope="col">Last given</th><th scope="col">Counts until</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td class="mono">{{ row.address }}</td>
+<td class="wrap mono" data-label="Name">{{ row.name }}</td>
+<td data-label="Last given"><time datetime="{{ row.at.iso }}" data-local-time="">{{ row.at.text }} UTC</time></td>
+<td data-label="Counts until"><time datetime="{{ row.until.iso }}" data-local-time="">{{ row.until.text }} UTC</time></td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+{% if previous.is_some() || next.is_some() %}<nav class="card-b pager" aria-label="Pages of addresses">{% if let Some(previous) = previous %}<a class="btn btn-sm btn-icon" href="{{ previous }}" aria-label="Previous addresses" data-tip="Previous"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a>{% endif %}{% if let Some(next) = next %}<a class="btn btn-sm btn-icon" href="{{ next }}" aria-label="Next addresses" data-tip="Next"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></a>{% endif %}</nav>{% endif %}
+<p class="card-b hint">An address counts for as long as DNS says, at least an hour and at most a day.</p>
+</section>
+{% endblock %}

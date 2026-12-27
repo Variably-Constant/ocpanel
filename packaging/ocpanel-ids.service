@@ -1,0 +1,33 @@
+# Suricata on a plain host, which checks the VPN's traffic while intrusion
+# detection is on in the panel. ocpanel runs the host's own Suricata with a
+# configuration, rules and an account of its own, and enables or disables this
+# service with that setting. Suricata's log is this service's log.
+[Unit]
+Description=Suricata on the VPN's traffic, run by ocpanel
+After=network-pre.target nftables.service iptables.service ip6tables.service netfilter-persistent.service firewalld.service ufw.service
+Before=ocserv.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/ocpanel/ocpanel.env
+# Exits with 1 while intrusion detection is off, and systemd then leaves the
+# service out.
+ExecCondition=/usr/bin/ocpanel host-ids --wanted
+ExecStartPre=-/usr/bin/ocpanel host-ids --prepare
+ExecStart=/usr/bin/ocpanel host-ids
+ExecStopPost=/usr/bin/ocpanel host-ids --stopped
+# It ends by itself when an update replaced Suricata's program.
+Restart=always
+RestartSec=2
+# While Suricata loads its rules, it takes no signal to end. Nothing is lost
+# when it is ended then.
+TimeoutStopSec=10
+# A memory dump of Suricata would contain VPN users' traffic, and Suricata
+# starts again only once the dump is written.
+LimitCORE=0
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

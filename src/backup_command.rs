@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use zeroize::Zeroizing;
 
 use crate::backup::{self, Choices, Limits, Places, Seal};
+use crate::settings_file::Environment;
 use crate::{clock, cluster, config, failover, server_settings, units};
 
 /// The variable the passphrase comes from.
@@ -20,67 +21,6 @@ const PASSPHRASE_VARIABLE: &str = "OCPANEL_PASSPHRASE";
 
 /// Who a restore from the command line was staged by.
 const COMMAND_LINE: &str = "root";
-
-/// The settings file the installer writes on a plain host.
-const HOST_ENV_FILE: &str = "/etc/ocpanel/ocpanel.env";
-
-/// The settings these commands run with: the environment's, and for each
-/// one it leaves unset, a plain host's env file's, which an admin's own
-/// shell has not loaded.
-struct Environment {
-    file: Vec<(String, String)>,
-}
-
-impl Environment {
-    fn load() -> Result<Environment, String> {
-        let text = match std::fs::read_to_string(HOST_ENV_FILE) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(format!("{HOST_ENV_FILE}: {error}; run this as root")),
-        };
-        Ok(Environment {
-            file: env_file_lines(&text),
-        })
-    }
-
-    fn get(&self, name: &str) -> Option<OsString> {
-        match std::env::var_os(name) {
-            Some(value) => Some(value),
-            None => self
-                .file
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| OsString::from(value)),
-        }
-    }
-
-    /// Whether this is a plain host, PANEL_HOST=true.
-    fn plain_host(&self) -> bool {
-        self.get("PANEL_HOST").is_some_and(|value| value == "true")
-    }
-}
-
-/// The NAME='value' lines of an env file the installer wrote, without its
-/// comments and blank lines.
-fn env_file_lines(text: &str) -> Vec<(String, String)> {
-    let mut lines = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((name, value)) = line.split_once('=') {
-            let value = match value
-                .strip_prefix('\'')
-                .and_then(|inner| inner.strip_suffix('\''))
-            {
-                Some(inner) => inner,
-                None => value,
-            };
-            lines.push((name.to_owned(), value.to_owned()));
-        }
-    }
-    lines
-}
 
 pub fn backup(args: &[OsString]) -> ExitCode {
     report("backup", make(args))
@@ -334,7 +274,7 @@ fn stage(args: &[OsString]) -> Result<(), String> {
         places.config_dir.display(),
         match plan.host.is_empty() {
             true => "",
-            false => " and ocserv's files it carries",
+            false => " and ocserv's files it includes",
         }
     );
     Ok(())
@@ -358,7 +298,7 @@ fn only_on_a_primary(places: &Places, env: &Environment) -> Result<(), String> {
     let Some(chosen) = settings.failover else {
         return Ok(());
     };
-    match crate::status_answer(chosen.status_port)?.as_str() {
+    match crate::status_reply(chosen.status_port)?.as_str() {
         "primary" => Ok(()),
         role => Err(format!(
             "this server is the cluster's {role}; restore on its primary, whose shared files the \
@@ -417,38 +357,27 @@ fn after_ocserv_config(places: &Places, env: &Environment) -> Result<String, Str
         }
         done.push_str(&format!("ocserv.conf runs {hook} again; "));
     }
-    let reloaded = match std::process::Command::new("occtl").arg("reload").output() {
-        Ok(ran) if ran.status.success() => "ocserv reloaded it".to_owned(),
-        Ok(ran) => format!(
-            "ocserv did not reload ({}); reload or restart it",
-            String::from_utf8_lossy(&ran.stderr).trim()
-        ),
-        Err(error) => format!("occtl could not run ({error}); reload or restart ocserv"),
-    };
-    done.push_str(&reloaded);
+    done.push_str(&reload_ocserv());
     Ok(done)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_env_file_gives_each_name_its_value_without_the_quotes() {
-        let lines = env_file_lines(
-            "# ocpanel's settings on this host, written by install.sh.\n\n\
-             PANEL_HOST='true'\nCONFIG_DIR='/var/lib/ocpanel'\n  # indented\nBARE=value\n\
-             EMPTY=''\nnot a setting\n",
-        );
-        let expected: Vec<(String, String)> = [
-            ("PANEL_HOST", "true"),
-            ("CONFIG_DIR", "/var/lib/ocpanel"),
-            ("BARE", "value"),
-            ("EMPTY", ""),
-        ]
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect();
-        assert_eq!(lines, expected);
+/// Has ocserv read its restored configuration when it runs; says what
+/// happened. While a host starts, this runs before ocserv does.
+#[cfg(unix)]
+fn reload_ocserv() -> String {
+    use crate::occtl::{Control, Occtl, Status};
+    match Occtl.status() {
+        Ok(Status::Offline) => "ocserv reads it when it starts".to_owned(),
+        Ok(Status::Online { .. }) => match Occtl.reload() {
+            Ok(()) => "ocserv reloaded it".to_owned(),
+            Err(error) => format!("ocserv did not reload ({error}); reload or restart it"),
+        },
+        Err(error) => format!("occtl could not run ({error}); reload or restart ocserv"),
     }
+}
+
+/// ocserv runs on Unix alone.
+#[cfg(not(unix))]
+fn reload_ocserv() -> String {
+    "ocserv does not run here".to_owned()
 }

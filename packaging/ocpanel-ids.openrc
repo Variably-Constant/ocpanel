@@ -1,0 +1,45 @@
+#!/sbin/openrc-run
+# Suricata on a plain host, which checks the VPN's traffic while intrusion
+# detection is on in the panel. ocpanel runs the host's own Suricata with a
+# configuration, rules and an account of its own, and adds this service to the
+# default runlevel or removes it with that setting. Suricata's log goes to
+# syslog under the tag ocpanel-ids.
+
+description="Suricata on the VPN's traffic, run by ocpanel"
+command="/usr/bin/ocpanel"
+command_args="host-ids"
+supervisor="supervise-daemon"
+# It ends by itself when an update replaced Suricata's program.
+respawn_delay=2
+respawn_max=0
+# A memory dump of Suricata would contain VPN users' traffic, and Suricata
+# starts again only once the dump is written.
+rc_ulimit="-c 0"
+output_logger="logger -t ocpanel-ids -p daemon.info"
+error_logger="logger -t ocpanel-ids -p daemon.err"
+
+depend() {
+	use net logger
+	after firewall nftables iptables ip6tables
+	before ocserv
+}
+
+read_env() {
+	set -a
+	. /etc/ocpanel/ocpanel.env
+	set +a
+}
+
+start_pre() {
+	read_env
+	if ! "$command" host-ids --wanted; then
+		eerror "Intrusion detection is off; turn it on on the panel's Settings page"
+		return 1
+	fi
+	"$command" host-ids --prepare || true
+}
+
+stop_post() {
+	read_env
+	"$command" host-ids --stopped
+}

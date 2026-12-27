@@ -1,0 +1,49 @@
+{{- /* The diagram of a failover cluster, with the names and addresses of the
+page's examples. Its colors are in custom.css and follow the reader's theme. */ -}}
+<div class="diagram">
+  <svg viewBox="0 0 720 266" role="img" aria-labelledby="failover-title failover-text" xmlns="http://www.w3.org/2000/svg">
+    <title id="failover-title">The parts of a failover cluster</title>
+    <desc id="failover-text">The VPN clients of your users connect to the floating address 192.168.1.10. The address belongs to vpn1, the primary, and moves to vpn2, the replica, if vpn1 fails. vpn1 sends its users, settings and VPN sessions to vpn2 all the time. The witness is connected to both servers and checks whether vpn1 still works.</desc>
+    <defs>
+      <marker id="failover-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path class="arrow" d="M0 0 8 4 0 8z"/>
+      </marker>
+    </defs>
+
+    <rect class="item" x="1" y="101" width="128" height="62" rx="8"/>
+    <text class="name" x="65" y="128">Your users</text>
+    <text class="note" x="65" y="148">VPN clients</text>
+
+    <rect class="part" x="186" y="101" width="146" height="62" rx="8"/>
+    <text class="name" x="259" y="128">Floating address</text>
+    <text class="note" x="259" y="148">192.168.1.10</text>
+
+    <rect class="part" x="400" y="14" width="172" height="66" rx="8"/>
+    <text class="name" x="486" y="43">vpn1, the primary</text>
+    <text class="note" x="486" y="63">192.168.1.11</text>
+
+    <rect class="part" x="400" y="184" width="172" height="66" rx="8"/>
+    <text class="name" x="486" y="213">vpn2, the replica</text>
+    <text class="note" x="486" y="233">192.168.1.12</text>
+
+    <rect class="item" x="622" y="101" width="97" height="62" rx="8"/>
+    <text class="name" x="670" y="128">witness</text>
+    <text class="note" x="670" y="148">192.168.1.13</text>
+
+    <g class="ways" marker-end="url(#failover-arrow)">
+      <path d="M129 132H184"/>
+      <path d="M332 116 398 57"/>
+      <path class="dashed" d="M332 148 398 207"/>
+      <path d="M436 80V182"/>
+    </g>
+    <g class="ways">
+      <path class="dashed" d="M622 116 572 60"/>
+      <path class="dashed" d="M622 148 572 204"/>
+    </g>
+    <text class="note" x="326" y="196">if vpn1 fails</text>
+    <text class="note beside" x="446" y="128">users, settings</text>
+    <text class="note beside" x="446" y="144">and VPN sessions</text>
+    <text class="note" x="664" y="184">checks whether</text>
+    <text class="note" x="664" y="200">vpn1 still works</text>
+  </svg>
+</div>

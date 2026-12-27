@@ -1,0 +1,18 @@
+{{- /* The 1200 by 630 link-preview card, rendered to static/og.png in Edge from a draft build; production builds leave it out. */ -}}
+{{- $logo := resources.Get "panel/logo.svg" | fingerprint "sha256" -}}
+<!doctype html>
+<html lang="en">
+<head>
+{{ partial "head.html" . }}
+</head>
+<body class="og-body">
+<div class="og-card">
+<div class="og-copy">
+<div class="og-brand"><img src="{{ $logo.RelPermalink }}" width="64" height="64" alt=""><span>ocpanel</span></div>
+<p class="og-title">{{ strings.TrimSuffix "." site.Params.description }}</p>
+<p class="og-url">ocpanel.app</p>
+</div>
+<div class="og-shot shot">{{ partial "screenshot.html" (dict "name" "dashboard" "alt" "ocpanel's dashboard" "eager" true "sizes" "1100px") }}</div>
+</div>
+</body>
+</html>

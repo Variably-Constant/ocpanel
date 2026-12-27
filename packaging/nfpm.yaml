@@ -1,10 +1,15 @@
 # nfpm's recipe for ocpanel's .deb, .rpm and .apk, which build-packages.sh
 # runs from the repository's root once a packager and an architecture. They
 # install the static binary as /usr/bin/ocpanel, the session hook and the
-# installer in /usr/libexec/ocpanel, and the systemd unit or, in the .apk,
-# the OpenRC service; `ocpanel setup` does the rest. The environment names
-# the version, nfpm's architecture and the signing keys, and
-# build-packages.sh writes the binary's path in place of ${BINARY}.
+# installer in /usr/libexec/ocpanel, and the systemd units or, in the .apk,
+# the OpenRC services; `ocpanel setup` does the rest. The firewall's rules
+# need nftables. On a kernel without it, setup takes iptables and ipset, which
+# the admin installs. Suricata is only
+# suggested, since a host needs it for the intrusion detection alone, which is
+# off until an owner turns it on; setpriv, which starts it as its own account,
+# is in util-linux, which every Debian has. The environment names the version,
+# nfpm's architecture and the signing keys, and build-packages.sh writes the
+# binary's path in place of ${BINARY}.
 name: ocpanel
 arch: ${NFPM_ARCH}
 platform: linux
@@ -12,8 +17,8 @@ version: ${VERSION}
 release: 1
 section: net
 priority: optional
-maintainer: Variably Constant <https://github.com/Variably-Constant/ocpanel>
-description: The web admin panel and user portal for an OpenConnect VPN server
+maintainer: Variably Constant <admin@variablyconstant.com>
+description: A web admin panel and user portal for an OpenConnect VPN server
 vendor: Variably Constant
 homepage: https://github.com/Variably-Constant/ocpanel
 license: GPL-3.0-only
@@ -22,17 +27,24 @@ overrides:
   deb:
     depends:
       - ocserv
-      - nftables | iptables
+      - nftables
       - gnutls-bin
+    suggests:
+      - suricata
   rpm:
     depends:
       - ocserv
-      - (nftables or iptables)
+      - nftables
       - gnutls-utils
+      - util-linux
+    suggests:
+      - suricata
   apk:
     depends:
       - ocserv
+      - nftables
       - gnutls-utils
+      - setpriv
 
 contents:
   - src: ${BINARY}
@@ -47,6 +59,8 @@ contents:
     dst: /usr/libexec/ocpanel/install.sh
     file_info:
       mode: 0755
+  - src: packaging/licenses/*.txt
+    dst: /usr/share/licenses/ocpanel/
   - src: packaging/ocpanel.service
     dst: /usr/lib/systemd/system/ocpanel.service
     packager: deb
@@ -59,6 +73,36 @@ contents:
       mode: 0644
   - src: packaging/ocpanel.openrc
     dst: /etc/init.d/ocpanel
+    packager: apk
+    file_info:
+      mode: 0755
+  - src: packaging/ocpanel-failover.service
+    dst: /usr/lib/systemd/system/ocpanel-failover.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-failover.service
+    dst: /usr/lib/systemd/system/ocpanel-failover.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-failover.openrc
+    dst: /etc/init.d/ocpanel-failover
+    packager: apk
+    file_info:
+      mode: 0755
+  - src: packaging/ocpanel-ids.service
+    dst: /usr/lib/systemd/system/ocpanel-ids.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-ids.service
+    dst: /usr/lib/systemd/system/ocpanel-ids.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel-ids.openrc
+    dst: /etc/init.d/ocpanel-ids
     packager: apk
     file_info:
       mode: 0755
@@ -75,7 +119,7 @@ apk:
   # /etc/apk/keys and abuild's packages name.
   signature:
     key_file: ${APK_SIGNING_KEY_FILE}
-    key_name: packages.variablyconstant.com
+    key_name: packages.ocpanel.app
 
 rpm:
   signature:

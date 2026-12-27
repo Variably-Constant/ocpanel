@@ -102,7 +102,7 @@ pub fn uri(secret_base32: &str, account: &str, issuer: &str) -> String {
 }
 
 /// Percent-encodes everything but unreserved URI characters.
-fn percent_encode(text: &str) -> String {
+pub fn percent_encode(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

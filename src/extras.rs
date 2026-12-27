@@ -36,7 +36,7 @@ pub enum Kind {
     Ports,
     /// Networks behind the user, in CIDR form, one per line, for
     /// site-to-site: none may overlap the VPN's pools, a group's pool, the
-    /// container's own networks or another user's or group's.
+    /// server's own networks or another user's or group's.
     Published,
 }
 
@@ -161,7 +161,7 @@ pub const EXTRAS: &[Extra] = &[
     extra(
         "restrict-user-to-ports",
         Kind::Ports,
-        "Ports the user may reach",
+        "Ports the user may connect to",
         Section::Addresses,
     ),
     extra(
@@ -203,10 +203,10 @@ pub struct Context<'a> {
     pub pool6: Option<&'a Network>,
     /// The other groups' pools.
     pub group_pools: &'a [(String, Network)],
-    /// The networks other users and groups publish, each with who does, as
-    /// "user alex" or "group lab".
+    /// The networks behind other users, groups and IPsec tunnels, each with
+    /// whose it is, as "which user alex publishes".
     pub published: &'a [(String, Network)],
-    /// The networks the container's own interfaces reach.
+    /// The networks the container's own interfaces connect to.
     pub local: &'a [Network],
 }
 
@@ -353,7 +353,10 @@ pub fn check(
             }
             Kind::Pool => vec![check_pool(text, context)?],
             Kind::Ports => vec![check_ports(text)?],
-            Kind::Published => check_published(&lines, context)?,
+            Kind::Published => published_networks(&lines, context)?
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         };
         values.insert(option.clone(), checked);
     }
@@ -424,22 +427,31 @@ fn check_pool(text: &str, context: &Context<'_>) -> Result<String, String> {
             "the address pool {network} overlaps the pool of group {group}"
         ));
     }
+    if let Some((whose, other)) = context
+        .published
+        .iter()
+        .find(|(_, other)| overlap(&network, other))
+    {
+        return Err(format!(
+            "the address pool {network} overlaps {other}, {whose}"
+        ));
+    }
     Ok(network.to_string())
 }
 
 /// Whether two networks share an address.
-fn overlap(one: &Network, other: &Network) -> bool {
+pub fn overlap(one: &Network, other: &Network) -> bool {
     let (first, last) = one.edges();
     let (other_first, _) = other.edges();
     other.contains(first) || other.contains(last) || one.contains(other_first)
 }
 
-/// Networks published behind a user, in CIDR form. ocserv routes each one to
-/// the publishing session's tunnel and refuses a session whose route is
-/// already there, a network inside another one would take that part of its
-/// traffic, and a network over the VPN's pools or the container's own would
-/// take theirs, so each overlap is refused.
-fn check_published(lines: &[&str], context: &Context<'_>) -> Result<Vec<String>, String> {
+/// The networks behind a user or an IPsec tunnel, from one a line in CIDR
+/// form. The server routes each to one tunnel: a second route to it is
+/// refused, a network inside another one would take that part of its traffic,
+/// and a network over the VPN's pools or the server's own would take theirs,
+/// so each overlap is an error.
+pub fn published_networks(lines: &[&str], context: &Context<'_>) -> Result<Vec<Network>, String> {
     let mut networks: Vec<Network> = Vec::new();
     for line in lines {
         if !line.contains('/') {
@@ -466,24 +478,22 @@ fn check_published(lines: &[&str], context: &Context<'_>) -> Result<Vec<String>,
         }
         if let Some(local) = context.local.iter().find(|local| overlap(&network, local)) {
             return Err(format!(
-                "the network {network} overlaps the container's own network {local}"
+                "the network {network} overlaps {local}, the server's own network"
             ));
         }
-        if let Some((owner, other)) = context
+        if let Some((whose, other)) = context
             .published
             .iter()
             .find(|(_, other)| overlap(&network, other))
         {
-            return Err(format!(
-                "the network {network} overlaps {other}, which {owner} publishes"
-            ));
+            return Err(format!("the network {network} overlaps {other}, {whose}"));
         }
         if let Some(twice) = networks.iter().find(|other| overlap(&network, other)) {
             return Err(format!("the networks {network} and {twice} overlap"));
         }
         networks.push(network);
     }
-    Ok(networks.iter().map(ToString::to_string).collect())
+    Ok(networks)
 }
 
 /// ocserv-fw port rules, normalized with one space after each comma.
@@ -569,7 +579,7 @@ mod tests {
         let pool6 = Network::parse("fd3e:7a0c:5b19::/48").unwrap();
         let groups = [("staff".to_owned(), Network::parse("10.30.0.0/24").unwrap())];
         let published = [(
-            "user branch".to_owned(),
+            "which user branch publishes".to_owned(),
             Network::parse("10.50.0.0/16").unwrap(),
         )];
         let local = [Network::parse("172.17.0.0/16").unwrap()];
@@ -589,13 +599,23 @@ mod tests {
             ("10.10.0.0", "needs a prefix"),
             ("192.168.0.0/16", "VPN's own pool"),
             ("10.30.0.128/25", "pool of group staff"),
-            ("172.17.5.0/24", "container's own network"),
+            ("172.17.5.0/24", "the server's own network"),
             ("10.50.1.0/24", "which user branch publishes"),
             ("10.60.0.0/24\n10.60.0.0/16", "overlap"),
         ] {
             let error = publish(text).unwrap_err();
             assert!(error.contains(fault), "{text}: {error}");
         }
+        let pool_over = |text: &str| {
+            let pool = form(&[("ipv4-network", text)]);
+            check(&pool, Owner::Group, &context)
+        };
+        assert!(pool_over("10.51.0.0/24").is_ok());
+        let error = pool_over("10.50.9.0/24").unwrap_err();
+        assert!(
+            error.ends_with("overlaps 10.50.0.0/16, which user branch publishes"),
+            "{error}"
+        );
     }
 
     #[test]

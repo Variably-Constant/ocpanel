@@ -7,6 +7,7 @@
 //! named user's. Owners and operators remove a user's passkeys from the
 //! user's settings page.
 
+use super::app_checks::Proof;
 use super::*;
 
 /// What the audit log calls a VPN user adding a portal passkey.
@@ -32,7 +33,7 @@ pub(super) struct PortalChallenge {
     state: PasskeyAuthentication,
     /// How many passkeys the state contains: none for a name without any or
     /// no such user, which no response passes.
-    held: usize,
+    passkey_count: usize,
     created: u64,
 }
 
@@ -52,6 +53,19 @@ impl Service {
             .parse::<IpAddr>()
             .map_err(|error| format!("'{from}' is not an IP address: {error}"))?
             .to_canonical();
+        if self.identity_providers.portal_password_refused() {
+            self.audit.record(
+                now,
+                name,
+                &address.to_string(),
+                "portal.login",
+                Outcome::Denied,
+                "the portal takes sign-ins only through an identity provider",
+            )?;
+            return Ok(PortalResponse::Invalid {
+                message: PROVIDER_ONLY.to_owned(),
+            });
+        }
         let blocked = match self.portal_limiter.blocked(address, now) {
             Some(retry_after) => Some(retry_after),
             None => self.portal_lockout.locked(name, now),
@@ -104,7 +118,7 @@ impl Service {
                 name: name.to_owned(),
                 from: address,
                 state,
-                held: passkeys.len(),
+                passkey_count: passkeys.len(),
                 created: now,
             },
         );
@@ -135,19 +149,19 @@ impl Service {
             name,
             from: address,
             state,
-            held,
+            passkey_count,
             created,
         } = challenge;
-        let from = address.to_string();
         if let Some(retry_after) = self.portal_lockout.locked(&name, now) {
             return Ok(PortalResponse::Locked { retry_after });
         }
+        let spot = self.spot(AccountKind::Vpn, &name, address, None, now);
         let user = self
             .users
             .list()?
             .into_iter()
             .find(|user| user.name == name);
-        let refusal = match (&user, held) {
+        let refusal = match (&user, passkey_count) {
             (None, _) => Some("no VPN user of that name".to_owned()),
             (Some(_), 0) => Some("the user has no passkey".to_owned()),
             (Some(user), _) if user.locked => Some("the VPN user is locked".to_owned()),
@@ -157,10 +171,34 @@ impl Service {
             (Some(_), _) => None,
         };
         if let Some(reason) = refusal {
-            return self.portal_refused(&name, &from, address, &reason, now);
+            return self.portal_refused(&name, spot, user.is_some(), &reason, now);
         }
+        match self.portal_passkey_used(&name, credential, &state, now)? {
+            Ok(used) => self.portal_session(
+                &name,
+                address,
+                PortalScope::Full,
+                true,
+                &format!("passkey '{used}'"),
+                now,
+            ),
+            Err(reason) => self.portal_refused(&name, spot, true, &reason, now),
+        }
+    }
+
+    /// Checks `credential`, the browser's response as JSON to the prompt that
+    /// `state` was kept for, against `name`'s portal passkeys, and records the
+    /// use of the one it came from: that passkey's name, or else why the
+    /// response is refused, for the audit log.
+    pub(super) fn portal_passkey_used(
+        &mut self,
+        name: &str,
+        credential: &str,
+        state: &PasskeyAuthentication,
+        now: u64,
+    ) -> Result<Result<String, String>, String> {
         let checked = match &self.portal_passkeys {
-            Ok(party) => party.finish_sign_in(credential, &state),
+            Ok(party) => party.finish_sign_in(credential, state),
             Err(unavailable) => Err(passkey::Refused(format!(
                 "passkeys cannot be used here: {}",
                 unavailable.portal_reason()
@@ -168,18 +206,10 @@ impl Service {
         };
         let result = match checked {
             Ok(result) => result,
-            Err(passkey::Refused(reason)) => {
-                return self.portal_refused(
-                    &name,
-                    &from,
-                    address,
-                    &format!("passkey refused: {reason}"),
-                    now,
-                );
-            }
+            Err(passkey::Refused(reason)) => return Ok(Err(format!("passkey refused: {reason}"))),
         };
         let mut used = None;
-        for stored in self.profiles.passkeys(&name) {
+        for stored in self.profiles.passkeys(name) {
             let mut credential = passkey::credential_of(stored)?;
             if credential.update_credential(&result).is_some() {
                 used = Some((stored.name.clone(), passkey::stored_form(&credential)?));
@@ -187,36 +217,26 @@ impl Service {
             }
         }
         let Some((used, credential)) = used else {
-            return self.portal_refused(
-                &name,
-                &from,
-                address,
-                "the passkey was removed while the sign-in waited for it",
-                now,
-            );
+            return Ok(Err(
+                "the passkey was removed while its prompt waited".to_owned()
+            ));
         };
-        self.profiles.used_passkey(&name, &used, &credential, now)?;
+        self.profiles.used_passkey(name, &used, &credential, now)?;
         self.forward(Forwarded::PortalPasskey {
-            user: name.clone(),
+            user: name.to_owned(),
             at: now,
             passkey: PasskeyUse {
                 name: used.clone(),
                 credential,
             },
         })?;
-        self.portal_session(
-            &name,
-            address,
-            PortalScope::Full,
-            &format!("passkey '{used}'"),
-            now,
-        )
+        Ok(Ok(used))
     }
 
     /// Starts adding a passkey named `name` for the session's user: the
-    /// options for the browser's prompt, which asks for a discoverable
-    /// passkey. It needs the full portal and a recent sign-in, as changing
-    /// the password does.
+    /// options for the browser's prompt, which request a discoverable
+    /// passkey. It needs the full portal and what [`Service::proof_needed`]
+    /// returns.
     pub(super) fn portal_passkey_add_begin(
         &mut self,
         token: &str,
@@ -231,7 +251,8 @@ impl Service {
             return Ok(PortalResponse::Denied);
         }
         let name = name.trim();
-        if let Some(message) = self.portal_passkey_refusal(&session, name, now) {
+        let missing = self.proof_needed(&session, now)?;
+        if let Some(message) = self.portal_passkey_refusal(&session, name, missing) {
             return Ok(PortalResponse::Invalid { message });
         }
         let handle = match self.profiles.passkey_user(&session.user) {
@@ -276,13 +297,14 @@ impl Service {
     }
 
     /// Why the session's user may not start adding a passkey named `name`,
-    /// if they may not: passkeys must work at the portal's address, the
-    /// sign-in must be recent, and the name must fit beside their others.
+    /// if they may not: passkeys must work at the portal's address, no proof
+    /// of who they are may be `missing`, and the name must fit beside their
+    /// others.
     fn portal_passkey_refusal(
         &self,
         session: &PortalSession,
         name: &str,
-        now: u64,
+        missing: Option<Proof>,
     ) -> Option<String> {
         if let Err(unavailable) = &self.portal_passkeys {
             return Some(format!(
@@ -290,10 +312,10 @@ impl Service {
                 unavailable.portal_reason()
             ));
         }
-        if now >= session.authenticated + self.policy.reauth {
-            return Some("sign in again before you add a passkey".to_owned());
+        match missing {
+            Some(proof) => Some(proof.before("add a passkey")),
+            None => passkey_room(self.profiles.passkeys(&session.user), name),
         }
-        passkey_room(self.profiles.passkeys(&session.user), name)
     }
 
     /// Adds the passkey the browser registered, from its response as JSON, to
@@ -381,7 +403,8 @@ impl Service {
     }
 
     /// Removes the session's user's passkey named `name` and ends their
-    /// other portal sessions; it needs the full portal and a recent sign-in.
+    /// other portal sessions; it needs the full portal and what
+    /// [`Service::proof_needed`] returns.
     pub(super) fn portal_passkey_remove(
         &mut self,
         token: &str,
@@ -395,9 +418,9 @@ impl Service {
         if !matches!(session.scope, PortalScope::Full) {
             return Ok(PortalResponse::Denied);
         }
-        if now >= session.authenticated + self.policy.reauth {
+        if let Some(proof) = self.proof_needed(&session, now)? {
             return Ok(PortalResponse::Invalid {
-                message: "sign in again before you remove a passkey".to_owned(),
+                message: proof.before("remove a passkey"),
             });
         }
         if !self.profiles.remove_passkey(&session.user, name)? {

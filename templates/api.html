@@ -1,0 +1,60 @@
+{% extends "shell.html" %}
+{% block head %}
+<link rel="stylesheet" href="{{ explorer_css.url }}" integrity="{{ explorer_css.integrity }}">
+<script src="{{ explorer.url }}" integrity="{{ explorer.integrity }}" defer></script>
+<script src="{{ script.url }}" integrity="{{ script.integrity }}" defer></script>
+{% endblock %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">API</h1><p class="sub">Requests to <span class="mono">/api/v1</span> with a token in an <span class="mono">Authorization: Bearer</span> header. Your own tokens are on your <a href="/account">account</a> page.</p></div><a class="btn btn-icon" href="/api/v1/openapi.json" aria-label="OpenAPI description" data-tip="OpenAPI description"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FILE_TEXT }}"></path></svg></a></div>
+{% if let Some(notice) = notice %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endif %}
+{% if let Some(made) = made_token %}<section class="card" aria-labelledby="made-token-title">
+<div class="card-h"><h2 class="card-t" id="made-token-title">Service token {{ made.name }}</h2><span class="pill pill-warn">Shown only now</span></div>
+<div class="card-b stack"><p class="empty">Copy it now. The panel cannot show it again.</p>
+<div class="copy-row"><pre class="code" id="made-token">{{ made.token }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="made-token" aria-label="Copy the token" data-tip="Copy the token" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></div></div>
+</section>{% endif %}
+{% if let Some(tokens) = service %}<section class="card" aria-labelledby="service-tokens-title">
+<div class="card-h"><h2 class="card-t" id="service-tokens-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEY }}"></path></svg>Service tokens</h2><span class="cell-sub">For integrations, each with a role of its own</span></div>
+{% if tokens.is_empty() %}<p class="card-b empty">No service tokens yet.</p>
+{% else %}<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Token</th><th scope="col">Role</th><th scope="col">Made by</th><th scope="col">Last day</th><th scope="col">Last used</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for token in tokens %}<tr>
+<td>{{ token.name }}</td>
+<td data-label="Role">{% if let Some(role) = token.role %}{{ role }}{% endif %}</td>
+<td data-label="Made by"><div>{{ token.by }}</div><div class="cell-sub"><time datetime="{{ token.created.iso }}" data-local-time="date">{{ token.created.text }} UTC</time></div></td>
+<td data-label="Last day">{% if let Some(day) = token.last_day %}{{ day }}{% else %}<span class="cell-sub">None</span>{% endif %}</td>
+<td data-label="Last used">{% if let Some(used) = token.last_used %}<time datetime="{{ used.iso }}" data-local-time="">{{ used.text }} UTC</time>{% else %}<span class="cell-sub">Not since the panel started</span>{% endif %}</td>
+{% if shell.accepts_changes() %}<td class="actions"><button class="btn btn-sm btn-icon" type="button" commandfor="remove-token-{{ token.id }}-dialog" command="show-modal" aria-label="Remove {{ token.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="remove-token-{{ token.id }}-dialog" aria-labelledby="remove-token-{{ token.id }}-title">
+<form method="post" action="/api/tokens/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ token.id }}">
+<div class="card-h"><h2 class="card-t" id="remove-token-{{ token.id }}-title">Remove {{ token.name }}?</h2></div>
+<p class="card-b empty">Requests with it are refused from now on.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-token-{{ token.id }}-dialog" command="close">Keep it</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog></td>{% endif %}
+</tr>{% endfor %}
+</tbody>
+</table>
+</div>{% endif %}
+{% if shell.accepts_changes() %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="make-service-token-dialog" command="show-modal" aria-label="Make a service token" data-tip="Make a service token"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>
+<dialog class="card modal" id="make-service-token-dialog" aria-labelledby="make-service-token-title">
+<form method="post" action="/api/tokens"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="make-service-token-title">Make a service token</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="service-token-name">Name</label><input class="input" id="service-token-name" name="name" required autocomplete="off" spellcheck="false"><p class="hint">What uses it. The token is shown once.</p></div>
+<div class="field"><label class="label" for="service-token-role">Role</label><select class="input" id="service-token-role" name="role"><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="owner">Owner</option></select></div>
+<div class="field"><label class="label" for="service-token-last-day">Last day</label><input class="input" id="service-token-last-day" name="last_day" type="date" min="{{ first_day }}"><p class="hint">In UTC. Empty for no end.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="make-service-token-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make token</button></div>
+</form>
+</dialog></div>{% endif %}
+</section>{% endif %}
+<section class="card" aria-labelledby="explorer-title">
+<div class="card-h"><h2 class="card-t" id="explorer-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CODE }}"></path></svg>Explorer</h2><span class="cell-sub">Authorize with a token, then try a request</span></div>
+<div class="card-b api-explorer" id="api-explorer" data-description="/api/v1/openapi.json"></div>
+<noscript><p class="card-b empty">The explorer needs JavaScript.</p></noscript>
+</section>
+{% endblock %}

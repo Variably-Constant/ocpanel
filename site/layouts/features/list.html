@@ -1,0 +1,29 @@
+{{ define "main" }}
+<div class="page-head">
+<div class="wrap">
+<h1>{{ .Title }}</h1>
+{{- with .Params.lede }}
+<p>{{ . }}</p>
+{{- end }}
+</div>
+</div>
+<div class="wrap content">
+<ul class="groups">
+{{- range .RegularPages.ByWeight }}
+{{- $group := . }}
+<li class="group">
+<span class="feature-icon">{{ partial "icon.html" (dict "name" .Params.icon "weight" "duotone") }}</span>
+<div class="group-text">
+<h2><a href="{{ .RelPermalink }}" preload="mouseover">{{ .Title }}</a></h2>
+<p>{{ .Params.line }}</p>
+<ul class="group-features">
+{{- range .Params.features }}
+<li><a href="{{ $group.RelPermalink }}#{{ .id }}">{{ .title }}</a></li>
+{{- end }}
+</ul>
+</div>
+</li>
+{{- end }}
+</ul>
+</div>
+{{ end }}

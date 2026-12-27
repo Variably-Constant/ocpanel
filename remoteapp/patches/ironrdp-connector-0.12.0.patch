@@ -1,0 +1,121 @@
+ironrdp-connector 0.12.0 leaves the password out of the Client Info PDU once
+CredSSP has signed the user in. The published crate sends it there whatever
+security was negotiated, and the Client Info PDU travels inside the TLS
+session the portal's RDCleanPath gateway terminates, so the gateway would
+see the password in plain text. Under Network Level Authentication Windows
+signs the user in from the credentials CredSSP delegated, so the field is
+not needed; a host that offers TLS alone, such as xrdp, still receives it.
+The INFO_AUTOLOGON flag follows the password: such a host signs the user in
+from the Client Info PDU only when the flag is set (MS-RDPBCGR 2.2.1.11.1.1),
+and which security the host takes is known only once it negotiates.
+
+create_gcc_blocks allows single_use_lifetimes where the crate expected it:
+current compilers no longer raise that lint there, and a path dependency's
+unfulfilled expectation is a warning.
+
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -418,6 +418,9 @@
+     /// X.224 negotiation flags supplied by the server.
+     response_flags: nego::ResponseFlags,
+     entra_auth: bool,
++    /// Whether CredSSP signed the user in; the Client Info PDU then has
++    /// no password.
++    credssp_completed: bool,
+     /// Multitransport flags the server advertised in its GCC
+     /// `MultiTransportChannelData` block, if it sent one. Retained because
+     /// MS-RDPBCGR 2.2.15.2 permits an `S_OK` response only to a server that
+@@ -456,6 +459,7 @@
+             load_balance_info: None,
+             response_flags: nego::ResponseFlags::empty(),
+             entra_auth: false,
++            credssp_completed: false,
+             server_multitransport_flags: None,
+             auto_reconnect_cookie: None,
+             redirection_password_cookie: None,
+@@ -1308,10 +1312,13 @@
+             }
+
+             //== CredSSP ==//
+-            ClientConnectorState::Credssp { selected_protocol } => (
+-                Written::Nothing,
+-                ClientConnectorState::BasicSettingsExchangeSendInitial { selected_protocol },
+-            ),
++            ClientConnectorState::Credssp { selected_protocol } => {
++                self.credssp_completed = true;
++                (
++                    Written::Nothing,
++                    ClientConnectorState::BasicSettingsExchangeSendInitial { selected_protocol },
++                )
++            }
+
+             ClientConnectorState::EntraAuthWaitNonce => (
+                 Written::Nothing,
+@@ -1480,6 +1487,7 @@
+                     self.auto_reconnect_cookie.as_ref(),
+                     self.redirection_password_cookie.as_deref(),
+                     self.entra_auth,
++                    self.credssp_completed,
+                 );
+
+                 debug!(message = ?client_info, "Send");
+@@ -1832,7 +1840,7 @@
+     Ok(written)
+ }
+
+-#[expect(single_use_lifetimes)] // anonymous lifetimes in `impl Trait` are unstable
++#[allow(single_use_lifetimes)] // anonymous lifetimes in `impl Trait` are unstable
+ fn create_gcc_blocks<'a>(
+     config: &Config,
+     cluster_data: Option<&gcc::ClientClusterData>,
+@@ -2001,6 +2009,7 @@
+     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+     password_cookie: Option<&[u8]>,
+     entra_auth: bool,
++    credssp_completed: bool,
+ ) -> rdp::ClientInfoPdu {
+     use ironrdp_pdu::rdp::ClientInfoPdu;
+     use ironrdp_pdu::rdp::client_info::{
+@@ -2024,7 +2033,7 @@
+         | ClientInfoFlags::ENABLE_WINDOWS_KEY
+         | ClientInfoFlags::MAXIMIZE_SHELL;
+
+-    if config.autologon && !entra_auth {
++    if config.autologon && !entra_auth && !credssp_completed {
+         flags |= ClientInfoFlags::AUTOLOGON;
+     }
+
+@@ -2063,7 +2072,7 @@
+     let client_info = ClientInfo {
+         credentials: Credentials {
+             username: config.credentials.username().unwrap_or("").to_owned(),
+-            password: if entra_auth {
++            password: if entra_auth || credssp_completed {
+                 String::new()
+             } else {
+                 config.credentials.secret().to_owned()
+@@ -2174,7 +2183,7 @@
+         };
+
+         let client_info =
+-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false).client_info;
++            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+
+         assert!(client_info.flags.contains(ClientInfoFlags::RAIL));
+         assert!(client_info.alternate_shell.is_empty());
+@@ -2236,13 +2245,13 @@
+         };
+
+         let client_info =
+-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false).client_info;
++            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+         assert!(client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
+         assert!(!client_info.flags.contains(ClientInfoFlags::NO_AUDIO_PLAYBACK));
+
+         config.enable_audio_capture = false;
+         let client_info =
+-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false).client_info;
++            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+         assert!(!client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
+     }
+

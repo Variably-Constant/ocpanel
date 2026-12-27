@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block head %}<meta http-equiv="refresh" content="0;url={{ next }}">{% endblock %}
+{% block body %}
+<main class="signin">
+<section class="card signin-card" aria-labelledby="continue-title">
+<div class="signin-head">
+<img class="logo-lg" src="{{ page.logo }}" alt="">
+<h1 id="continue-title">{{ heading }}</h1>
+</div>
+<a class="btn btn-primary btn-block" href="{{ next }}" aria-label="{{ label }}" data-tip="{{ label }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></a>
+</section>
+</main>
+{% endblock %}

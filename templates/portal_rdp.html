@@ -1,0 +1,34 @@
+{% extends "portal_shell.html" %}
+{% block head %}
+<script type="importmap">{{ import_map|safe }}</script>
+<script type="module" src="{{ script.url }}" integrity="{{ script.integrity }}"></script>
+{% endblock %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">{{ desktop_title }}</h1>{% if !place.is_empty() %}<p class="sub mono">{{ place }}</p>{% endif %}</div>
+{% if problem.is_none() %}<div class="act-row">{% if !program.is_empty() %}<div class="act-row rail-list" id="rail-windows" role="toolbar" aria-label="Windows" hidden></div>{% endif %}<span class="pill pill-mute" id="rdp-state" role="status">Not connected</span>{% if program.is_empty() %}<button class="btn btn-icon" type="button" id="rdp-keys" aria-label="Send Ctrl+Alt+Del" data-tip="Ctrl+Alt+Del" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEYBOARD }}"></path></svg></button><button class="btn btn-icon" type="button" id="rdp-full" aria-label="Full screen" data-tip="Full screen" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CORNERS_OUT }}"></path></svg></button>{% endif %}<button class="btn btn-primary" type="button" id="rdp-connect"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUGS }}"></path></svg>Connect</button></div>{% endif %}</div>
+{% if let Some(problem) = problem %}
+<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ problem }}</span></div>
+{% else %}
+<div class="callout" id="rdp-note" role="status" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::INFO }}"></path></svg><span id="rdp-note-text"></span></div>
+<div class="callout callout-warn" id="rdp-problem" role="alert" hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span><span id="rdp-problem-text"></span> <span class="cell-sub" id="rdp-problem-detail"></span></span></div>
+<section class="card desk-card" id="rdp-card" aria-label="{% if program.is_empty() %}Desktop{% else %}Windows{% endif %}" hidden><div class="desk rail" id="desktop" tabindex="0" data-socket="/rdp/{{ name }}/socket" data-trust="/rdp/{{ name }}/trust" data-active="/rdp/{{ name }}/active" data-accepted="{{ accepted }}" data-program="{{ program }}" data-wasm="{{ wasm.url }}" data-wasm-integrity="{{ wasm.integrity }}"></div></section>
+<dialog class="card modal" id="rdp-credentials-dialog" aria-labelledby="rdp-credentials-title">
+<form id="rdp-credentials-form" method="dialog">
+<div class="card-h"><h2 class="card-t" id="rdp-credentials-title">Sign in to {{ desktop_title }}</h2></div>
+<div class="card-b form-grid">
+<div class="field"><label class="label" for="rdp-username">User name</label><input class="input" id="rdp-username" name="username" value="{{ user }}" autocomplete="username" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="rdp-domain">Domain</label><input class="input" id="rdp-domain" name="domain" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Empty for an account on the desktop itself.</p></div>
+<div class="field"><label class="label" for="rdp-password">Password</label><input class="input" id="rdp-password" name="password" type="password" autocomplete="current-password" required><p class="hint">The desktop's own password.</p></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="rdp-credentials-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Sign in</button></div>
+</form></dialog>
+{% if let Some(certificate) = certificate %}
+<dialog class="card modal" id="rdp-certificate-dialog" data-open-on-load aria-labelledby="rdp-certificate-title">
+<form id="rdp-certificate-form" method="dialog"><input type="hidden" name="certificate" value="{{ certificate.key }}">
+<div class="card-h"><h2 class="card-t" id="rdp-certificate-title">Certificate of {{ desktop_title }}</h2></div>
+<div class="card-b stack"><dl class="kv"><dt>Status</dt><dd><span class="pill {{ certificate.pill }}">{{ certificate.state }}</span></dd><dt>Subject</dt><dd class="mono wrap-any">{{ certificate.subject }}</dd><dt>Issuer</dt><dd class="mono wrap-any">{{ certificate.issuer }}</dd><dt>Expires</dt><dd>{{ certificate.expires }}</dd><dt>SHA-256</dt><dd class="mono wrap-any">{{ certificate.fingerprint }}</dd></dl><p class="hint">{{ certificate.hint }}</p></div>
+<div class="card-f"><button class="btn" type="button" id="rdp-certificate-decline">Decline</button><button class="btn btn-primary" type="submit">Accept</button></div>
+</form></dialog>
+{% endif %}
+{% endif %}
+{% endblock %}

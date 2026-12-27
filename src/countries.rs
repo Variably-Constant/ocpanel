@@ -1,8 +1,9 @@
 //! Country rules: new connections to the VPN's ports, the panel's and the
 //! portal's are dropped when they come from listed countries (block), or
 //! from any country but the listed ones (allow). Loopback, private and
-//! link-local ranges and the exempt networks always pass, and connections
-//! already open are left alone.
+//! link-local ranges, the exempt networks and VPN clients, whose packets
+//! come from a tunnel, always pass, and connections already open are left
+//! alone.
 //!
 //! The rules live in their own nftables table. Country lists run to tens of
 //! thousands of ranges, so they load in batches that a container in a user
@@ -21,6 +22,7 @@ use maxminddb::{Reader, WithinOptions, geoip2};
 use serde::{Deserialize, Serialize};
 
 use crate::files;
+use crate::host_firewall::TUNNELS;
 use crate::net::Network;
 
 /// A country database in MaxMind's format with the GeoIP2 Country layout:
@@ -40,7 +42,7 @@ impl Countries {
         Ok(Countries { reader })
     }
 
-    /// A database held in memory, as a download before it is installed.
+    #[cfg(test)]
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Countries, String> {
         let reader = Reader::from_source(bytes)
             .map_err(|error| format!("the data is not a country database: {error}"))?;
@@ -176,11 +178,47 @@ pub fn stored_path(config_dir: &Path) -> PathBuf {
 pub const IPTABLES_CHAIN: &str = "VPN_COUNTRIES";
 pub const IPTABLES_DROP_CHAIN: &str = "VPN_COUNTRY_DROP";
 
-/// The ipset sets the iptables rules read: the exempt and the listed
-/// networks of each family. A load fills each one's twin, named with -next,
-/// and swaps the two, so the rules only ever read whole sets.
-const IPSET_EXEMPT: [&str; 2] = ["countries-exempt4", "countries-exempt6"];
-const IPSET_LISTED: [&str; 2] = ["countries-listed4", "countries-listed6"];
+/// Rules that let new connections to some ports in by the networks they come
+/// from, and where they are in the firewall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    /// Their nftables table with its family, as nft commands name it, and the
+    /// priority of its chain among those that see incoming packets.
+    pub table: &'static str,
+    pub priority: &'static str,
+    /// With iptables, the chain INPUT jumps to first, and the chain their
+    /// drops go through.
+    pub chain: &'static str,
+    pub drops: &'static str,
+    /// What the names of their ipset sets begin with. A family has one of
+    /// the exempt and one of the listed networks. A load fills each one's
+    /// twin, named with -next, and swaps the two, so the rules only ever read
+    /// whole sets.
+    pub sets: &'static str,
+    /// What an error calls them.
+    pub what: &'static str,
+}
+
+/// The country rules' place.
+pub const COUNTRIES: Place = Place {
+    table: TABLE,
+    priority: "filter - 10",
+    chain: IPTABLES_CHAIN,
+    drops: IPTABLES_DROP_CHAIN,
+    sets: "countries",
+    what: "the country rules",
+};
+
+/// The place of the rules that keep unknown networks out of the VPN while the
+/// server is locked down.
+pub const LOCKDOWN: Place = Place {
+    table: "inet vpn_lockdown",
+    priority: "filter - 9",
+    chain: "VPN_LOCKDOWN",
+    drops: "VPN_LOCKDOWN_DROP",
+    sets: "lockdown",
+    what: "the lockdown's rules",
+};
 
 /// The rules a country rule may be.
 const RULES: [&str; 3] = ["off", "block", "allow"];
@@ -236,6 +274,99 @@ pub fn write_stored(path: &Path, stored: &Stored) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(stored)
         .map_err(|error| format!("the country rules cannot be written: {error}"))?;
     files::write_private(path, &text)
+}
+
+/// The countries a new server's rules block from its first start: Iran and
+/// North Korea, the two on FATF's call for action, OFAC's sanctioned
+/// jurisdictions and the main cyber threats of the US Annual Threat
+/// Assessment alike.
+pub const NEW_SERVER_BLOCKS: [&str; 2] = ["IR", "KP"];
+
+/// Starts a new server's country rules at `path`: the rule blocks
+/// NEW_SERVER_BLOCKS, unless `here`, the code of the country this server's
+/// address is in, is one of them, when no rule is written and the rules stay
+/// off. Rules stored already are left as they are. Returns the rules written.
+pub fn start_new_server(path: &Path, here: Option<&str>) -> Result<Option<Stored>, String> {
+    match fs::metadata(path) {
+        Ok(_metadata) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    }
+    if here.is_some_and(|code| NEW_SERVER_BLOCKS.contains(&code)) {
+        return Ok(None);
+    }
+    if let Some(parent) = path.parent() {
+        files::create_private_dir(parent)?;
+    }
+    let stored = Stored {
+        rule: "block".to_owned(),
+        countries: NEW_SERVER_BLOCKS
+            .iter()
+            .map(|code| (*code).to_owned())
+            .collect(),
+    };
+    write_stored(path, &stored)?;
+    Ok(Some(stored))
+}
+
+/// Starts a new server's country rules from the environment `get` reads, as
+/// the entrypoint does at a first start with an empty CONFIG_DIR: finds the
+/// country this server is in and calls [`start_new_server`]. A country that
+/// cannot be found counts as none of NEW_SERVER_BLOCKS. Returns a line for
+/// the log.
+pub fn start_new_server_rules<F>(get: &F) -> Result<String, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let config_dir = crate::config::config_dir(get).map_err(|error| error.to_string())?;
+    let (here, how) = match country_here(get, &config_dir) {
+        Ok(Some(code)) => (
+            Some(code.clone()),
+            format!("this server's address is in {code}"),
+        ),
+        Ok(None) => (
+            None,
+            "the country database places this server's address in no country".to_owned(),
+        ),
+        Err(why) => (None, format!("this server's country is unknown: {why}")),
+    };
+    let written = start_new_server(&stored_path(&config_dir), here.as_deref())?;
+    Ok(match (written, here) {
+        (Some(stored), _here) => format!(
+            "country rules: a new server blocks {}; {how}",
+            stored.countries.join(", ")
+        ),
+        (None, Some(code)) if NEW_SERVER_BLOCKS.contains(&code.as_str()) => {
+            format!("country rules: a new server in {code} blocks no country")
+        }
+        (None, _here) => "country rules: the stored rules stay as they are".to_owned(),
+    })
+}
+
+/// The code of the country the country database places this server in: the
+/// address VPN_ADDRESS, SRV_CN or PANEL_HOSTNAME names, or the first address
+/// its host name resolves to that the database places in a country.
+fn country_here<F>(get: &F, config_dir: &Path) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let address = crate::config::vpn_address(get).map_err(|error| error.to_string())?;
+    let named = Named::open(&database_path(config_dir)?)?;
+    let candidates: Vec<IpAddr> = match &address.host {
+        crate::config::Host::Address(ip) => vec![*ip],
+        crate::config::Host::Name(name) => {
+            std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), address.port))
+                .map_err(|error| format!("{name} cannot be looked up: {error}"))?
+                .map(|socket| socket.ip())
+                .collect()
+        }
+    };
+    for candidate in candidates {
+        if let Some(code) = named.countries.lookup(candidate)? {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
 }
 
 /// What the container's environment gives the country rules: the rule and
@@ -380,17 +511,6 @@ pub struct Setup {
     pub maxmind: crate::geoip::Maxmind,
 }
 
-/// Runs one nft script as a single transaction.
-#[cfg(unix)]
-fn run_nft(script: &str) -> Result<(), String> {
-    let ran = crate::command::run("nft", &["-f", "-"], script.as_bytes())?;
-    if ran.status.success() {
-        Ok(())
-    } else {
-        Err(ran.failed("nft refused the country rules"))
-    }
-}
-
 /// Makes the country rules of the firewall `backend` match `input`,
 /// reading the listed countries' networks from the database
 /// `database_path` finds under `config_dir`, or removes them while `input`
@@ -401,45 +521,73 @@ pub fn load(
     config_dir: &Path,
     backend: crate::firewall::Backend,
 ) -> Result<(), String> {
-    match backend {
-        crate::firewall::Backend::Nftables => load_nft(input, config_dir),
-        crate::firewall::Backend::Iptables => load_iptables(input, config_dir),
-    }
-}
-
-/// Makes the nftables country rules match `input`, or removes their table
-/// while `input` is none.
-#[cfg(unix)]
-fn load_nft(input: Option<&RuleInput>, config_dir: &Path) -> Result<(), String> {
-    let listing = crate::command::run(
-        "nft",
-        &["-t", "list", "table", "inet", "vpn_countries"],
-        &[],
-    )?;
-    let present = if listing.status.success() {
-        true
-    } else if listing.stderr.contains("No such file or directory") {
-        false
-    } else {
-        return Err(listing.failed("the country rules' table cannot be listed"));
-    };
     let Some(input) = input else {
-        if present {
-            run_nft(&format!("delete table {TABLE}\n"))?;
-        }
-        return Ok(());
+        return COUNTRIES.unload(backend);
     };
     let database = Countries::open(&database_path(config_dir)?)?;
     let (v4, v6) = database.networks(&input.codes)?;
-    let loaded = if present {
-        read_listing(&listing.stdout)
-    } else {
-        Loaded::default()
-    };
-    for script in nft_loads(input, &ranges(&v4)?, &ranges(&v6)?, &loaded) {
-        run_nft(&script)?;
+    COUNTRIES.load(input, (&v4, &v6), backend)
+}
+
+#[cfg(unix)]
+impl Place {
+    /// Makes the rules in the firewall `backend` match `input`. `listed` are
+    /// the IPv4 and the IPv6 networks it is about.
+    pub fn load(
+        &self,
+        input: &RuleInput,
+        listed: (&[Network], &[Network]),
+        backend: crate::firewall::Backend,
+    ) -> Result<(), String> {
+        let (v4, v6) = listed;
+        match backend {
+            crate::firewall::Backend::Nftables => {
+                let loaded = self.table_now()?;
+                for script in self.nft_loads(input, &ranges(v4)?, &ranges(v6)?, &loaded)? {
+                    self.run_nft(&script)?;
+                }
+                Ok(())
+            }
+            crate::firewall::Backend::Iptables => {
+                self.load_iptables(input, &blocks(v4)?, &blocks(v6)?)
+            }
+        }
     }
-    Ok(())
+
+    /// Takes the rules out of the firewall `backend`.
+    pub fn unload(&self, backend: crate::firewall::Backend) -> Result<(), String> {
+        match backend {
+            crate::firewall::Backend::Nftables => match self.table_now()?.present {
+                true => self.run_nft(&format!("delete table {}\n", self.table)),
+                false => Ok(()),
+            },
+            crate::firewall::Backend::Iptables => self.unload_iptables(),
+        }
+    }
+
+    /// Runs one nft script as a single transaction.
+    fn run_nft(&self, script: &str) -> Result<(), String> {
+        let ran = crate::command::run("nft", &["-f", "-"], script.as_bytes())?;
+        if ran.status.success() {
+            Ok(())
+        } else {
+            Err(ran.failed(&format!("nft refused {}", self.what)))
+        }
+    }
+
+    /// What the rules' table has now.
+    fn table_now(&self) -> Result<Loaded, String> {
+        let mut args = vec!["-t", "list", "table"];
+        args.extend(self.table.split_whitespace());
+        let listing = crate::command::run("nft", &args, &[])?;
+        if listing.status.success() {
+            return Ok(read_listing(&listing.stdout));
+        }
+        if listing.stderr.contains("No such file or directory") {
+            return Ok(Loaded::default());
+        }
+        Err(listing.failed(&format!("the table of {} cannot be listed", self.what)))
+    }
 }
 
 /// Runs `program` with `args` and `input`; an error naming it when it fails.
@@ -470,170 +618,177 @@ fn iptables_families() -> [(&'static str, &'static str, bool); 2] {
     ]
 }
 
-/// Makes the legacy iptables country rules match `input`: ipset loads the
-/// sets, then each family's chain is rewritten in one restore. While
-/// `input` is none, the rules a load made are taken out.
-#[cfg(unix)]
-fn load_iptables(input: Option<&RuleInput>, config_dir: &Path) -> Result<(), String> {
-    let Some(input) = input else {
-        return unload_iptables();
-    };
-    let database = Countries::open(&database_path(config_dir)?)?;
-    let (v4, v6) = database.networks(&input.codes)?;
-    let script = ipset_loads(input, &blocks(&v4)?, &blocks(&v6)?);
-    let ran = crate::command::run("ipset", &["-exist", "restore"], script.as_bytes())?;
-    if !ran.status.success() {
-        return Err(ran.failed("ipset refused the country rules"));
-    }
-    for (family, (program, restore, needed)) in iptables_families().into_iter().enumerate() {
-        if !needed && !succeeds(program, &["-w", "-S", "INPUT"])? {
-            continue;
-        }
-        for chain in [IPTABLES_DROP_CHAIN, IPTABLES_CHAIN] {
-            if !succeeds(program, &["-w", "-S", chain])? {
-                run_ok(program, &["-w", "-N", chain], &[])?;
-            }
-        }
-        if !succeeds(program, &["-w", "-C", IPTABLES_DROP_CHAIN, "-j", "DROP"])? {
-            run_ok(
-                program,
-                &["-w", "-A", IPTABLES_DROP_CHAIN, "-j", "DROP"],
-                &[],
-            )?;
-        }
-        if !succeeds(program, &["-w", "-C", "INPUT", "-j", IPTABLES_CHAIN])? {
-            run_ok(
-                program,
-                &["-w", "-I", "INPUT", "1", "-j", IPTABLES_CHAIN],
-                &[],
-            )?;
-        }
-        run_ok(
-            restore,
-            &["--noflush", "-w"],
-            iptables_rules(input.rule, family, &input.ports).as_bytes(),
-        )?;
-    }
-    Ok(())
-}
-
-/// Takes out the legacy iptables country rules a load made: each family's
-/// chain is emptied, and the sets they read go. Without such a load nothing
-/// is touched, so a host without ipset's modules is never asked for them.
-#[cfg(unix)]
-fn unload_iptables() -> Result<(), String> {
-    let mut loaded = false;
-    for (program, _restore, _needed) in iptables_families() {
-        if succeeds(program, &["-w", "-S", IPTABLES_CHAIN])? {
-            run_ok(program, &["-w", "-F", IPTABLES_CHAIN], &[])?;
-            loaded = true;
-        }
-    }
-    if !loaded {
-        return Ok(());
-    }
-    let listing = crate::command::run("ipset", &["-n", "list"], &[])?;
-    if !listing.status.success() {
-        return Err(listing.failed("ipset"));
-    }
-    for name in IPSET_EXEMPT.into_iter().chain(IPSET_LISTED) {
-        if listing.stdout.lines().any(|line| line == name) {
-            run_ok("ipset", &["destroy", name], &[])?;
-        }
-    }
-    Ok(())
-}
-
-/// The `ipset -exist restore` script that loads the country rules' sets:
-/// each made where missing, and its -next twin made, emptied, filled,
-/// swapped in and dropped. `v4` and `v6` are the listed countries'
-/// networks as `blocks` writes them.
-fn ipset_loads(input: &RuleInput, v4: &[String], v6: &[String]) -> String {
-    let mut exempt: [Vec<String>; 2] = [
-        ALWAYS_V4.iter().map(|net| (*net).to_owned()).collect(),
-        ALWAYS_V6.iter().map(|net| (*net).to_owned()).collect(),
-    ];
-    for network in &input.exempt {
-        let list = &mut exempt[usize::from(!network.is_ipv4())];
-        for part in network.ipset_parts() {
-            if !list.contains(&part) {
-                list.push(part);
-            }
-        }
-    }
-    let net = |family: &str| format!("hash:net family {family} maxelem {}", u32::MAX);
-    let sets = [
-        (IPSET_EXEMPT[0], net("inet"), exempt[0].as_slice()),
-        (IPSET_EXEMPT[1], net("inet6"), exempt[1].as_slice()),
-        (IPSET_LISTED[0], net("inet"), v4),
-        (IPSET_LISTED[1], net("inet6"), v6),
-    ];
-    let mut script = String::new();
-    for (name, kind, items) in sets {
-        script.push_str(&format!(
-            "create {name} {kind}\ncreate {name}-next {kind}\nflush {name}-next\n"
-        ));
-        for item in items {
-            script.push_str(&format!("add {name}-next {item}\n"));
-        }
-        script.push_str(&format!("swap {name}-next {name}\ndestroy {name}-next\n"));
-    }
-    script
-}
-
 /// The most ports one multiport match takes.
 const MULTIPORT_MOST: usize = 15;
 
-/// The table text `iptables-restore --noflush` loads for one family, 0 for
-/// IPv4 and 1 for IPv6: the rules' chain, emptied and filled anew in one
-/// commit, guarding `ports` with multiport matches, its drops going through
-/// IPTABLES_DROP_CHAIN. Its returns let INPUT go on to the firewall's own
-/// rules.
-fn iptables_rules(rule: Rule, family: usize, ports: &[u16]) -> String {
-    let chain = IPTABLES_CHAIN;
-    let drop = IPTABLES_DROP_CHAIN;
-    let exempt = IPSET_EXEMPT[family];
-    let listed = IPSET_LISTED[family];
-    let mut text = format!(
-        "*filter\n\
-         :{chain} - [0:0]\n\
-         -A {chain} -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n\
-         -A {chain} -i lo -j RETURN\n\
-         -A {chain} -m set --match-set {exempt} src -j RETURN\n"
-    );
-    let guarded: Vec<String> = ports
-        .chunks(MULTIPORT_MOST)
-        .flat_map(|chunk| {
-            let list: Vec<String> = chunk.iter().map(u16::to_string).collect();
-            let list = list.join(",");
-            ["tcp", "udp"].map(|protocol| format!("-p {protocol} -m multiport --dports {list}"))
-        })
-        .collect();
-    match rule {
-        Rule::Block => {
-            for ports in &guarded {
-                text.push_str(&format!(
-                    "-A {chain} {ports} -m set --match-set {listed} src -j {drop}\n"
-                ));
-            }
+impl Place {
+    /// Makes the legacy iptables rules match `input`: ipset loads the sets,
+    /// then each family's chain is rewritten in one restore. `v4` and `v6`
+    /// are the listed networks as `blocks` writes them.
+    #[cfg(unix)]
+    fn load_iptables(&self, input: &RuleInput, v4: &[String], v6: &[String]) -> Result<(), String> {
+        let (chain, drops) = (self.chain, self.drops);
+        let script = self.ipset_loads(input, v4, v6);
+        let ran = crate::command::run("ipset", &["-exist", "restore"], script.as_bytes())?;
+        if !ran.status.success() {
+            return Err(ran.failed(&format!("ipset refused {}", self.what)));
         }
-        Rule::Allow => {
-            text.push_str(&format!(
-                "-A {chain} -m set --match-set {listed} src -j RETURN\n"
-            ));
-            for ports in &guarded {
-                text.push_str(&format!("-A {chain} {ports} -j {drop}\n"));
+        for (family, (program, restore, needed)) in iptables_families().into_iter().enumerate() {
+            if !needed && !succeeds(program, &["-w", "-S", "INPUT"])? {
+                continue;
             }
+            for name in [drops, chain] {
+                if !succeeds(program, &["-w", "-S", name])? {
+                    run_ok(program, &["-w", "-N", name], &[])?;
+                }
+            }
+            if !succeeds(program, &["-w", "-C", drops, "-j", "DROP"])? {
+                run_ok(program, &["-w", "-A", drops, "-j", "DROP"], &[])?;
+            }
+            if !succeeds(program, &["-w", "-C", "INPUT", "-j", chain])? {
+                run_ok(program, &["-w", "-I", "INPUT", "1", "-j", chain], &[])?;
+            }
+            run_ok(
+                restore,
+                &["--noflush", "-w"],
+                self.iptables_rules(input.rule, family, &input.ports)
+                    .as_bytes(),
+            )?;
         }
+        Ok(())
     }
-    text.push_str("COMMIT\n");
-    text
+
+    /// Takes out the legacy iptables rules a load made: each family's chain
+    /// is emptied, and the sets they read go. Without such a load nothing is
+    /// touched, so a host without ipset's modules never has to load them. The
+    /// sets stay where ipset was removed after the load, and no rule reads
+    /// them.
+    #[cfg(unix)]
+    fn unload_iptables(&self) -> Result<(), String> {
+        let mut loaded = false;
+        for (program, _restore, _needed) in iptables_families() {
+            if succeeds(program, &["-w", "-S", self.chain])? {
+                run_ok(program, &["-w", "-F", self.chain], &[])?;
+                loaded = true;
+            }
+        }
+        if !loaded {
+            return Ok(());
+        }
+        let listed = crate::command::run_if_installed("ipset", &["-n", "list"], &[])?;
+        let Some(listing) = listed else {
+            return Ok(());
+        };
+        if !listing.status.success() {
+            return Err(listing.failed("ipset"));
+        }
+        for name in self.exempt_sets().into_iter().chain(self.listed_sets()) {
+            if listing.stdout.lines().any(|line| line == name) {
+                run_ok("ipset", &["destroy", &name], &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ipset sets of the exempt networks, for IPv4 and for IPv6.
+    fn exempt_sets(&self) -> [String; 2] {
+        ["4", "6"].map(|family| format!("{}-exempt{family}", self.sets))
+    }
+
+    /// The ipset sets of the listed networks, for IPv4 and for IPv6.
+    fn listed_sets(&self) -> [String; 2] {
+        ["4", "6"].map(|family| format!("{}-listed{family}", self.sets))
+    }
+
+    /// The `ipset -exist restore` script that loads the sets: each made
+    /// where missing, and its -next twin made, emptied, filled, swapped in
+    /// and dropped. `v4` and `v6` are the listed networks as `blocks` writes
+    /// them.
+    fn ipset_loads(&self, input: &RuleInput, v4: &[String], v6: &[String]) -> String {
+        let mut exempt: [Vec<String>; 2] = [
+            ALWAYS_V4.iter().map(|net| (*net).to_owned()).collect(),
+            ALWAYS_V6.iter().map(|net| (*net).to_owned()).collect(),
+        ];
+        for network in &input.exempt {
+            let list = &mut exempt[usize::from(!network.is_ipv4())];
+            for part in network.ipset_parts() {
+                if !list.contains(&part) {
+                    list.push(part);
+                }
+            }
+        }
+        let net = |family: &str| format!("hash:net family {family} maxelem {}", u32::MAX);
+        let ([exempt4, exempt6], [listed4, listed6]) = (self.exempt_sets(), self.listed_sets());
+        let sets = [
+            (exempt4, net("inet"), exempt[0].as_slice()),
+            (exempt6, net("inet6"), exempt[1].as_slice()),
+            (listed4, net("inet"), v4),
+            (listed6, net("inet6"), v6),
+        ];
+        let mut script = String::new();
+        for (name, kind, items) in sets {
+            script.push_str(&format!(
+                "create {name} {kind}\ncreate {name}-next {kind}\nflush {name}-next\n"
+            ));
+            for item in items {
+                script.push_str(&format!("add {name}-next {item}\n"));
+            }
+            script.push_str(&format!("swap {name}-next {name}\ndestroy {name}-next\n"));
+        }
+        script
+    }
+
+    /// The table text `iptables-restore --noflush` loads for one family, 0
+    /// for IPv4 and 1 for IPv6: the rules' chain, emptied and filled anew in
+    /// one commit, guarding `ports` with multiport matches, its drops going
+    /// through the drop chain. Its returns let INPUT go on to the firewall's
+    /// own rules.
+    fn iptables_rules(&self, rule: Rule, family: usize, ports: &[u16]) -> String {
+        let (chain, drop) = (self.chain, self.drops);
+        let exempt = &self.exempt_sets()[family];
+        let listed = &self.listed_sets()[family];
+        let mut text = format!(
+            "*filter\n\
+             :{chain} - [0:0]\n\
+             -A {chain} -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n\
+             -A {chain} -i lo -j RETURN\n\
+             -A {chain} -i {TUNNELS}+ -j RETURN\n\
+             -A {chain} -m set --match-set {exempt} src -j RETURN\n"
+        );
+        let guarded: Vec<String> = ports
+            .chunks(MULTIPORT_MOST)
+            .flat_map(|chunk| {
+                let list: Vec<String> = chunk.iter().map(u16::to_string).collect();
+                let list = list.join(",");
+                ["tcp", "udp"].map(|protocol| format!("-p {protocol} -m multiport --dports {list}"))
+            })
+            .collect();
+        match rule {
+            Rule::Block => {
+                for ports in &guarded {
+                    text.push_str(&format!(
+                        "-A {chain} {ports} -m set --match-set {listed} src -j {drop}\n"
+                    ));
+                }
+            }
+            Rule::Allow => {
+                text.push_str(&format!(
+                    "-A {chain} -m set --match-set {listed} src -j RETURN\n"
+                ));
+                for ports in &guarded {
+                    text.push_str(&format!("-A {chain} {ports} -j {drop}\n"));
+                }
+            }
+        }
+        text.push_str("COMMIT\n");
+        text
+    }
 }
 
 /// Brings the firewall's country rules up to date at start, before ocserv
 /// runs: COUNTRY_RULE and COUNTRIES where the environment sets them, else
 /// the rules the panel stored, on the firewall PANEL_FIREWALL names. While
-/// rules are asked for and no country database is here yet, as on a plain
+/// rules are set and no country database is here yet, as on a plain
 /// host before the helper's first download, it changes nothing and returns
 /// why, so the start goes on and that download loads the rules.
 #[cfg(unix)]
@@ -819,9 +974,11 @@ pub fn drop_count(listing: &str) -> Result<(u64, u64), String> {
 /// netlink batch, which must fit the socket's send buffer, and a container
 /// in a user namespace cannot raise that buffer past the host's
 /// net.core.wmem_max: there, with the default limit, a batch of about 5,600
-/// ranges loads and one of about 11,000 does not. nft reads a set's
-/// elements back before each batch it adds to the set, so each batch of
-/// listed networks fills a set of its own.
+/// ranges loads and one of about 11,000 does not. Before an add element into
+/// an interval set, or into a set with auto-merge, nft 1.1 reads back the
+/// elements of every set in the ruleset, so each batch of listed networks is
+/// a set of its own, declared with its elements, which nft does not read
+/// back.
 const BATCH: usize = 4000;
 
 /// Loopback, private, link-local and shared ranges, which belong to no
@@ -859,7 +1016,7 @@ pub struct RuleInput {
 
 impl RuleInput {
     /// Whether the rules let a new connection from `address`, which the
-    /// database places in `country`, reach a port they guard.
+    /// database places in `country`, go to a port they guard.
     pub fn admits(&self, address: IpAddr, country: Option<&str>) -> Result<bool, String> {
         let address = address.to_canonical();
         for text in ALWAYS_V4.iter().chain(ALWAYS_V6.iter()) {
@@ -968,10 +1125,11 @@ impl Generation {
     }
 }
 
-/// The table as `nft -t list table inet vpn_countries` shows it: the names
-/// of its sets, and the generation its rules read.
+/// A table of a `Place` as `nft -t list table` shows it: whether it is there,
+/// the names of its sets, and the generation its rules read.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Loaded {
+    pub present: bool,
     pub sets: Vec<String>,
     pub live: Option<Generation>,
 }
@@ -991,48 +1149,57 @@ pub fn read_listing(listing: &str) -> Loaded {
     } else {
         None
     };
-    Loaded { sets, live }
+    Loaded {
+        present: true,
+        sets,
+        live,
+    }
 }
 
-/// Points the rules at the sets whose names begin with `p`, `listed4` and
-/// `listed6` among them, in one transaction. The guarded ports are matched
-/// for TCP and UDP alike, as ocserv takes TLS on one and DTLS on the other.
-fn rules(rule: Rule, p: &str, listed4: &[String], listed6: &[String]) -> String {
-    let guarded = format!("meta l4proto {{ tcp, udp }} th dport @{p}ports");
-    let drop = format!("counter name \"{DROP_COUNTER}\" drop");
-    let mut script = format!(
-        "flush chain {TABLE} input\n\
-         add rule {TABLE} input ct state established,related accept\n\
-         add rule {TABLE} input iifname \"lo\" accept\n\
-         add rule {TABLE} input ip saddr @{p}exempt4 accept\n\
-         add rule {TABLE} input ip6 saddr @{p}exempt6 accept\n"
-    );
-    match rule {
-        Rule::Block => {
-            for name in listed4 {
-                script.push_str(&format!(
-                    "add rule {TABLE} input ip saddr @{name} {guarded} {drop}\n"
-                ));
+impl Place {
+    /// Points the rules at the sets whose names begin with `p`, `listed4` and
+    /// `listed6` among them, in one transaction. The guarded ports are
+    /// matched for TCP and UDP alike, as ocserv takes TLS on one and DTLS on
+    /// the other.
+    fn rules(&self, rule: Rule, p: &str, listed4: &[String], listed6: &[String]) -> String {
+        let table = self.table;
+        let guarded = format!("meta l4proto {{ tcp, udp }} th dport @{p}ports");
+        let drop = format!("counter name \"{DROP_COUNTER}\" drop");
+        let mut script = format!(
+            "flush chain {table} input\n\
+             add rule {table} input ct state established,related accept\n\
+             add rule {table} input iifname \"lo\" accept\n\
+             add rule {table} input iifname \"{TUNNELS}*\" accept\n\
+             add rule {table} input ip saddr @{p}exempt4 accept\n\
+             add rule {table} input ip6 saddr @{p}exempt6 accept\n"
+        );
+        match rule {
+            Rule::Block => {
+                for name in listed4 {
+                    script.push_str(&format!(
+                        "add rule {table} input ip saddr @{name} {guarded} {drop}\n"
+                    ));
+                }
+                for name in listed6 {
+                    script.push_str(&format!(
+                        "add rule {table} input ip6 saddr @{name} {guarded} {drop}\n"
+                    ));
+                }
             }
-            for name in listed6 {
-                script.push_str(&format!(
-                    "add rule {TABLE} input ip6 saddr @{name} {guarded} {drop}\n"
-                ));
+            Rule::Allow => {
+                for name in listed4 {
+                    script.push_str(&format!("add rule {table} input ip saddr @{name} accept\n"));
+                }
+                for name in listed6 {
+                    script.push_str(&format!(
+                        "add rule {table} input ip6 saddr @{name} accept\n"
+                    ));
+                }
+                script.push_str(&format!("add rule {table} input {guarded} {drop}\n"));
             }
         }
-        Rule::Allow => {
-            for name in listed4 {
-                script.push_str(&format!("add rule {TABLE} input ip saddr @{name} accept\n"));
-            }
-            for name in listed6 {
-                script.push_str(&format!(
-                    "add rule {TABLE} input ip6 saddr @{name} accept\n"
-                ));
-            }
-            script.push_str(&format!("add rule {TABLE} input {guarded} {drop}\n"));
-        }
+        script
     }
-    script
 }
 
 /// The first and last address of `network` as numbers, and whether it is
@@ -1068,7 +1235,7 @@ pub fn ranges(networks: &[Network]) -> Result<Vec<String>, String> {
 
 /// `networks`, all of one family, as the fewest networks that cover the
 /// same addresses, each with a prefix of at least 1, as ipset's hash:net
-/// sets take them, since they hold no first-last range of IPv6 addresses.
+/// sets take them, since they cannot contain a first-last range of IPv6 addresses.
 pub fn blocks(networks: &[Network]) -> Result<Vec<String>, String> {
     let (v4, joined) = spans(networks)?;
     let widest = if v4 { 31 } else { 127 };
@@ -1148,112 +1315,149 @@ fn range_text(v4: bool, first: u128, last: u128) -> String {
     }
 }
 
-/// The nftables scripts that load the country rules into the table, in
-/// order, each one transaction, given what the table has now, and `v4`
-/// and `v6`, the listed countries' networks as `ranges` joins them.
-///
-/// The first script makes the table and chain where missing and deletes
-/// every set the rules do not read. The new generation's sets follow: the
-/// ports and exempt networks, which merge what overlaps as it is added, and
-/// the listed networks, BATCH to a set. One script then points the rules at
-/// them, and the last deletes the generation they read before.
-pub fn nft_loads(input: &RuleInput, v4: &[String], v6: &[String], loaded: &Loaded) -> Vec<String> {
-    let new = match loaded.live {
-        Some(Generation::A) => Generation::B,
-        Some(Generation::B) | None => Generation::A,
-    };
-    let p = new.prefix();
-    let old = loaded.live.map(Generation::prefix);
-    let mut first = format!(
-        "table {TABLE} {{\n    counter {DROP_COUNTER} {{ }}\n    chain input {{ type filter hook input priority filter - 10; policy accept; }}\n}}\n"
-    );
-    for name in &loaded.sets {
-        if old.is_none_or(|prefix| !name.starts_with(prefix)) {
-            first.push_str(&format!("delete set {TABLE} {name}\n"));
-        }
-    }
-    let mut loads = vec![first];
-
-    let mut exempt4: Vec<String> = ALWAYS_V4.iter().map(|net| (*net).to_owned()).collect();
-    let mut exempt6: Vec<String> = ALWAYS_V6.iter().map(|net| (*net).to_owned()).collect();
-    for network in &input.exempt {
-        let list = if network.is_ipv4() {
-            &mut exempt4
-        } else {
-            &mut exempt6
+impl Place {
+    /// The nftables scripts that load the rules into the table, in order,
+    /// each one transaction, given what the table has now, and `v4` and
+    /// `v6`, the listed networks as `ranges` joins them.
+    ///
+    /// The first script makes the table and chain where missing and deletes
+    /// every set the rules do not read. The new generation's sets follow,
+    /// each declared with its elements: the ports, the exempt networks joined
+    /// as `ranges` joins them, and the listed networks, BATCH to a set. A set
+    /// of more than BATCH elements, which only a long exempt list makes,
+    /// takes the rest by add element. One script then points the rules at the
+    /// sets, and the last deletes the generation they read before.
+    pub fn nft_loads(
+        &self,
+        input: &RuleInput,
+        v4: &[String],
+        v6: &[String],
+        loaded: &Loaded,
+    ) -> Result<Vec<String>, String> {
+        let table = self.table;
+        let new = match loaded.live {
+            Some(Generation::A) => Generation::B,
+            Some(Generation::B) | None => Generation::A,
         };
-        let text = network.to_string();
-        if !list.contains(&text) {
-            list.push(text);
-        }
-    }
-    let ports: Vec<String> = input.ports.iter().map(u16::to_string).collect();
-    let mut script = format!(
-        "add set {TABLE} {p}ports {{ type inet_service; }}\n\
-         add set {TABLE} {p}exempt4 {{ type ipv4_addr; flags interval; auto-merge; }}\n\
-         add set {TABLE} {p}exempt6 {{ type ipv6_addr; flags interval; auto-merge; }}\n"
-    );
-    let mut count = 0;
-    for (name, items) in [
-        ("ports", &ports),
-        ("exempt4", &exempt4),
-        ("exempt6", &exempt6),
-    ] {
-        for chunk in items.chunks(BATCH) {
-            if count + chunk.len() > BATCH {
-                loads.push(std::mem::take(&mut script));
-                count = 0;
+        let p = new.prefix();
+        let old = loaded.live.map(Generation::prefix);
+        let mut first = format!(
+            "table {table} {{\n    counter {DROP_COUNTER} {{ }}\n    chain input {{ type filter hook input priority {}; policy accept; }}\n}}\n",
+            self.priority
+        );
+        for name in &loaded.sets {
+            if old.is_none_or(|prefix| !name.starts_with(prefix)) {
+                first.push_str(&format!("delete set {table} {name}\n"));
             }
-            script.push_str(&format!(
-                "add element {TABLE} {p}{name} {{ {} }}\n",
-                chunk.join(", ")
-            ));
-            count += chunk.len();
         }
-    }
-    loads.push(script);
+        let mut loads = vec![first];
 
-    let mut listed: [Vec<String>; 2] = [Vec::new(), Vec::new()];
-    for (index, (family, kind, items)) in [("4", "ipv4_addr", v4), ("6", "ipv6_addr", v6)]
-        .into_iter()
-        .enumerate()
-    {
-        for (k, chunk) in items.chunks(BATCH).enumerate() {
-            let name = format!("{p}listed{family}_{k}");
-            loads.push(format!(
-                "add set {TABLE} {name} {{ type {kind}; flags interval; }}\n\
-                 add element {TABLE} {name} {{ {} }}\n",
-                chunk.join(", ")
-            ));
-            listed[index].push(name);
+        let (mut exempt4, mut exempt6) = (Vec::new(), Vec::new());
+        for text in ALWAYS_V4.iter().chain(ALWAYS_V6.iter()) {
+            let network = Network::parse(text)?;
+            if network.is_ipv4() {
+                exempt4.push(network);
+            } else {
+                exempt6.push(network);
+            }
         }
-    }
-    loads.push(rules(input.rule, p, &listed[0], &listed[1]));
+        for network in &input.exempt {
+            if network.is_ipv4() {
+                exempt4.push(*network);
+            } else {
+                exempt6.push(*network);
+            }
+        }
+        let ports: Vec<String> = input.ports.iter().map(u16::to_string).collect();
+        let mut script = String::new();
+        let mut count = 0;
+        for (name, kind, interval, items) in [
+            ("ports", "inet_service", false, ports),
+            ("exempt4", "ipv4_addr", true, ranges(&exempt4)?),
+            ("exempt6", "ipv6_addr", true, ranges(&exempt6)?),
+        ] {
+            if items.is_empty() {
+                script.push_str(&self.declared(&format!("{p}{name}"), kind, interval, &[]));
+            }
+            for (k, chunk) in items.chunks(BATCH).enumerate() {
+                if count + chunk.len() > BATCH {
+                    loads.push(std::mem::take(&mut script));
+                    count = 0;
+                }
+                if k == 0 {
+                    script.push_str(&self.declared(&format!("{p}{name}"), kind, interval, chunk));
+                } else {
+                    script.push_str(&format!(
+                        "add element {table} {p}{name} {{ {} }}\n",
+                        chunk.join(", ")
+                    ));
+                }
+                count += chunk.len();
+            }
+        }
+        loads.push(script);
 
-    if let Some(prefix) = old {
-        let gone: String = loaded
-            .sets
-            .iter()
-            .filter(|name| name.starts_with(prefix))
-            .map(|name| format!("delete set {TABLE} {name}\n"))
-            .collect();
-        if !gone.is_empty() {
-            loads.push(gone);
+        let mut listed: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for (index, (family, kind, items)) in [("4", "ipv4_addr", v4), ("6", "ipv6_addr", v6)]
+            .into_iter()
+            .enumerate()
+        {
+            for (k, chunk) in items.chunks(BATCH).enumerate() {
+                let name = format!("{p}listed{family}_{k}");
+                loads.push(self.declared(&name, kind, true, chunk));
+                listed[index].push(name);
+            }
         }
+        loads.push(self.rules(input.rule, p, &listed[0], &listed[1]));
+
+        if let Some(prefix) = old {
+            let gone: String = loaded
+                .sets
+                .iter()
+                .filter(|name| name.starts_with(prefix))
+                .map(|name| format!("delete set {table} {name}\n"))
+                .collect();
+            if !gone.is_empty() {
+                loads.push(gone);
+            }
+        }
+        Ok(loads)
     }
-    loads
+
+    /// The script that declares the set `name` of the table, of type `kind`,
+    /// an interval set when `interval`, with `elements` where there are any.
+    /// nft reads no set's elements back to load it.
+    fn declared(&self, name: &str, kind: &str, interval: bool, elements: &[String]) -> String {
+        let table = self.table;
+        let mut set = format!("table {table} {{\n\tset {name} {{\n\t\ttype {kind}\n");
+        if interval {
+            set.push_str("\t\tflags interval\n");
+        }
+        if !elements.is_empty() {
+            set.push_str(&format!("\t\telements = {{ {} }}\n", elements.join(", ")));
+        }
+        set.push_str("\t}\n}\n");
+        set
+    }
 }
 
-/// Databases built in memory for the tests, in the MaxMind DB format: IPv4
-/// only, with 24-bit records; country databases with a GeoIP2 Country record
-/// of a code and an English name for each network, and any other kind from
-/// records built with the encoders here.
+/// Databases built in memory for the tests, in the MaxMind DB format:
+/// country databases with a GeoIP2 Country record of a code and an English
+/// name for each network, and any other kind from records built with the
+/// encoders here. Their search trees have IPv4 addresses only and 24-bit
+/// numbers, unless a test chooses others.
 #[cfg(test)]
 pub mod sample {
-    use std::net::Ipv4Addr;
+    use std::net::IpAddr;
 
+    /// A text, whose length stands in the control byte, or from 29 on in the
+    /// byte after it.
     pub fn string(text: &str) -> Vec<u8> {
-        let mut out = vec![(2 << 5) | u8::try_from(text.len()).unwrap()];
+        let length = u8::try_from(text.len()).unwrap();
+        let mut out = match length < 29 {
+            true => vec![(2 << 5) | length],
+            false => vec![(2 << 5) | 29, length - 29],
+        };
         out.extend_from_slice(text.as_bytes());
         out
     }
@@ -1273,7 +1477,7 @@ pub mod sample {
         out
     }
 
-    fn uint16(value: u16) -> Vec<u8> {
+    pub fn uint16(value: u16) -> Vec<u8> {
         let mut out = vec![(5 << 5) | 2];
         out.extend(value.to_be_bytes());
         out
@@ -1292,7 +1496,7 @@ pub mod sample {
         out
     }
 
-    fn array(items: &[Vec<u8>]) -> Vec<u8> {
+    pub fn array(items: &[Vec<u8>]) -> Vec<u8> {
         let mut out = vec![u8::try_from(items.len()).unwrap(), 11 - 7];
         for item in items {
             out.extend(item);
@@ -1330,17 +1534,33 @@ pub mod sample {
     /// A database of `kind` that gives each `(network, record)` its record,
     /// encoded with the functions here.
     pub fn database_of(kind: &str, records: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        database_with(kind, 24, false, records)
+    }
+
+    /// A database as [`database_of`] makes it, whose search tree has numbers
+    /// of 24, 28 or 32 bits and, with `ipv6`, IPv6 addresses, an IPv4 one
+    /// being the last 32 bits of an address that begins with 96 zero bits.
+    pub fn database_with(
+        kind: &str,
+        number_bits: u16,
+        ipv6: bool,
+        records: &[(&str, Vec<u8>)],
+    ) -> Vec<u8> {
         let mut data: Vec<u8> = Vec::new();
         let mut nodes = vec![[Slot::Empty, Slot::Empty]];
         for (network, record) in records {
             let offset = u32::try_from(data.len()).unwrap();
             data.extend(record);
             let (address, prefix) = network.split_once('/').unwrap();
-            let bits = u32::from(address.parse::<Ipv4Addr>().unwrap());
             let prefix: u32 = prefix.parse().unwrap();
+            let (bits, prefix) = match address.parse::<IpAddr>().unwrap() {
+                IpAddr::V4(address) if ipv6 => (u128::from(address.to_bits()), prefix + 96),
+                IpAddr::V4(address) => (u128::from(address.to_bits()) << 96, prefix),
+                IpAddr::V6(address) => (address.to_bits(), prefix),
+            };
             let mut node = 0;
             for depth in 0..prefix {
-                let side = usize::from((bits >> (31 - depth)) & 1 == 1);
+                let side = usize::from((bits >> (127 - depth)) & 1 == 1);
                 if depth + 1 == prefix {
                     nodes[node][side] = Slot::Data(offset);
                     continue;
@@ -1360,13 +1580,28 @@ pub mod sample {
         let count = u32::try_from(nodes.len()).unwrap();
         let mut out = Vec::new();
         for node in &nodes {
-            for slot in node {
-                let record = match *slot {
+            let [zero, one] = node.map(|slot| {
+                let number = match slot {
                     Slot::Empty => count,
                     Slot::Node(next) => next,
                     Slot::Data(offset) => count + 16 + offset,
                 };
-                out.extend(&record.to_be_bytes()[1..]);
+                number.to_be_bytes()
+            });
+            match number_bits {
+                24 => {
+                    out.extend(&zero[1..]);
+                    out.extend(&one[1..]);
+                }
+                28 => {
+                    out.extend(&zero[1..]);
+                    out.push((zero[0] << 4) | one[0]);
+                    out.extend(&one[1..]);
+                }
+                _ => {
+                    out.extend(zero);
+                    out.extend(one);
+                }
             }
         }
         out.extend([0; 16]);
@@ -1381,10 +1616,10 @@ pub mod sample {
                 "description",
                 map(&[("en", string("countries for the tests"))]),
             ),
-            ("ip_version", uint16(4)),
+            ("ip_version", uint16(if ipv6 { 6 } else { 4 })),
             ("languages", array(&[string("en")])),
             ("node_count", uint32(count)),
-            ("record_size", uint16(24)),
+            ("record_size", uint16(number_bits)),
         ]));
         out
     }
@@ -1411,8 +1646,39 @@ mod tests {
     }
 
     #[test]
+    fn a_new_server_blocks_iran_and_north_korea_unless_it_is_in_one_of_them() {
+        let listed = vec!["IR".to_owned(), "KP".to_owned()];
+        let dir = crate::testdir::TestDir::new();
+        let path = stored_path(dir.path());
+        let started = start_new_server(&path, Some("DE")).unwrap();
+        let blocking = Stored {
+            rule: "block".to_owned(),
+            countries: listed.clone(),
+        };
+        assert_eq!(started, Some(blocking.clone()));
+        assert_eq!(read_stored(&path).unwrap(), blocking);
+        let kept = Stored {
+            rule: "allow".to_owned(),
+            countries: vec!["DE".to_owned()],
+        };
+        write_stored(&path, &kept).unwrap();
+        assert_eq!(start_new_server(&path, None).unwrap(), None);
+        assert_eq!(read_stored(&path).unwrap(), kept);
+
+        let inside = crate::testdir::TestDir::new();
+        let inside_path = stored_path(inside.path());
+        assert_eq!(start_new_server(&inside_path, Some("KP")).unwrap(), None);
+        assert_eq!(read_stored(&inside_path).unwrap(), Stored::default());
+
+        let unknown = crate::testdir::TestDir::new();
+        let unknown_path = stored_path(unknown.path());
+        let started = start_new_server(&unknown_path, None).unwrap();
+        assert_eq!(started.map(|stored| stored.countries), Some(listed));
+    }
+
+    #[test]
     fn the_database_is_maxminds_then_the_newest_dbip_copy_then_the_images() {
-        use crate::geoip::{Locator, database_file, install, install_lite, lite_file};
+        use crate::geoip::{Locator, database_file, lite_file};
         let dir = crate::testdir::TestDir::new();
         let config = dir.path();
         let bundled = Path::new(DBIP_DB);
@@ -1423,13 +1689,15 @@ mod tests {
                 assert!(why.contains("no country database is here yet"), "{why}");
             }
         }
-        install_lite(config, Locator::Country, (2026, 10), b"october").unwrap();
-        install_lite(config, Locator::Country, (2026, 11), b"november").unwrap();
+        fs::create_dir(config.join("geoip")).unwrap();
+        for month in [(2026, 11), (2026, 10)] {
+            fs::write(lite_file(config, Locator::Country, month), "DB-IP").unwrap();
+        }
         assert_eq!(
             database_path(config).unwrap(),
             lite_file(config, Locator::Country, (2026, 11))
         );
-        install(&database_file(config), b"geolite").unwrap();
+        fs::write(database_file(config), "GeoLite2").unwrap();
         assert_eq!(database_path(config).unwrap(), database_file(config));
     }
 
@@ -1488,15 +1756,45 @@ mod tests {
              \tset stray {\n\t\tip saddr @a_exempt4 accept\n}",
         );
         assert_eq!(loaded.live, Some(Generation::A));
-        let loads = nft_loads(&input, &v4, &[], &loaded);
+        let loads = COUNTRIES.nft_loads(&input, &v4, &[], &loaded).unwrap();
         assert!(loads[0].contains("delete set inet vpn_countries stray"));
         assert!(!loads[0].contains("a_ports"));
-        assert!(loads[1].contains("add set inet vpn_countries b_ports"));
+        assert!(
+            loads[1].contains(
+                "table inet vpn_countries {\n\tset b_ports {\n\t\ttype inet_service\n\t\t\
+                 elements = { 4443, 8443 }\n\t}\n}\n"
+            ),
+            "{}",
+            loads[1]
+        );
         assert!(loads[1].contains("198.51.100.7/32") && loads[1].contains("127.0.0.0/8"));
         assert!(loads[2].contains("b_listed4_0") && loads[3].contains("b_listed4_1"));
+        assert!(
+            loads[2].starts_with(
+                "table inet vpn_countries {\n\tset b_listed4_0 {\n\t\ttype ipv4_addr\n\t\t\
+                 flags interval\n\t\telements = { 11.0.0.0/24, "
+            ),
+            "{}",
+            loads[2]
+        );
         assert_eq!(loads[3].matches("11.").count(), 1);
+        assert!(
+            loads
+                .iter()
+                .all(|load| !load.contains("add element") && !load.contains("auto-merge")),
+            "{loads:?}"
+        );
         let swap = &loads[4];
-        assert!(swap.starts_with("flush chain inet vpn_countries input"));
+        assert!(
+            swap.starts_with(
+                "flush chain inet vpn_countries input\n\
+                 add rule inet vpn_countries input ct state established,related accept\n\
+                 add rule inet vpn_countries input iifname \"lo\" accept\n\
+                 add rule inet vpn_countries input iifname \"vpns*\" accept\n\
+                 add rule inet vpn_countries input ip saddr @b_exempt4 accept\n"
+            ),
+            "{swap}"
+        );
         let blocked = "ip saddr @b_listed4_0 meta l4proto { tcp, udp } th dport @b_ports \
                        counter name \"dropped\" drop";
         assert!(swap.contains(blocked), "{swap}");
@@ -1504,12 +1802,96 @@ mod tests {
         assert!(loads[5].contains("delete set inet vpn_countries a_listed4_0"));
         assert_eq!(loads.len(), 6);
         let allow = rule_input("allow", "DE", &[4443], &[]).unwrap();
-        let fresh = nft_loads(&allow, &["5.0.0.0/8".to_owned()], &[], &Loaded::default());
+        let listed = ["5.0.0.0/8".to_owned()];
+        let fresh = COUNTRIES
+            .nft_loads(&allow, &listed, &[], &Loaded::default())
+            .unwrap();
         let swap = &fresh[fresh.len() - 1];
         assert!(swap.contains("ip saddr @a_listed4_0 accept"));
         assert!(swap.ends_with(
             "meta l4proto { tcp, udp } th dport @a_ports counter name \"dropped\" drop\n"
         ));
+    }
+
+    #[test]
+    fn the_lockdowns_rules_have_a_table_chains_and_sets_of_their_own() {
+        let input = rule_input("allow", "DE", &[4443], &[]).unwrap();
+        let listed = ["203.0.113.0/24".to_owned()];
+        let loads = LOCKDOWN
+            .nft_loads(&input, &listed, &[], &Loaded::default())
+            .unwrap();
+        assert!(
+            loads[0].contains("table inet vpn_lockdown {")
+                && loads[0].contains("hook input priority filter - 9; policy accept;"),
+            "{}",
+            loads[0]
+        );
+        let countries = COUNTRIES
+            .nft_loads(&input, &listed, &[], &Loaded::default())
+            .unwrap();
+        assert!(countries[0].contains("hook input priority filter - 10; policy accept;"));
+        assert!(loads.iter().all(|load| !load.contains("vpn_countries")));
+        assert!(countries.iter().all(|load| !load.contains("vpn_lockdown")));
+
+        let script = LOCKDOWN.ipset_loads(&input, &listed, &[]);
+        assert!(script.contains("add lockdown-listed4-next 203.0.113.0/24\n"));
+        assert!(script.contains("swap lockdown-exempt6-next lockdown-exempt6\n"));
+        assert!(!script.contains("countries"));
+        let rules = LOCKDOWN.iptables_rules(Rule::Allow, 0, &[4443]);
+        assert!(rules.contains("-A VPN_LOCKDOWN -m set --match-set lockdown-listed4 src"));
+        assert!(rules.contains("-A VPN_LOCKDOWN -p udp -m multiport --dports 4443"));
+        assert!(rules.contains("-j VPN_LOCKDOWN_DROP\n") && !rules.contains("VPN_COUNTR"));
+    }
+
+    #[test]
+    fn exempt_networks_are_joined_and_a_long_list_continues_by_add_element() {
+        let exempt = [
+            net("10.1.0.0/16"),
+            net("192.0.2.0/25"),
+            net("192.0.2.128/25"),
+            net("2001:db8::/32"),
+        ];
+        let input = rule_input("block", "CN", &[443], &exempt).unwrap();
+        let loads = COUNTRIES
+            .nft_loads(&input, &[], &[], &Loaded::default())
+            .unwrap();
+        assert!(
+            loads[1].contains(
+                "\tset a_exempt4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { \
+                 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, \
+                 192.0.2.0/24, 192.168.0.0/16 }\n"
+            ),
+            "{}",
+            loads[1]
+        );
+        assert!(
+            loads[1].contains(
+                "\tset a_exempt6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { \
+                 ::1/128, 2001:db8::/32, fc00::/7, fe80::/10 }\n"
+            ),
+            "{}",
+            loads[1]
+        );
+        assert_eq!(loads.len(), 3);
+
+        let many: Vec<Network> = (0..4001)
+            .map(|n| net(&format!("198.18.{}.{}/32", (2 * n) / 256, (2 * n) % 256)))
+            .collect();
+        let input = rule_input("block", "CN", &[443], &many).unwrap();
+        let loads = COUNTRIES
+            .nft_loads(&input, &[], &[], &Loaded::default())
+            .unwrap();
+        assert!(loads[1].contains("\tset a_ports {") && !loads[1].contains("a_exempt4"));
+        assert!(loads[2].contains("\tset a_exempt4 {"), "{}", loads[2]);
+        assert_eq!(loads[2].matches(", ").count(), BATCH - 1);
+        assert!(
+            loads[3].starts_with("add element inet vpn_countries a_exempt4 { "),
+            "{}",
+            loads[3]
+        );
+        assert!(loads[3].contains("\tset a_exempt6 {"), "{}", loads[3]);
+        assert!(loads.iter().all(|load| !load.contains("auto-merge")));
+        assert_eq!(loads.len(), 5);
     }
 
     #[test]
@@ -1555,7 +1937,7 @@ mod tests {
             &[net("198.51.100.7/32"), net("2001:db8::/32")],
         )
         .unwrap();
-        let script = ipset_loads(
+        let script = COUNTRIES.ipset_loads(
             &input,
             &["5.0.0.0/8".to_owned()],
             &["2001:db9::/32".to_owned()],
@@ -1583,19 +1965,24 @@ mod tests {
 
     #[test]
     fn iptables_rules_drop_through_the_counting_chain_and_return_the_rest() {
-        let block = iptables_rules(Rule::Block, 0, &[443, 8443]);
+        let block = COUNTRIES.iptables_rules(Rule::Block, 0, &[443, 8443]);
         assert!(
             block.starts_with("*filter\n:VPN_COUNTRIES - [0:0]\n"),
             "{block}"
         );
         assert!(
-            block.contains("-A VPN_COUNTRIES -m set --match-set countries-exempt4 src -j RETURN\n")
+            block.contains(
+                "-A VPN_COUNTRIES -i lo -j RETURN\n\
+                 -A VPN_COUNTRIES -i vpns+ -j RETURN\n\
+                 -A VPN_COUNTRIES -m set --match-set countries-exempt4 src -j RETURN\n"
+            ),
+            "{block}"
         );
         assert!(block.contains(
             "-A VPN_COUNTRIES -p udp -m multiport --dports 443,8443 -m set --match-set countries-listed4 src -j VPN_COUNTRY_DROP\n"
         ));
         assert!(block.ends_with("COMMIT\n"));
-        let allow = iptables_rules(Rule::Allow, 1, &[443]);
+        let allow = COUNTRIES.iptables_rules(Rule::Allow, 1, &[443]);
         assert!(
             allow.contains("-A VPN_COUNTRIES -m set --match-set countries-listed6 src -j RETURN\n")
         );
@@ -1606,7 +1993,7 @@ mod tests {
         );
         assert!(!allow.contains("-j DROP"), "{allow}");
         let many: Vec<u16> = (1000..1016).collect();
-        let split = iptables_rules(Rule::Allow, 0, &many);
+        let split = COUNTRIES.iptables_rules(Rule::Allow, 0, &many);
         assert!(split.contains(
             "--dports 1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1011,1012,1013,1014 -j"
         ));

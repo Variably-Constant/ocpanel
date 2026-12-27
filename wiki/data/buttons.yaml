@@ -1,0 +1,152 @@
+# The buttons and tabs of the panel that show only an icon, each with the name
+# of its icon in src/icons.rs.
+
+# A page that names one of these in bold shows the icon in front of the name.
+# The name of a card stays as it is: "card **Restore a backup**".
+always:
+  Add a rule: PLUS
+  Add a tunnel: PLUS
+  Add a user: USER_PLUS
+  Add an admin: USER_PLUS
+  Add single sign-on app: PLUS
+  Apply the filters: MAGNIFYING_GLASS
+  Change settings: SLIDERS
+  Create group: PLUS
+  End this session: SIGN_OUT
+  Get a key file: DOWNLOAD_SIMPLE
+  Keep blocked until lifted: PUSH_PIN
+  Lift the block: ERASER
+  Reset authenticator: QR_CODE
+  Reset data used: ERASER
+  Save and download: FLOPPY_DISK
+  Save the allowance and last day: FLOPPY_DISK
+  Save the device check: FLOPPY_DISK
+  Set up authenticator: QR_CODE
+  Add Datadog: CHART_LINE
+  Add Splunk HEC: DATABASE
+  Add a JSON destination: CODE
+  Add a channel: PLUS
+  Add a directory: PLUS
+  Add a passkey: FINGERPRINT
+  Add a provider: PLUS
+  Add a server: PLUS
+  Add an LDAP directory: PLUS
+  Add an admin group: PLUS
+  Add as device: PLUS
+  Add syslog over TLS: TERMINAL_WINDOW
+  Add the witness: EYE
+  Allow again: ARROWS_CLOCKWISE
+  Allow this place: CHECK_CIRCLE
+  Approve: CHECK_CIRCLE
+  Block this address: PROHIBIT
+  Cancel the restore: X_CIRCLE
+  Change role: USER_GEAR
+  Check now: ARROWS_CLOCKWISE
+  Download a backup: DOWNLOAD_SIMPLE
+  Email the kit: ENVELOPE_SIMPLE
+  End the lockdown: LOCK_OPEN
+  Export as CSV: DOWNLOAD_SIMPLE
+  Forget: TRASH
+  Grant access: SHIELD_CHECK
+  Groups of the selected: USERS_THREE
+  Issue a certificate: STAMP
+  Known networks: LIST_BULLETS
+  Lift the lock: LOCK_OPEN
+  Lock down: LOCK
+  Lock the selected: LOCK
+  Make a service token: PLUS
+  Make a token: PLUS
+  Make an API token: PLUS
+  New folder: PLUS
+  New password: PASSWORD
+  New pre-shared key: KEY
+  New secret: KEY
+  New token: KEY
+  Open its panel: SIGN_IN
+  Print: PRINTER
+  Promote this server: CROWN
+  Pull from Google Workspace: DOWNLOAD_SIMPLE
+  Pull now: ARROWS_CLOCKWISE
+  Refuse: PROHIBIT
+  Remove: TRASH
+  Remove the key: TRASH
+  Remove the selected: TRASH
+  Rename: PENCIL_SIMPLE
+  Renew: ARROWS_CLOCKWISE
+  Replace now: ARROWS_CLOCKWISE
+  Reset data of the selected: ERASER
+  Reset password: PASSWORD
+  Reset second factor: SHIELD_SLASH
+  Restart ocserv: POWER
+  Restore a backup: UPLOAD_SIMPLE
+  Revoke: X_CIRCLE
+  Save and apply: FLOPPY_DISK
+  Save settings: FLOPPY_DISK
+  Save these settings: FLOPPY_DISK
+  Send a test: PAPER_PLANE_TILT
+  Set the CA: UPLOAD_SIMPLE
+  Set up an authenticator app: QR_CODE
+  Sign-in choice: SIGN_IN
+  Test: CHECK_CIRCLE
+  Unban: ERASER
+  Unlock: LOCK_OPEN
+  Unlock the selected: LOCK_OPEN
+  Upload files: UPLOAD_SIMPLE
+  Vacation: AIRPLANE_TILT
+
+# These names also stand on buttons with words or belong to other programs. A
+# page shows the icon only where it uses the shortcode ui, as in
+# {{< ui "Save" >}}. A second word gives another icon, for a name that has two:
+# {{< ui "Save" "CHECK_CIRCLE" >}}.
+marked:
+  Add: PLUS
+  Apply: CHECK_CIRCLE
+  Archive all: ARCHIVE
+  Block: PROHIBIT
+  Change: PENCIL_SIMPLE
+  Clear: X_CIRCLE
+  Clear all: X_CIRCLE
+  Copy: COPY
+  Delete: TRASH
+  Discard: X_CIRCLE
+  Disconnect: SIGN_OUT
+  Download: DOWNLOAD_SIMPLE
+  Edit: PENCIL_SIMPLE
+  Events: PULSE
+  Groups: USERS_THREE
+  Linked sign-ins: ID_CARD
+  Lock: LOCK
+  Save: FLOPPY_DISK
+  Turn off: TOGGLE_RIGHT
+  Turn on: TOGGLE_LEFT
+
+# The tabs of the page Settings, and of the settings of a user or a group. The
+# icon stands in front of the name after the word tab, as in "the tab **DNS**",
+# and where a page uses the shortcode ui.
+tabs:
+  Addresses and routes: WALL
+  Speed and traffic: GAUGE
+  Sessions: PLUGS
+  What sessions get: EYE
+  DNS: ADDRESS_BOOK
+  Web proxy: SIGNPOST
+  Messages: CHAT_CENTERED_TEXT
+  Connections: PLUGS
+  Bans: PROHIBIT
+  Attack protection: SHIELD_WARNING
+  Load balancer: ARROWS_SPLIT
+  Cisco clients: DEVICES
+  Sign-in: SIGN_IN
+  Groups at sign-in: USERS_THREE
+  RADIUS: DATABASE
+  Single sign-on (OIDC): KEY
+  Device check: LAPTOP
+  Tunnel and firewall: WALL
+  Domain names in rules: TREE_STRUCTURE
+  Intrusion detection: EYE
+  Dynamic DNS: GLOBE_HEMISPHERE_WEST
+  Quotas: CHART_PIE_SLICE
+  Onboarding: USER_PLUS
+  User portal: APP_WINDOW
+  Metrics: CHART_LINE
+  Backups: ARCHIVE

@@ -40,10 +40,15 @@ pub struct Block {
     pub since: u64,
     /// When it lifts, in Unix seconds; none for a block that stays.
     pub until: Option<u64>,
-    /// The admin who made it, or `AUTOMATIC`.
+    /// The admin who made it, `AUTOMATIC`, or the name of the server whose
+    /// block it follows.
     pub by: String,
     /// Why, as the Bans page shows it.
     pub reason: String,
+    /// The ID of the server whose block it follows, as `crate::guard` knows
+    /// the server; none for a block of this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// When an address is blocked by itself: after `bans` bans of it within
@@ -116,19 +121,25 @@ impl Blocklist {
     /// The block that overlaps `network`, if one does: the firewall's sets
     /// contain no two networks that share an address.
     pub fn overlapping(&self, network: &Network) -> Result<Option<&Block>, String> {
-        let (first, last) = network.edges();
         for block in &self.blocks {
-            let blocked = Network::parse(&block.network)?;
-            let (blocked_first, blocked_last) = blocked.edges();
-            if blocked.contains(first)
-                || blocked.contains(last)
-                || network.contains(blocked_first)
-                || network.contains(blocked_last)
-            {
+            if Network::parse(&block.network)?.overlaps(network) {
                 return Ok(Some(block));
             }
         }
         Ok(None)
+    }
+
+    /// Puts `blocks`, of which no two overlap, in place of the list and saves
+    /// it; the ones it had.
+    pub fn replace(&mut self, blocks: Vec<Block>) -> Result<Vec<Block>, String> {
+        let before = std::mem::replace(&mut self.blocks, blocks);
+        match self.save() {
+            Ok(()) => Ok(before),
+            Err(error) => {
+                self.blocks = before;
+                Err(error)
+            }
+        }
     }
 
     /// Adds `block`, which no other block may overlap, and saves the list.
@@ -160,8 +171,9 @@ impl Blocklist {
     }
 
     /// Makes the block of `network` stay until it is lifted, adding `note`
-    /// to its reason; whether there was one.
-    pub fn keep(&mut self, network: &str, note: &str) -> Result<bool, String> {
+    /// to its reason; whether there was one. One that follows another
+    /// server's becomes a block of the admin `by`.
+    pub fn keep(&mut self, network: &str, by: &str, note: &str) -> Result<bool, String> {
         let Some(block) = self
             .blocks
             .iter_mut()
@@ -171,6 +183,9 @@ impl Blocklist {
         };
         block.until = None;
         block.reason = format!("{}; {note}", block.reason);
+        if block.server.take().is_some() {
+            block.by = by.to_owned();
+        }
         self.save()?;
         Ok(true)
     }
@@ -226,6 +241,7 @@ impl Blocklist {
             until: Some(now + self.auto.duration),
             by: AUTOMATIC.to_owned(),
             reason: format!("banned {count} times within {}", hours_text(window / 3600)),
+            server: None,
         }))
     }
 
@@ -256,6 +272,7 @@ mod tests {
             until,
             by: "alex".to_owned(),
             reason: "by hand".to_owned(),
+            server: None,
         }
     }
 
@@ -278,12 +295,42 @@ mod tests {
         let lifted = list.expire(1000).unwrap();
         assert_eq!(lifted.len(), 1);
         assert_eq!(lifted[0].network, "192.0.2.7/32");
-        assert!(list.keep("2001:db8:1::/48", "kept by sam").unwrap());
-        assert!(!list.keep("192.0.2.7/32", "kept by sam").unwrap());
+        assert!(list.keep("2001:db8:1::/48", "sam", "kept by sam").unwrap());
+        assert!(!list.keep("192.0.2.7/32", "sam", "kept by sam").unwrap());
         assert_eq!(list.blocks()[0].reason, "by hand; kept by sam");
+        assert_eq!(list.blocks()[0].by, "alex");
         assert!(list.remove("2001:db8:1::/48").unwrap().is_some());
         assert!(list.remove("2001:db8:1::/48").unwrap().is_none());
         assert!(Blocklist::open(&path, RULING).unwrap().blocks().is_empty());
+    }
+
+    #[test]
+    fn a_kept_block_of_another_server_becomes_the_admin_s_own() {
+        let dir = TestDir::new();
+        let path = dir.path().join("blocklist.json");
+        let mut list = Blocklist::open(&path, RULING).unwrap();
+        let own = block("192.0.2.7/32", None);
+        let theirs = Block {
+            by: "vpn-2".to_owned(),
+            server: Some("an-id".to_owned()),
+            ..block("198.51.100.4/32", Some(5000))
+        };
+        let before = list.replace(vec![own.clone(), theirs.clone()]).unwrap();
+        assert_eq!(before, []);
+        let mut list = Blocklist::open(&path, RULING).unwrap();
+        assert_eq!(list.blocks(), [own.clone(), theirs.clone()]);
+        assert!(list.keep("198.51.100.4/32", "sam", "kept by sam").unwrap());
+        let kept = Block {
+            by: "sam".to_owned(),
+            reason: "by hand; kept by sam".to_owned(),
+            until: None,
+            server: None,
+            ..theirs
+        };
+        assert_eq!(list.blocks()[1], kept);
+        assert_eq!(list.replace(vec![own.clone()]).unwrap(), [own, kept]);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("server"), "{text}");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Status {
-    /// occtl could not reach the server.
+    /// occtl could not connect to the server.
     Offline,
     Online {
         /// When the server started, in Unix seconds.
@@ -28,7 +28,7 @@ pub enum Status {
 }
 
 /// What `occtl show status` reports of its current statistics period, which
-/// ocserv begins again at every stats-reset-time.
+/// ocserv begins again at every server-stats-reset-time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Period {
@@ -70,6 +70,9 @@ pub struct Session {
     pub remote_ip: Option<String>,
     pub vpn_ipv4: Option<String>,
     pub vpn_ipv6: Option<String>,
+    /// The server's own addresses at the other end of the session's tunnel.
+    pub server_ipv4: Option<String>,
+    pub server_ipv6: Option<String>,
     pub user_agent: Option<String>,
     pub hostname: Option<String>,
     /// When the client connected, in Unix seconds.
@@ -79,12 +82,25 @@ pub struct Session {
     pub received: Option<u64>,
     /// Bytes the server sent to the client through the tunnel.
     pub sent: Option<u64>,
-    /// Whether the session carries its traffic over UDP (DTLS) as well as TCP.
+    /// Whether the session sends its traffic over udp (dtls) as well as tcp.
     pub udp: bool,
+    /// The key exchange of the session's TLS as occtl names it in the
+    /// cipher suite, such as `ECDHE-SECP256R1`; none when occtl gives no
+    /// cipher suite.
+    pub tls_group: Option<String>,
     /// How the session signed in, which occtl does not report: the helper
     /// takes it from the session's connect event, as AUTH_METHOD named it.
     #[serde(default)]
     pub method: Option<String>,
+    /// The device whose certificate the client presented, which occtl does
+    /// not report: the helper takes it from what the device check noted.
+    #[serde(default)]
+    pub device: Option<crate::devicecheck::SessionDevice>,
+    /// What names the sign-in the session belongs to: the same each time the
+    /// client connects with the cookie of that sign-in. A digest, from which
+    /// the cookie cannot be made.
+    #[serde(default)]
+    pub sign_in: Option<String>,
 }
 
 /// An address ocserv has banned, as `occtl show ip bans` reports it.
@@ -97,6 +113,9 @@ pub struct Ban {
     /// Seconds until the ban lifts: exact below an hour, to the minute below
     /// two days, to the day beyond; none when occtl could not tell.
     pub lifts_in: Option<u64>,
+    /// Whether ocserv refuses the address. It lists an address of the
+    /// server's own networks too, but lets it connect.
+    pub refused: bool,
 }
 
 /// An address with ban points, banned or not, as `occtl show ip ban points`
@@ -112,7 +131,7 @@ pub struct BanPoints {
 #[cfg(any(unix, test))]
 const NO_GROUP: &str = "(none)";
 
-/// Reads `occtl --json show status`. A server occtl cannot reach prints only
+/// Reads `occtl --json show status`. A server occtl cannot connect to prints only
 /// `"Status": "offline"`.
 #[cfg(any(unix, test))]
 pub fn parse_status(json: &str) -> Result<Status, String> {
@@ -132,8 +151,22 @@ pub fn parse_status(json: &str) -> Result<Status, String> {
     }
 }
 
+/// Reads the ID of the server's main process from `occtl --json show status`;
+/// none while occtl cannot connect to the server.
+#[cfg(any(unix, test))]
+pub fn parse_process(json: &str) -> Result<Option<u64>, String> {
+    let value: Value = serde_json::from_str(json)
+        .map_err(|error| format!("occtl's status is not JSON: {error}"))?;
+    let fields = object(&value, "status")?;
+    match required_text(fields, "Status")?.as_str() {
+        "online" => Ok(Some(required_number(fields, "Server PID")?)),
+        "offline" => Ok(None),
+        other => Err(format!("occtl reports an unknown server state '{other}'")),
+    }
+}
+
 /// Reads the statistics period from `occtl --json show status`; none while
-/// occtl cannot reach the server. Only the metrics read it, so a figure a
+/// occtl cannot connect to the server. Only the metrics read it, so a figure a
 /// later ocserv renames fails a scrape and leaves the dashboard alone.
 #[cfg(any(unix, test))]
 pub fn parse_period(json: &str) -> Result<Option<Period>, String> {
@@ -177,19 +210,58 @@ pub fn parse_sessions(json: &str) -> Result<Vec<Session>, String> {
                 remote_ip: text(fields, "Remote IP")?,
                 vpn_ipv4: text(fields, "IPv4")?,
                 vpn_ipv6: text(fields, "IPv6")?,
+                server_ipv4: text(fields, "P-t-P IPv4")?,
+                server_ipv6: text(fields, "P-t-P IPv6")?,
                 user_agent: text(fields, "User-Agent")?,
                 hostname: text(fields, "Hostname")?,
                 connected_at: required_number(fields, "raw_connected_at")?,
                 received: number(fields, "RX")?,
                 sent: number(fields, "TX")?,
                 udp: text(fields, "DTLS cipher")?.is_some(),
+                tls_group: text(fields, "TLS ciphersuite")?
+                    .as_deref()
+                    .and_then(key_exchange_of),
                 method: None,
+                device: None,
+                sign_in: match text(fields, "Full session")? {
+                    Some(name) => Some(name),
+                    None => text(fields, "Session")?,
+                },
             })
         })
         .collect()
 }
 
-/// Reads `occtl --json show ip bans`, which lists only the bans in force.
+/// The key exchange in a GnuTLS session description, such as
+/// `ECDHE-SECP256R1` in
+/// `(TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)`: its
+/// second part, which comes whole however short occtl cuts the description.
+#[cfg(any(unix, test))]
+fn key_exchange_of(suite: &str) -> Option<String> {
+    let part = suite.split(")-(").nth(1)?;
+    let bare = part.trim_matches(|character| character == '(' || character == ')');
+    (!bare.is_empty()).then(|| bare.to_owned())
+}
+
+/// The key exchange groups in `gnutls-cli --list --priority`'s output, in
+/// its order, which is the order of preference: the names on its `Groups:`
+/// line, such as `GROUP-SECP256R1`.
+#[cfg(any(unix, test))]
+pub fn parse_groups(listing: &str) -> Result<Vec<String>, String> {
+    let line = listing
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Groups:"))
+        .ok_or_else(|| "gnutls-cli listed no key exchange groups".to_owned())?;
+    Ok(line
+        .split(',')
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Reads `occtl --json show ip bans`, which lists only the bans in force and
+/// does not say which addresses ocserv lets connect, so each reads as refused.
 #[cfg(any(unix, test))]
 pub fn parse_bans(json: &str) -> Result<Vec<Ban>, String> {
     records(json, "ban list")?
@@ -203,6 +275,7 @@ pub fn parse_bans(json: &str) -> Result<Vec<Ban>, String> {
                     Some(left) => time_left(&left)?,
                     None => None,
                 },
+                refused: true,
             })
         })
         .collect()
@@ -314,6 +387,10 @@ fn required_number(fields: &Map<String, Value>, key: &str) -> Result<u64, String
 /// What the panel requests from the VPN server.
 pub trait Control: Send {
     fn status(&mut self) -> Result<Status, String>;
+    /// Whether the program file ocserv runs from was replaced after ocserv
+    /// started, as an update replaces it. ocserv starts a process from that
+    /// file for each new client, so none can connect until it restarts.
+    fn replaced(&mut self) -> Result<bool, String>;
     /// The current statistics period; none while the server is offline.
     fn period(&mut self) -> Result<Option<Period>, String>;
     fn sessions(&mut self) -> Result<Vec<Session>, String>;
@@ -332,6 +409,9 @@ pub trait Control: Send {
     fn unban(&mut self, address: &str) -> Result<bool, String>;
     /// Makes ocserv read its configuration file again; sessions stay.
     fn reload(&mut self) -> Result<(), String>;
+    /// The key exchange groups the TLS priority string `priorities` enables,
+    /// preferred first, as this host's GnuTLS, which ocserv uses, names them.
+    fn tls_groups(&mut self, priorities: &str) -> Result<Vec<String>, String>;
 }
 
 /// A VPN server that replies from memory, for the tests and the
@@ -342,6 +422,14 @@ pub struct Fake {
     pub sessions: Vec<Session>,
     pub bans: Vec<Ban>,
     pub points: Vec<BanPoints>,
+    /// Whether its status is that of a server that does not run.
+    pub offline: bool,
+    /// Whether an update replaced its program file.
+    pub replaced: bool,
+    /// How often it was told to end sessions.
+    pub endings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How often it was told to read its configuration again.
+    pub reloads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -358,13 +446,18 @@ impl Fake {
             remote_ip: Some(remote.to_owned()),
             vpn_ipv4: Some(vpn.to_owned()),
             vpn_ipv6: None,
+            server_ipv4: Some("192.168.255.1".to_owned()),
+            server_ipv6: None,
             user_agent: None,
             hostname: None,
             connected_at: up_since + 60,
             received: Some(0),
             sent: Some(0),
             udp: false,
+            tls_group: Some("ECDHE-SECP256R1".to_owned()),
             method: None,
+            device: None,
+            sign_in: Some(format!("sign-in-{id}")),
         };
         let mut alex = session(245, "alex", None, "203.0.113.20", "192.168.255.2");
         alex.user_agent = Some("Open AnyConnect VPN Agent v9.12".to_owned());
@@ -381,6 +474,7 @@ impl Fake {
             address: address.to_owned(),
             score,
             lifts_in: Some(lifts_in),
+            refused: true,
         };
         let bans = vec![
             ban("203.0.113.250", 92, 4 * 60 + 12),
@@ -404,13 +498,25 @@ impl Fake {
             sessions: vec![alex, sam],
             bans,
             points,
+            offline: false,
+            replaced: false,
+            endings: std::sync::Arc::default(),
+            reloads: std::sync::Arc::default(),
         }
+    }
+
+    fn note_ending(&self) {
+        self.endings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 #[cfg(any(test, debug_assertions))]
 impl Control for Fake {
     fn status(&mut self) -> Result<Status, String> {
+        if self.offline {
+            return Ok(Status::Offline);
+        }
         Ok(Status::Online {
             up_since: self.up_since,
             active_sessions: u64::try_from(self.sessions.len())
@@ -446,12 +552,17 @@ impl Control for Fake {
     }
 
     fn end_session(&mut self, id: u64) -> Result<bool, String> {
+        self.note_ending();
         let before = self.sessions.len();
         self.sessions.retain(|session| session.id != id);
         Ok(self.sessions.len() < before)
     }
 
     fn end_user_sessions(&mut self, user: &str) -> Result<bool, String> {
+        self.note_ending();
+        if self.offline {
+            return Err("the VPN server does not run".to_owned());
+        }
         let before = self.sessions.len();
         self.sessions.retain(|session| session.user != user);
         Ok(self.sessions.len() < before)
@@ -481,8 +592,32 @@ impl Control for Fake {
         }
     }
 
+    fn replaced(&mut self) -> Result<bool, String> {
+        Ok(self.replaced)
+    }
+
     fn reload(&mut self) -> Result<(), String> {
+        self.reloads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The groups GnuTLS 3.8.14 lists for the image's default priorities.
+    fn tls_groups(&mut self, _priorities: &str) -> Result<Vec<String>, String> {
+        Ok([
+            "GROUP-SECP256R1",
+            "GROUP-SECP384R1",
+            "GROUP-SECP521R1",
+            "GROUP-X25519",
+            "GROUP-X448",
+            "GROUP-FFDHE2048",
+            "GROUP-FFDHE3072",
+            "GROUP-FFDHE4096",
+            "GROUP-FFDHE6144",
+            "GROUP-FFDHE8192",
+        ]
+        .map(str::to_owned)
+        .to_vec())
     }
 }
 
@@ -493,9 +628,11 @@ pub use runner::Occtl;
 mod runner {
     use super::{
         Ban, BanPoints, Control, Period, Session, Status, parse_ban_points, parse_bans,
-        parse_period, parse_sessions, parse_status,
+        parse_groups, parse_period, parse_process, parse_sessions, parse_status,
     };
     use crate::command::{self, Ran};
+    use std::io::ErrorKind;
+    use std::os::unix::ffi::OsStrExt;
 
     /// ocserv's control tool, run as the helper's own child.
     pub struct Occtl;
@@ -530,10 +667,30 @@ mod runner {
         terminated(&ran, what)
     }
 
+    /// Whether the program file that the process `process` runs from is no
+    /// longer in its place, which Linux shows as ` (deleted)` behind the
+    /// file's name; false once the process has ended.
+    pub(super) fn program_gone(process: u64) -> Result<bool, String> {
+        let link = format!("/proc/{process}/exe");
+        match std::fs::read_link(&link) {
+            Ok(program) => Ok(program.as_os_str().as_bytes().ends_with(b" (deleted)")),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!("{link}: {error}")),
+        }
+    }
+
     impl Control for Occtl {
         fn status(&mut self) -> Result<Status, String> {
             let ran = occtl(&["--json", "show", "status"])?;
             parse_status(&ran.stdout).map_err(|error| ran.failed(&error))
+        }
+
+        fn replaced(&mut self) -> Result<bool, String> {
+            let ran = occtl(&["--json", "show", "status"])?;
+            match parse_process(&ran.stdout).map_err(|error| ran.failed(&error))? {
+                Some(process) => program_gone(process),
+                None => Ok(false),
+            }
         }
 
         fn period(&mut self) -> Result<Option<Period>, String> {
@@ -590,6 +747,14 @@ mod runner {
                 return Ok(());
             }
             Err(ran.failed("occtl could not reload the server"))
+        }
+
+        fn tls_groups(&mut self, priorities: &str) -> Result<Vec<String>, String> {
+            let ran = crate::gnutls::run("gnutls-cli", &["--list", "--priority", priorities])?;
+            if !ran.status.success() {
+                return Err(ran.failed("gnutls-cli could not read ocserv's TLS priorities"));
+            }
+            parse_groups(&ran.stdout).map_err(|error| ran.failed(&error))
         }
     }
 }
@@ -673,23 +838,66 @@ mod tests {
                 remote_ip: Some("203.0.113.20".to_owned()),
                 vpn_ipv4: Some("192.168.255.2".to_owned()),
                 vpn_ipv6: None,
+                server_ipv4: Some("192.168.255.1".to_owned()),
+                server_ipv6: None,
                 user_agent: Some("Open AnyConnect VPN Agent v9.12".to_owned()),
                 hostname: Some("laptop".to_owned()),
                 connected_at: 1_795_669_200,
                 received: Some(421_337),
                 sent: Some(9_002_313),
                 udp: true,
+                tls_group: Some("ECDHE-SECP256R1".to_owned()),
                 method: None,
+                device: None,
+                sign_in: Some("4dBd3Rk1".to_owned()),
             }
         );
         let sam = &sessions[1];
+        assert_eq!(sam.sign_in, None);
         assert_eq!(sam.group.as_deref(), Some("staff"));
         assert_eq!(sam.vpn_ipv6.as_deref(), Some("fd3e:7a0c:5b19::2"));
+        assert_eq!(sam.server_ipv6.as_deref(), Some("fd3e:7a0c:5b19::1"));
+        assert_eq!(sam.server_ipv4, None);
         assert_eq!(
             (sam.remote_ip.as_deref(), sam.received, sam.sent),
             (None, None, None)
         );
         assert!(!sam.udp);
+        assert_eq!(sam.tls_group, None);
+    }
+
+    #[test]
+    fn a_cipher_suite_cut_short_still_names_its_key_exchange() {
+        assert_eq!(
+            key_exchange_of("(TLS1.3)-(ECDHE-SECP256R1)-(ECDSA-SECP256R1-SHA256)-(AES-256-GC")
+                .as_deref(),
+            Some("ECDHE-SECP256R1")
+        );
+        assert_eq!(
+            key_exchange_of(
+                "(TLS1.3-X.509)-(HYBRID-X25519-MLKEM768)-(ECDSA-SECP384R1-SHA384)-(AES-256-GCM)"
+            )
+            .as_deref(),
+            Some("HYBRID-X25519-MLKEM768")
+        );
+        assert_eq!(key_exchange_of("(TLS1.3)"), None);
+    }
+
+    #[test]
+    fn gnutls_cli_s_groups_are_read_in_its_order() {
+        let listing = "Cipher suites for NORMAL\n\
+            TLS_AES_256_GCM_SHA384\t0x13, 0x02\tTLS1.3\n\n\
+            Protocols: VERS-TLS1.3, VERS-TLS1.2\n\
+            Groups: GROUP-SECP256R1, GROUP-SECP384R1, GROUP-X25519\n\
+            PK-signatures: SIGN-ML-DSA-44, SIGN-RSA-SHA256\n";
+        assert_eq!(
+            parse_groups(listing).unwrap(),
+            ["GROUP-SECP256R1", "GROUP-SECP384R1", "GROUP-X25519"]
+        );
+        assert_eq!(
+            parse_groups("Protocols: VERS-TLS1.3\n").unwrap_err(),
+            "gnutls-cli listed no key exchange groups"
+        );
     }
 
     #[test]
@@ -739,14 +947,48 @@ mod tests {
                 banned_addresses: 1,
             }
         );
+        assert_eq!(parse_process(json).unwrap(), Some(12));
     }
 
     #[test]
-    fn a_server_occtl_cannot_reach_is_offline() {
-        assert_eq!(
-            parse_status("{\n    \"Status\":  \"offline\"\n  }\n").unwrap(),
-            Status::Offline
-        );
+    fn a_server_occtl_cannot_connect_to_is_offline() {
+        let offline = "{\n    \"Status\":  \"offline\"\n  }\n";
+        assert_eq!(parse_status(offline).unwrap(), Status::Offline);
+        assert_eq!(parse_process(offline).unwrap(), None);
+    }
+
+    /// Runs a copy of the host's `sleep` and puts another copy in its place,
+    /// as a package's update does with ocserv.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_replaced_under_its_process_is_gone() {
+        let dir = crate::testdir::TestDir::new();
+        let program = dir.path().join("sleep");
+        let newer = dir.path().join("sleep.new");
+        let own = std::fs::canonicalize("/bin/sleep").unwrap();
+        std::fs::copy(&own, &program).unwrap();
+        std::fs::copy(&own, &newer).unwrap();
+        let mut child = loop {
+            match std::process::Command::new(&program).arg("60").spawn() {
+                Ok(child) => break child,
+                // A process that another test starts at this moment still
+                // has the copy open for writing.
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("{}: {error}", program.display()),
+            }
+        };
+        let process = u64::from(child.id());
+        let before = runner::program_gone(process);
+        std::fs::rename(&newer, &program).unwrap();
+        let after = runner::program_gone(process);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(before, Ok(false));
+        assert_eq!(after, Ok(true));
+        let no_process = u64::from(u32::MAX);
+        assert_eq!(runner::program_gone(no_process), Ok(false));
     }
 
     #[test]
@@ -859,11 +1101,13 @@ mod tests {
                     address: "203.0.113.250".to_owned(),
                     score: 92,
                     lifts_in: Some(252),
+                    refused: true,
                 },
                 Ban {
                     address: "2001:db8:4:2::".to_owned(),
                     score: 80,
                     lifts_in: Some(3600 + 53 * 60),
+                    refused: true,
                 },
             ]
         );

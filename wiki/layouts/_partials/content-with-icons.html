@@ -1,0 +1,16 @@
+{{- /* A page's content, with the panel's icons in front of the names of its buttons and tabs, as data/buttons.yaml lists them. */ -}}
+{{- $content := string .Content -}}
+{{- $content = replace $content "card <strong>" "card <strong class=\"ui-card\">" -}}
+{{- range $name, $icon := hugo.Data.buttons.always -}}
+  {{- $bold := printf "<strong>%s</strong>" (htmlEscape $name) -}}
+  {{- if strings.Contains $content $bold -}}
+    {{- $content = replace $content $bold (string (partial "named-button.html" (dict "name" $name "icon" $icon))) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $name, $icon := hugo.Data.buttons.tabs -}}
+  {{- $bold := printf "tab <strong>%s</strong>" (htmlEscape $name) -}}
+  {{- if strings.Contains $content $bold -}}
+    {{- $content = replace $content $bold (printf "tab %s" (string (partial "named-button.html" (dict "name" $name "icon" $icon)))) -}}
+  {{- end -}}
+{{- end -}}
+{{- $content | safeHTML -}}

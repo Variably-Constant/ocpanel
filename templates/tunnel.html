@@ -1,0 +1,60 @@
+{% extends "shell.html" %}
+{% block content %}
+<div class="page-h"><div><p class="crumb"><a href="/sites">Sites</a></p><h1 class="h1">{{ name }}</h1><p class="sub">{{ sub }}</p></div>
+{% if dialog.is_some() %}<div class="act-row">
+<form method="post" action="/sites/tunnels/switch"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ id }}">{% if on %}<input type="hidden" name="on" value="off"><button class="btn btn-icon" type="submit" aria-label="Turn off {{ name }}" data-tip="Turn off"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_RIGHT }}"></path></svg></button>{% else %}<input type="hidden" name="on" value="on"><button class="btn btn-icon" type="submit" aria-label="Turn on {{ name }}" data-tip="Turn on"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_LEFT }}"></path></svg></button>{% endif %}</form>
+<button class="btn btn-icon" type="button" commandfor="tunnel-dialog" command="show-modal" aria-label="Change {{ name }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+{% if with_key %}<button class="btn btn-icon" type="button" commandfor="tunnel-key-dialog" command="show-modal" aria-label="New pre-shared key for {{ name }}" data-tip="New pre-shared key"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEY }}"></path></svg></button>{% endif %}
+<button class="btn btn-danger btn-icon" type="button" commandfor="tunnel-remove-dialog" command="show-modal" aria-label="Remove {{ name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+</div>{% endif %}</div>
+{% for notice in notices %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endfor %}
+{% if !keys.is_empty() %}<section class="card" aria-labelledby="made-key-title">
+<div class="card-h"><h2 class="card-t" id="made-key-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::KEY }}"></path></svg>New pre-shared key</h2><span class="pill pill-warn">Shown only now</span></div>
+<div class="card-b stack"><p class="empty">Copy it into the gateway now. The panel cannot show it again.</p>
+{% for made in keys %}<div>{% if let Some(place) = made.place %}<div class="cell-sub">{{ place }}</div>{% endif %}<div class="copy-row"><pre class="code" id="made-key-{{ loop.index }}">{{ made.key }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="made-key-{{ loop.index }}" aria-label="Copy the key" data-tip="Copy the key" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></div></div>{% endfor %}
+</div>
+</section>{% endif %}
+<section class="card" aria-labelledby="state-title">
+<div class="card-h"><h2 class="card-t" id="state-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PULSE }}"></path></svg>State</h2><span class="pill {{ health.class }}">{{ health.word }}</span></div>
+{% if !health.words.is_empty() %}<p class="card-b empty">{{ health.words }}</p>{% endif %}
+{% if let Some(since) = health.since %}<div class="card-b"><dl class="kv"><dt>Since</dt><dd><time datetime="{{ since.iso }}" data-local-time="">{{ since.text }} UTC</time></dd>
+{% if let Some(up) = up %}
+<dt>Gateway</dt><dd class="mono">{{ up.there }}</dd>
+<dt>This server</dt><dd class="mono">{{ up.here }}</dd>
+<dt>IDs</dt><dd>The gateway signed in as <span class="mono">{{ up.their_id }}</span>, this server as <span class="mono">{{ up.own_id }}</span></dd>
+{% for phase in up.phases %}<dt>{{ phase.label }}</dt><dd>{{ phase.cipher }}{% if let Some(pill) = phase.exchange %}, {{ pill.label }} {% include "standing_pill.html" %}{% else %}, keys from the first phase{% endif %}</dd>{% endfor %}
+<dt>Traffic</dt><dd>{{ up.received }} from the gateway, {{ up.sent }} to it</dd>
+{% if up.translated %}<dt>Address translation</dt><dd>Between the two ends; the tunnel uses UDP port 4500</dd>{% endif %}
+{% endif %}</dl></div>{% endif %}
+</section>
+<section class="card" aria-labelledby="gateway-title">
+<div class="card-h"><h2 class="card-t" id="gateway-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::HARD_DRIVES }}"></path></svg>Settings of the gateway</h2><a class="btn btn-sm btn-icon" href="{{ steps }}" target="_blank" rel="noopener noreferrer" aria-label="Steps for each gateway in the documentation" data-tip="Steps in the documentation"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::BOOK_OPEN }}"></path></svg></a></div>
+<div class="card-b gateway-parts">{% for part in parts %}{% let outer = loop.index %}<div><h3 class="label">{{ part.heading }}</h3><dl class="kv">{% for field in part.fields %}<dt>{{ field.name }}</dt><dd>{% if field.typed %}<span class="copy-row"><span class="mono" id="gateway-{{ outer }}-{{ loop.index }}">{{ field.value }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="gateway-{{ outer }}-{{ loop.index }}" aria-label="Copy {{ field.value }}" data-tip="Copy" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></span>{% else %}{{ field.value }}{% endif %}</dd>{% endfor %}</dl></div>{% endfor %}</div>
+{% if let Some(ca) = made_by %}<div class="card-b"><h3 class="label">CA of this server's certificate</h3><p class="hint">Import it into the gateway, which then trusts this server's certificate.</p><div class="copy-row"><pre class="code" id="tunnel-ca">{{ ca }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="tunnel-ca" aria-label="Copy the CA certificate" data-tip="Copy" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></div></div>{% endif %}
+</section>
+<section class="card" aria-labelledby="tunnel-title">
+<div class="card-h"><h2 class="card-t" id="tunnel-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SLIDERS }}"></path></svg>Settings here</h2></div>
+<div class="card-b"><dl class="kv">{% for (label, value) in settings %}<dt>{{ label }}</dt><dd class="wrap-any">{{ value }}</dd>{% endfor %}
+{% for ends in certificates %}<dt>{{ ends.label }}</dt><dd>{% match ends.at %}{% when Ok(at) %}<span{% if let Some(class) = ends.class %} class="pill {{ class }}"{% endif %}>{{ ends.word }} <time datetime="{{ at.iso }}" data-local-time="date">{{ at.text }} UTC</time></span>{% when Err(why) %}{{ why }}{% endmatch %}</dd>{% endfor %}
+<dt>Added</dt><dd>By {{ by }}, <time datetime="{{ added.iso }}" data-local-time="">{{ added.text }} UTC</time></dd></dl></div>
+<p class="card-b hint">The <a href="/firewall">firewall</a>'s rules apply to the traffic in both directions.</p>
+</section>
+{% if let Some(dialog) = dialog %}{% include "tunnel_dialog.html" %}
+{% if with_key %}<dialog class="card modal" id="tunnel-key-dialog" aria-labelledby="tunnel-key-title">
+<form method="post" action="/sites/tunnels/keys"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ id }}">
+<div class="card-h"><h2 class="card-t" id="tunnel-key-title">New pre-shared key?</h2></div>
+<p class="card-b empty">The tunnel is down until the gateway has the new key too.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="tunnel-key-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make a new key</button></div>
+</form>
+</dialog>{% endif %}
+<dialog class="card modal" id="tunnel-remove-dialog" aria-labelledby="tunnel-remove-title">
+<form method="post" action="/sites/tunnels/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ id }}">
+<div class="card-h"><h2 class="card-t" id="tunnel-remove-title">Remove {{ name }}?</h2></div>
+<p class="card-b empty">The tunnel ends and its keys are deleted. The gateway's settings stay as they are.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="tunnel-remove-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog>
+{% endif %}
+{% endblock %}

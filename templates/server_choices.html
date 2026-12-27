@@ -1,0 +1,3 @@
+{% macro choices(spots) %}<fieldset class="field field-span choices"><legend class="label">Servers</legend>
+<div class="chips">{% for spot in spots.iter() %}<label class="pick"><input type="checkbox" name="server" value="{{ spot.id }}"{% if spot.fixed.is_some() %} disabled{% else if spot.picked %} checked{% endif %}> {{ spot.name }}</label>{% endfor %}</div>
+{% for spot in spots.iter() %}{% if let Some(why) = spot.fixed %}<p class="hint">{{ spot.name }}: {{ why }}.</p>{% endif %}{% endfor %}</fieldset>{% endmacro %}

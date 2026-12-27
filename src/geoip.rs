@@ -8,18 +8,13 @@
 //! checks' databases.
 
 use std::ffi::OsString;
-use std::fs;
-use std::io::{ErrorKind, Read};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, ErrorKind, Read, Take, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::countries::Countries;
 use crate::files;
-
-/// MaxMind's download of GeoLite2 Country, a gzipped tar archive.
-#[cfg(unix)]
-const URL: &str =
-    "https://download.maxmind.com/geoip/databases/GeoLite2-Country/download?suffix=tar.gz";
 
 /// MaxMind publishes GeoLite2 twice a week; a copy this old is fetched
 /// again.
@@ -164,53 +159,76 @@ fn field_text(field: &[u8]) -> String {
     String::from_utf8_lossy(&field[..end]).trim().to_owned()
 }
 
-/// The database `file`, such as GeoLite2-Country.mmdb, from the tar.gz
-/// MaxMind serves, read in memory: no name in the archive ever becomes a
-/// path.
-pub fn mmdb_from_tar_gz(archive: &[u8], file: &str) -> Result<Vec<u8>, String> {
-    let mut tar = Vec::new();
-    flate2::read::GzDecoder::new(archive)
-        .take(MAX_DATABASE + 1)
-        .read_to_end(&mut tar)
-        .map_err(|error| format!("the download cannot be unpacked: {error}"))?;
-    if tar.len() as u64 > MAX_DATABASE {
+/// A download as it is unpacked: it ends once a database may have no more.
+fn unpacked<R: Read>(packed: R) -> Take<flate2::read::GzDecoder<R>> {
+    flate2::read::GzDecoder::new(packed).take(MAX_DATABASE + 1)
+}
+
+/// What `done`, the last step of unpacking `download`, came to: an error,
+/// too, once more was unpacked than a database may have.
+fn unpacking<T>(download: &Take<impl Read>, done: io::Result<T>) -> Result<T, String> {
+    if download.limit() == 0 {
         return Err(format!(
             "the download unpacks to more than {MAX_DATABASE} B"
         ));
     }
-    let mut at = 0;
-    while at + 512 <= tar.len() {
-        let header = &tar[at..at + 512];
+    done.map_err(|error| format!("the download cannot be unpacked: {error}"))
+}
+
+/// Unpacks a `.mmdb.gz`, as DB-IP serves a database, into `out`, a block at
+/// a time.
+fn unpack_gz(packed: impl Read, out: &mut impl Write) -> Result<(), String> {
+    let mut database = unpacked(packed);
+    let copied = io::copy(&mut database, out);
+    unpacking(&database, copied)?;
+    Ok(())
+}
+
+/// Unpacks the database `file`, such as GeoLite2-Country.mmdb, from the
+/// tar.gz MaxMind serves into `out`, a block at a time: no name in the
+/// archive ever becomes a path. The archive is read to its end, where its
+/// checksum is.
+fn unpack_tar_gz(packed: impl Read, file: &str, out: &mut impl Write) -> Result<(), String> {
+    let mut tar = unpacked(packed);
+    let mut header = [0; 512];
+    loop {
+        let read = tar.read_exact(&mut header);
+        unpacking(&tar, read)?;
         if header.iter().all(|&byte| byte == 0) {
-            break;
+            return Err(format!("the download contains no {file}"));
         }
         let name = field_text(&header[0..100]);
         let size_text = field_text(&header[124..136]);
         if size_text.is_empty() || !size_text.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
             return Err(format!("the entry {name} has no size"));
         }
-        let size = usize::from_str_radix(&size_text, 8)
+        let size = u64::from_str_radix(&size_text, 8)
             .map_err(|error| format!("the entry {name} is too large: {error}"))?;
-        let start = at + 512;
-        let Some(end) = start.checked_add(size) else {
-            return Err(format!("the entry {name} is too large"));
+        let regular = header[156] == b'0' || header[156] == 0;
+        let wanted = regular && (name == file || name.ends_with(&format!("/{file}")));
+        let copied = if wanted {
+            io::copy(&mut tar.by_ref().take(size), out)
+        } else {
+            io::copy(&mut tar.by_ref().take(size), &mut io::sink())
         };
-        if end > tar.len() {
+        if unpacking(&tar, copied)? < size {
             return Err(format!("the download ends inside {name}"));
         }
-        let regular = header[156] == b'0' || header[156] == 0;
-        if regular && (name == file || name.ends_with(&format!("/{file}"))) {
-            return Ok(tar[start..end].to_vec());
+        if wanted {
+            let rest = io::copy(&mut tar, &mut io::sink());
+            unpacking(&tar, rest)?;
+            return Ok(());
         }
-        at = start + size.div_ceil(512) * 512;
+        let padding = size.next_multiple_of(512) - size;
+        let skipped = io::copy(&mut tar.by_ref().take(padding), &mut io::sink());
+        unpacking(&tar, skipped)?;
     }
-    Err(format!("the download contains no {file}"))
 }
 
-/// Checks that downloaded bytes are a country database that places a
+/// Checks that the download at `path` is a country database that places a
 /// public address in a country.
-pub fn check_download(bytes: Vec<u8>) -> Result<(), String> {
-    let database = Countries::from_bytes(bytes)?;
+fn check_country(path: &Path) -> Result<(), String> {
+    let database = Countries::open(path)?;
     if !database.kind().contains("Country") {
         return Err(format!(
             "the download is a {} database, not a country database",
@@ -224,52 +242,31 @@ pub fn check_download(bytes: Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
-/// GeoLite2 Country downloaded with `key` and checked. The key goes only
-/// to MaxMind: ureq does not send it on to the storage host MaxMind
-/// redirects the download to.
-#[cfg(unix)]
-pub fn download(key: &Key) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(100)))
-        .build()
-        .into();
-    let token = data_encoding::BASE64.encode(format!("{}:{}", key.account, key.license).as_bytes());
-    let mut response = match agent
-        .get(URL)
-        .header("Authorization", format!("Basic {token}"))
-        .call()
-    {
-        Ok(response) => response,
-        Err(ureq::Error::StatusCode(401)) => {
-            return Err("MaxMind refused the account ID and license key".to_owned());
-        }
-        Err(ureq::Error::StatusCode(403)) => {
-            return Err("MaxMind does not allow GeoLite2 downloads with this key".to_owned());
-        }
-        Err(ureq::Error::StatusCode(code)) => {
-            return Err(format!("MaxMind replied with status {code}"));
-        }
-        Err(error) => return Err(format!("MaxMind cannot be reached: {error}")),
-    };
-    let archive = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_DOWNLOAD)
-        .read_to_vec()
-        .map_err(|error| format!("MaxMind's download cannot be read: {error}"))?;
-    let bytes = mmdb_from_tar_gz(&archive, "GeoLite2-Country.mmdb")?;
-    check_download(bytes.clone())?;
-    Ok(bytes)
-}
-
-/// Puts a checked download in place of the GeoLite2 copy at `path`.
-pub fn install(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Puts the database that `unpack` writes in place of the one at `path`,
+/// once it is `locator`'s kind and knows a public address. It goes straight
+/// to the disk, so a download of 125 MB takes little memory.
+fn install(
+    path: &Path,
+    locator: Locator,
+    unpack: impl FnOnce(&mut BufWriter<&File>) -> Result<(), String>,
+) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         files::create_private_dir(dir)?;
     }
-    files::write_private(path, bytes)
+    files::write_checked(path, unpack, |written| locator.check(written))
+}
+
+/// Installs MaxMind's copy of `locator` from `packed`, the tar.gz MaxMind
+/// serves.
+pub fn install_maxmind(
+    config_dir: &Path,
+    locator: Locator,
+    packed: impl Read,
+) -> Result<(), String> {
+    let file = format!("{}.mmdb", locator.edition());
+    install(&maxmind_file(config_dir, locator), locator, |out| {
+        unpack_tar_gz(packed, &file, out)
+    })
 }
 
 /// How long ago the copy at `path` was written; none without one.
@@ -315,13 +312,13 @@ impl Locator {
         }
     }
 
-    /// Checks that downloaded bytes are this database and that it knows a
-    /// public address.
-    pub fn check(self, bytes: Vec<u8>) -> Result<(), String> {
+    /// Checks that the download at `path` is this database and that it knows
+    /// a public address.
+    fn check(self, path: &Path) -> Result<(), String> {
         match self {
-            Locator::City => crate::location::check_city(bytes),
-            Locator::Network => crate::location::check_networks(bytes),
-            Locator::Country => check_download(bytes),
+            Locator::City => crate::location::check_city(path),
+            Locator::Network => crate::location::check_networks(path),
+            Locator::Country => check_country(path),
         }
     }
 }
@@ -332,6 +329,11 @@ impl Locator {
 const LOCATOR_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 #[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the download of GeoLite2 Country may take: the server's start
+/// waits for it when the copy is missing or due.
+#[cfg(unix)]
+const COUNTRY_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// Where MaxMind's copy of `locator` lives, readable by root only.
 pub fn maxmind_file(config_dir: &Path, locator: Locator) -> PathBuf {
@@ -406,28 +408,20 @@ fn parse_month(text: &str) -> Result<(u64, u64), String> {
     }
 }
 
-/// The database inside a `.mmdb.gz` as DB-IP serves it, read in memory.
-pub fn mmdb_from_gz(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(bytes)
-        .take(MAX_DATABASE + 1)
-        .read_to_end(&mut out)
-        .map_err(|error| format!("the download cannot be unpacked: {error}"))?;
-    if out.len() as u64 > MAX_DATABASE {
-        return Err(format!(
-            "the download unpacks to more than {MAX_DATABASE} B"
-        ));
-    }
-    Ok(out)
-}
-
-/// MaxMind's GeoLite2 copy of `locator`, downloaded with `key` and checked.
+/// Downloads MaxMind's GeoLite2 copy of `locator` with `key`, checks it and
+/// installs it. The key goes only to MaxMind: ureq does not send it on to
+/// the storage host MaxMind redirects the download to.
 #[cfg(unix)]
-pub fn download_maxmind(key: &Key, locator: Locator) -> Result<Vec<u8>, String> {
+pub fn download_maxmind(config_dir: &Path, key: &Key, locator: Locator) -> Result<(), String> {
+    let timeout = match locator {
+        Locator::City | Locator::Network => LOCATOR_TIMEOUT,
+        Locator::Country => COUNTRY_TIMEOUT,
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_global(Some(LOCATOR_TIMEOUT))
+        .timeout_global(Some(timeout))
+        .tls_config(crate::tls::client())
         .build()
         .into();
     let url = format!(
@@ -453,17 +447,25 @@ pub fn download_maxmind(key: &Key, locator: Locator) -> Result<Vec<u8>, String> 
         Err(ureq::Error::StatusCode(code)) => {
             return Err(format!("MaxMind replied with status {code}"));
         }
-        Err(error) => return Err(format!("MaxMind cannot be reached: {error}")),
+        Err(error) => return Err(format!("cannot connect to MaxMind: {error}")),
     };
-    let archive = response
+    let packed = response
         .body_mut()
         .with_config()
         .limit(MAX_DOWNLOAD)
-        .read_to_vec()
-        .map_err(|error| format!("MaxMind's download cannot be read: {error}"))?;
-    let bytes = mmdb_from_tar_gz(&archive, &format!("{}.mmdb", locator.edition()))?;
-    locator.check(bytes.clone())?;
-    Ok(bytes)
+        .reader();
+    install_maxmind(config_dir, locator, packed)
+        .map_err(|error| format!("MaxMind's {}: {error}", locator.edition()))
+}
+
+/// Whether MaxMind downloads have a key, from the environment or saved on
+/// the panel.
+#[cfg(unix)]
+pub fn key_is_set(config_dir: &Path) -> Result<bool, String> {
+    Ok(
+        environment_key(&|name: &str| std::env::var_os(name))?.is_some()
+            || saved_key(&key_file(config_dir))?.is_some(),
+    )
 }
 
 /// The copy of `locator` the location checks read: MaxMind's while a key is
@@ -518,15 +520,19 @@ pub fn locator_due(
     })
 }
 
-/// Installs DB-IP's copy of `locator` for `month` and removes the older
-/// months' copies, which nothing reads once a newer one is in place.
+/// Installs DB-IP's copy of `locator` for `month` from `packed`, the
+/// `.mmdb.gz` DB-IP serves, and removes the older months' copies, those that
+/// an interrupted download left included. The location checks read on in the
+/// copy they have open until they open the new one.
 pub fn install_lite(
     config_dir: &Path,
     locator: Locator,
     month: (u64, u64),
-    bytes: &[u8],
+    packed: impl Read,
 ) -> Result<(), String> {
-    install(&lite_file(config_dir, locator, month), bytes)?;
+    install(&lite_file(config_dir, locator, month), locator, |out| {
+        unpack_gz(packed, out)
+    })?;
     let dir = config_dir.join("geoip");
     let prefix = format!("{}-", locator.lite());
     let entries = fs::read_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -537,7 +543,10 @@ pub fn install_lite(
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix(&prefix))
-            .and_then(|rest| rest.strip_suffix(".mmdb"))
+            .and_then(|rest| {
+                rest.strip_suffix(".mmdb")
+                    .or_else(|| rest.strip_suffix(".mmdb.tmp"))
+            })
         else {
             continue;
         };
@@ -564,8 +573,7 @@ pub fn update_locators(
         match (locator_due(config_dir, locator, key.is_some(), now)?, key) {
             (Due::Nothing, _key) => {}
             (Due::Maxmind, Some(key)) => {
-                let bytes = download_maxmind(key, locator)?;
-                install(&maxmind_file(config_dir, locator), &bytes)?;
+                download_maxmind(config_dir, key, locator)?;
                 done.push(format!("MaxMind {}", locator.edition()));
             }
             (Due::Maxmind, None) => {
@@ -576,9 +584,8 @@ pub fn update_locators(
             }
             (Due::Lite(months), _key) => {
                 for month in months {
-                    match download_lite(locator, month)? {
-                        Lite::Database(bytes) => {
-                            install_lite(config_dir, locator, month, &bytes)?;
+                    match download_lite(config_dir, locator, month)? {
+                        Lite::Installed => {
                             done.push(format!(
                                 "DB-IP {}-{:04}-{:02}",
                                 locator.lite(),
@@ -596,22 +603,28 @@ pub fn update_locators(
     Ok(done)
 }
 
-/// What DB-IP gave for a month's copy of a database.
+/// What came of downloading a month's copy of a database from DB-IP.
 #[cfg(unix)]
 pub enum Lite {
-    /// The checked database.
-    Database(Vec<u8>),
+    /// It passed the check and is installed.
+    Installed,
     /// DB-IP has not published that month yet.
     NotOut,
 }
 
-/// DB-IP's free copy of `locator` for a month, downloaded and checked.
+/// Downloads DB-IP's free copy of `locator` for a month, checks it and
+/// installs it.
 #[cfg(unix)]
-pub fn download_lite(locator: Locator, (year, month): (u64, u64)) -> Result<Lite, String> {
+pub fn download_lite(
+    config_dir: &Path,
+    locator: Locator,
+    (year, month): (u64, u64),
+) -> Result<Lite, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(LOCATOR_TIMEOUT))
+        .tls_config(crate::tls::client())
         .build()
         .into();
     let url = format!(
@@ -624,17 +637,16 @@ pub fn download_lite(locator: Locator, (year, month): (u64, u64)) -> Result<Lite
         Err(ureq::Error::StatusCode(code)) => {
             return Err(format!("DB-IP replied with status {code}"));
         }
-        Err(error) => return Err(format!("DB-IP cannot be reached: {error}")),
+        Err(error) => return Err(format!("cannot connect to DB-IP: {error}")),
     };
     let packed = response
         .body_mut()
         .with_config()
         .limit(MAX_DOWNLOAD)
-        .read_to_vec()
-        .map_err(|error| format!("DB-IP's download cannot be read: {error}"))?;
-    let bytes = mmdb_from_gz(&packed)?;
-    locator.check(bytes.clone())?;
-    Ok(Lite::Database(bytes))
+        .reader();
+    install_lite(config_dir, locator, (year, month), packed)
+        .map_err(|error| format!("DB-IP's {}: {error}", locator.lite()))?;
+    Ok(Lite::Installed)
 }
 
 /// When the panel's helper first checks whether GeoLite2 is due, after it
@@ -663,7 +675,7 @@ pub struct Maxmind {
     pub wake: Option<std::sync::mpsc::Sender<()>>,
     /// On a plain host, where no country database comes with ocpanel, the
     /// config directory whose `geoip/` keeps DB-IP Country Lite current
-    /// while no key is set; none in the image, which carries its own copy.
+    /// while no key is set; none in the image, which has its own copy.
     pub lite: Option<PathBuf>,
 }
 
@@ -766,8 +778,7 @@ pub fn update(config_dir: &Path, environment: Option<Key>) -> Result<Said, Strin
     if age.is_some_and(|age| age < MAX_AGE) {
         return Ok(Said::Nothing);
     }
-    let bytes = download(&key)?;
-    install(&path, &bytes)?;
+    download_maxmind(config_dir, &key, Locator::Country)?;
     Ok(Said::Done("downloaded MaxMind GeoLite2 Country".to_owned()))
 }
 
@@ -786,7 +797,6 @@ mod tests {
     }
 
     fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        use std::io::Write;
         let mut tar = Vec::new();
         for (name, data) in entries {
             tar.extend(header(name, data.len()));
@@ -794,31 +804,127 @@ mod tests {
             tar.resize(tar.len().div_ceil(512) * 512, 0);
         }
         tar.extend([0u8; 1024]);
+        gz(&tar)
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&tar).unwrap();
+        encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()
+    }
+
+    /// A database of `locator`'s kind that knows 8.8.8.8, as a download is.
+    fn database(locator: Locator) -> Vec<u8> {
+        use crate::countries::sample::{database_of, double, map, string, uint32};
+        let (kind, record) = match locator {
+            Locator::City => (
+                "Test-City",
+                map(&[
+                    ("country", map(&[("iso_code", string("US"))])),
+                    (
+                        "location",
+                        map(&[("latitude", double(37.75)), ("longitude", double(-97.82))]),
+                    ),
+                ]),
+            ),
+            Locator::Network => (
+                "Test-ASN",
+                map(&[("autonomous_system_number", uint32(15_169))]),
+            ),
+            Locator::Country => (
+                "Test-Country",
+                map(&[("country", map(&[("iso_code", string("US"))]))]),
+            ),
+        };
+        database_of(kind, &[("8.8.8.0/24", record)])
     }
 
     #[test]
     fn the_database_is_taken_from_maxminds_archive() {
+        let taken = |archive: &[u8], file: &str| {
+            let mut out = Vec::new();
+            unpack_tar_gz(archive, file, &mut out).map(|()| out)
+        };
+        let long = [b'x'; 513];
         let archive = tar_gz(&[
-            ("GeoLite2-Country_build/COPYRIGHT.txt", b"notice"),
+            ("GeoLite2-Country_build/COPYRIGHT.txt", &long),
             ("GeoLite2-Country_build/GeoLite2-Country.mmdb", b"database"),
+            ("GeoLite2-Country_build/LICENSE.txt", b"terms"),
         ]);
         let file = "GeoLite2-Country.mmdb";
-        assert_eq!(mmdb_from_tar_gz(&archive, file).unwrap(), b"database");
+        assert_eq!(taken(&archive, file).unwrap(), b"database");
         assert!(
-            mmdb_from_tar_gz(&archive, "GeoLite2-City.mmdb")
+            taken(&archive, "GeoLite2-City.mmdb")
                 .unwrap_err()
                 .contains("no GeoLite2-City.mmdb")
         );
         let without = tar_gz(&[("GeoLite2-Country_build/LICENSE.txt", b"terms")]);
+        assert!(taken(&without, file).unwrap_err().contains("no GeoLite2"));
+        assert!(taken(b"not gzip", file).is_err());
+        assert!(taken(&archive[..archive.len() - 9], file).is_err());
+        let mut short = header(file, 4_000);
+        short.extend([0; 512]);
         assert!(
-            mmdb_from_tar_gz(&without, file)
+            taken(&gz(&short), file)
                 .unwrap_err()
-                .contains("no GeoLite2")
+                .contains("ends inside")
         );
-        assert!(mmdb_from_tar_gz(b"not gzip", file).is_err());
+    }
+
+    #[test]
+    fn a_download_that_unpacks_to_too_much_is_refused() {
+        let after = |left| {
+            let download = io::empty().take(left);
+            unpacking(&download, io::copy(&mut io::empty(), &mut io::sink()))
+        };
+        assert_eq!(after(1).unwrap(), 0);
+        assert!(after(0).unwrap_err().contains("more than 268435456 B"));
+    }
+
+    #[test]
+    fn a_refused_download_changes_nothing_and_leaves_no_file() {
+        let dir = crate::testdir::TestDir::new();
+        let config = dir.path();
+        let names = || -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(config.join("geoip"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let city = database(Locator::City);
+        let packed = gz(&city);
+        install_lite(config, Locator::City, (2026, 11), &packed[..]).unwrap();
+        assert_eq!(names(), ["dbip-city-lite-2026-11.mmdb"]);
+
+        let refused = [
+            gz(&database(Locator::Network)),
+            gz(b"nonsense"),
+            packed[..packed.len() / 2].to_vec(),
+            b"<html>busy</html>".to_vec(),
+        ];
+        for download in &refused {
+            assert!(install_lite(config, Locator::City, (2026, 12), &download[..]).is_err());
+            assert!(install_lite(config, Locator::City, (2026, 11), &download[..]).is_err());
+            assert!(install_maxmind(config, Locator::City, &download[..]).is_err());
+            assert_eq!(names(), ["dbip-city-lite-2026-11.mmdb"]);
+            let kept = fs::read(lite_file(config, Locator::City, (2026, 11))).unwrap();
+            assert_eq!(kept, city);
+        }
+
+        let archive = tar_gz(&[("GeoLite2-City_build/GeoLite2-City.mmdb", &city)]);
+        install_maxmind(config, Locator::City, &archive[..]).unwrap();
+        fs::write(
+            config.join("geoip/dbip-city-lite-2026-10.mmdb.tmp"),
+            b"the beginning of a download",
+        )
+        .unwrap();
+        install_lite(config, Locator::City, (2026, 12), &packed[..]).unwrap();
+        assert_eq!(
+            names(),
+            ["GeoLite2-City.mmdb", "dbip-city-lite-2026-12.mmdb"]
+        );
     }
 
     #[test]
@@ -862,9 +968,10 @@ mod tests {
         assert_eq!(due(false), Due::Lite(vec![(2026, 11), (2026, 10)]));
         assert_eq!(due(true), Due::Maxmind);
         assert_eq!(locator_copy(config, Locator::City, false).unwrap(), None);
-        install_lite(config, Locator::City, (2026, 9), b"september").unwrap();
+        let packed = gz(&database(Locator::City));
+        install_lite(config, Locator::City, (2026, 9), &packed[..]).unwrap();
         assert_eq!(due(false), Due::Lite(vec![(2026, 11)]));
-        install_lite(config, Locator::City, (2026, 11), b"november").unwrap();
+        install_lite(config, Locator::City, (2026, 11), &packed[..]).unwrap();
         assert_eq!(due(false), Due::Nothing);
         assert!(!lite_file(config, Locator::City, (2026, 9)).exists());
         let november = lite_file(config, Locator::City, (2026, 11));
@@ -872,7 +979,8 @@ mod tests {
             locator_copy(config, Locator::City, true).unwrap(),
             Some(november.clone())
         );
-        install(&maxmind_file(config, Locator::City), b"geolite").unwrap();
+        let archive = tar_gz(&[("GeoLite2-City.mmdb", &database(Locator::City))]);
+        install_maxmind(config, Locator::City, &archive[..]).unwrap();
         assert_eq!(due(true), Due::Nothing);
         assert_eq!(
             locator_copy(config, Locator::City, true).unwrap(),
@@ -890,50 +998,32 @@ mod tests {
 
     #[test]
     fn dbip_downloads_are_unpacked_and_each_database_is_checked_for_its_kind() {
-        use crate::countries::sample::{database_of, double, map, string, uint32};
-        use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(b"database").unwrap();
-        assert_eq!(
-            mmdb_from_gz(&encoder.finish().unwrap()).unwrap(),
-            b"database"
-        );
-        assert!(mmdb_from_gz(b"not gzip").is_err());
-        let city = database_of(
-            "Test-City",
-            &[(
-                "8.8.8.0/24",
-                map(&[
-                    ("country", map(&[("iso_code", string("US"))])),
-                    (
-                        "location",
-                        map(&[("latitude", double(37.75)), ("longitude", double(-97.82))]),
-                    ),
-                ]),
-            )],
-        );
-        let networks = database_of(
-            "Test-ASN",
-            &[(
-                "8.8.8.0/24",
-                map(&[("autonomous_system_number", uint32(15_169))]),
-            )],
-        );
-        Locator::City.check(city.clone()).unwrap();
-        Locator::Network.check(networks.clone()).unwrap();
-        assert!(
-            Locator::City
-                .check(networks)
-                .unwrap_err()
-                .contains("8.8.8.8")
-        );
-        assert!(
-            Locator::Network
-                .check(city)
-                .unwrap_err()
-                .contains("8.8.8.8")
-        );
-        assert!(Locator::City.check(b"nonsense".to_vec()).is_err());
+        let mut out = Vec::new();
+        unpack_gz(&gz(b"database")[..], &mut out).unwrap();
+        assert_eq!(out, b"database");
+        assert!(unpack_gz(&b"not gzip"[..], &mut Vec::new()).is_err());
+        let dir = crate::testdir::TestDir::new();
+        let checked = |locator: Locator, bytes: &[u8]| {
+            let path = dir.path().join("download");
+            fs::write(&path, bytes).unwrap();
+            locator.check(&path)
+        };
+        let city = database(Locator::City);
+        let networks = database(Locator::Network);
+        checked(Locator::City, &city).unwrap();
+        checked(Locator::Network, &networks).unwrap();
+        for (locator, other) in [(Locator::City, &networks), (Locator::Network, &city)] {
+            assert!(checked(locator, other).unwrap_err().contains("8.8.8.8"));
+            assert!(checked(locator, b"nonsense").is_err());
+        }
+
+        checked(Locator::Country, &database(Locator::Country)).unwrap();
+        let empty = crate::countries::sample::database(&[("192.0.2.0/24", "CN", "China")]);
+        let refused = checked(Locator::Country, &empty);
+        assert!(refused.unwrap_err().contains("8.8.8.8"));
+        let refused = checked(Locator::Country, &city);
+        assert!(refused.unwrap_err().contains("not a country database"));
+        assert!(checked(Locator::Country, b"nonsense").is_err());
     }
 
     #[test]
@@ -956,16 +1046,17 @@ mod tests {
         assert_eq!(
             maxmind.take_job(now).unwrap(),
             Job::Idle,
-            "the image carries its own copy"
+            "the image includes its own copy"
         );
         maxmind.lite = Some(config.to_owned());
         assert_eq!(
             maxmind.take_job(now).unwrap(),
             Job::Lite(vec![(2026, 11), (2026, 10)])
         );
-        install_lite(config, Locator::Country, (2026, 10), b"october").unwrap();
+        let packed = gz(&database(Locator::Country));
+        install_lite(config, Locator::Country, (2026, 10), &packed[..]).unwrap();
         assert_eq!(maxmind.take_job(now).unwrap(), Job::Lite(vec![(2026, 11)]));
-        install_lite(config, Locator::Country, (2026, 11), b"november").unwrap();
+        install_lite(config, Locator::Country, (2026, 11), &packed[..]).unwrap();
         assert_eq!(maxmind.take_job(now).unwrap(), Job::Idle);
         assert!(!lite_file(config, Locator::Country, (2026, 10)).exists());
         maxmind.environment = Some(Key {
@@ -979,17 +1070,6 @@ mod tests {
             ),
             "a key fetches GeoLite2 in place of DB-IP"
         );
-    }
-
-    #[test]
-    fn a_download_must_be_a_country_database_that_places_addresses() {
-        let placed = crate::countries::sample::database(&[("8.8.8.0/24", "US", "United States")]);
-        Locator::Country.check(placed.clone()).unwrap();
-        assert!(Locator::Country.check(b"nonsense".to_vec()).is_err());
-        check_download(placed).unwrap();
-        let empty = crate::countries::sample::database(&[("192.0.2.0/24", "CN", "China")]);
-        assert!(check_download(empty).unwrap_err().contains("8.8.8.8"));
-        assert!(check_download(b"nonsense".to_vec()).is_err());
     }
 
     #[test]

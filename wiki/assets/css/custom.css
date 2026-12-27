@@ -4,3 +4,88 @@ html.dark .light-theme-only,
 html:not(.dark) .dark-theme-only {
   display: none;
 }
+
+/* A card without a picture has its text at the top. */
+.hextra-card > div:only-child {
+  margin-top: 0;
+}
+
+/* A button of the panel in running text: its icon in a small frame, on one
+   line with the first word of its name. */
+.ui-first {
+  white-space: nowrap;
+}
+
+.ui-icon {
+  display: inline-block;
+  width: 1.5em;
+  height: 1.5em;
+  margin-right: 0.3em;
+  padding: 0.2em;
+  vertical-align: -0.4em;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 0.35em;
+}
+
+/* The diagrams. On a narrow screen, a diagram scrolls sideways and its text
+   stays readable. */
+.diagram {
+  margin: 1.5rem 0;
+  overflow-x: auto;
+}
+
+.diagram svg {
+  display: block;
+  width: 100%;
+  min-width: 620px;
+  height: auto;
+  font-size: 14px;
+}
+
+.diagram text {
+  fill: currentColor;
+  text-anchor: middle;
+}
+
+.diagram .name {
+  font-weight: 600;
+}
+
+.diagram .note {
+  font-size: 12px;
+  fill: color-mix(in srgb, currentColor 75%, transparent);
+}
+
+.diagram .beside {
+  text-anchor: start;
+}
+
+.diagram .box {
+  fill: none;
+  stroke: color-mix(in srgb, currentColor 35%, transparent);
+}
+
+.diagram .item {
+  fill: color-mix(in srgb, currentColor 6%, transparent);
+  stroke: color-mix(in srgb, currentColor 25%, transparent);
+}
+
+.diagram .part {
+  fill: color-mix(in srgb, #2563eb 12%, transparent);
+  stroke: color-mix(in srgb, #2563eb 50%, transparent);
+}
+
+.diagram .ways {
+  fill: none;
+  stroke: color-mix(in srgb, currentColor 65%, transparent);
+  stroke-width: 1.5;
+}
+
+.diagram .dashed {
+  stroke-dasharray: 5 4;
+}
+
+.diagram .arrow {
+  fill: color-mix(in srgb, currentColor 65%, transparent);
+  stroke: none;
+}

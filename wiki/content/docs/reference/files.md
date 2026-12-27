@@ -1,67 +1,176 @@
 ---
-title: Files ocpanel Keeps
+title: Files
 weight: 3
 ---
 
-ocpanel keeps its settings in `/etc/ocpanel/ocpanel.env` and its data in `/var/lib/ocpanel`, the `CONFIG_DIR` that `ocpanel setup` writes into those settings. ocserv's own files stay where `ocserv.conf` names them, and ocpanel changes them only as the first table says.
+ocpanel stores all of its data in one folder. In Docker, this is `/config` in the container. On a Linux host, it is `/var/lib/ocpanel`. The paths on this page are inside this folder, unless they begin with a slash.
 
-## Settings and ocserv's files
+- **A new server has only a few of these files.** ocpanel creates a file when it needs it for the first time.
+- **Files with passwords, keys or tokens** can be read only by root. The panel never shows their complete contents.
+- **Backups** contain these files, except those with a star (*). See [Back Up And Restore The Server](../back-up-and-restore-the-server/).
+- **Do not edit files in the folder `panel`** yourself. Change the settings in the panel, or use [variables](../environment-variables/).
 
-| Path | Created | Contents |
-|---|---|---|
-| `/etc/ocpanel/ocpanel.env` | by `ocpanel setup`, which keeps one that exists | ocpanel's settings, from `ocserv.conf` and setup's options: the panel's name, port and networks, `CONFIG_DIR`, the paths of ocserv's configuration, password file and one-time password file, ocserv's port and service, the firewall, and the session scripts ocserv ran before. Restart ocpanel after a change; the session hook reads it at each session. Mode `0600`. |
-| `ocserv.conf` | yours, at the path `OCSERV_CONFIG` gives | Setup makes ocpanel's session hook its `connect-script` and `disconnect-script` and sets `use-occtl = true`. A save on the Settings page rewrites the lines of the options it manages; see [ocserv.conf](#ocservconf). |
-| `ocserv.conf.before-ocpanel` | by the first `ocpanel setup` | `ocserv.conf` as it was before setup changed it. |
-| `ocserv.conf.previous` | at each save that changes `ocserv.conf` | The `ocserv.conf` that save replaced. |
-| The password file | yours, at the path `PASSWD_FILE` gives | Users and their password hashes, the file `ocserv.conf`'s `plain[passwd=...]` names. The VPN users page writes it as `ocpasswd` does. See [Manage Users](../../how-to/manage-users/). |
-| The one-time password file | yours, at the path `OTP_FILE` gives | The one-time-password secrets `plain[otp=...]` names. Beside it, liboath and the panel keep a `.lock` file and a half-written `.new` copy while they rewrite it; the panel replaces a copy left over at its next write, and removes a lock no running process holds. |
-| `config-per-user/`, `config-per-group/` | yours, where `ocserv.conf` names them | ocserv's per-user and per-group settings, which the panel writes for each user and group: a user's settings need `config-per-user`, and a group's `config-per-group`. In split-tunnel mode the routes the site-to-site rules give go at the end of a file, under a comment saying the panel rewrites them; a file made for them alone goes with them. |
-| The scripts `OCPANEL_CONNECT_SCRIPT` and `OCPANEL_DISCONNECT_SCRIPT` name | yours | The scripts `ocserv.conf` named before setup. ocpanel's session hook hands each session on to them after its own checks, as root, with ocserv's variables in their environment, and their result is ocserv's. See [Customize ocserv](../../how-to/customize-ocserv/). |
+A digest is a value from which nobody can calculate the original. If a file contains only the digest of a token, nobody can use the file to sign in.
 
-## ocpanel's data
+## VPN users and sessions
 
-Under `/var/lib/ocpanel`.
+| Path | Contents |
+|---|---|
+| `ocpasswd` | The VPN users with the hashes of their passwords. On a Linux host, `ocserv.conf` sets the path, such as `/etc/ocserv/ocpasswd`. |
+| `users.oath` | The keys of the users' authenticator apps. While this file exists, each sign-in needs a code. On a Linux host, `ocserv.conf` sets the path. The files `users.oath.lock` and `users.oath.new` appear for a moment when this file changes. |
+| `config-per-user/`, `config-per-group/` | The settings of single users and groups, with one file for each. On a Linux host, `ocserv.conf` sets the paths. |
+| `sessions/`* | The sessions that the server saves so that [users stay signed in through a restart](../keep-users-signed-in-through-a-restart/). |
+| `panel/vpn-users.json` | The email addresses, passkeys and linked company accounts of the VPN users. |
+| `panel/setup-links.json` | The digests of the setup links that were sent by email and not used yet. |
+| `panel/quotas.json` | The data allowances and last days. |
+| `panel/usage.json` | How much data each user used in the last 31 days. |
+| `panel/scim-directories.json` | The directories that create and remove VPN users, with the digests of their tokens. |
+| `panel/device-check.json` | The groups that need a compliant device. |
+| `panel/device-results.json` | What Microsoft reported about each device in the last 24 hours. |
 
-| Path | Created | Contents |
-|---|---|---|
-| `certs/client-ca.pem`, `certs/client-ca-key.pem` | at ocpanel's first start, unless `CLIENT_CA_CERT` and `CLIENT_CA_KEY` name a CA of your own | The client CA, which signs VPN users' certificates and nothing else, and its private key, mode `0600`. See [Sign In With Certificates](../../how-to/sign-in-with-certificates/). |
-| `certs/client-crl.pem` | at ocpanel's first start, and written again at every start, every revocation and once a day | The client CA's revocation list, valid for a year, which ocserv reads once `ocserv.conf` names it, as the Certificates page shows. |
-| `certs/client-revoked/` | at ocpanel's first start | The revoked certificates the revocation list is written from. |
-| `panel/admins.json` | at ocpanel's first start | The panel's admins, their Argon2 password hashes and second factors: authenticator keys, and the public keys of their passkeys. Owned by root, mode `0600`. |
-| `panel/audit.log` | the same | One JSON line per sign-in and change made in the panel or the user portal. Passwords and keys are never written to it. |
-| `panel/settings.env` | when an owner saves the Settings page | The settings saved on the Settings page, one variable and value per line: those a save writes into `ocserv.conf`, and the panel's own, such as the metrics port's. |
-| `panel/settings-record` | at ocpanel's first start, and at every start and save | What `ocserv.conf` holds for each setting the Settings page manages, keeping, for a setting that waits for ocserv's restart, the value ocserv started with, so the page shows a saved change as pending until then. |
-| `panel/client-certificates.json` | at the first certificate the panel issues | Each VPN user's certificate the panel issued: the certificate, its user and groups, who issued it, when it expires and whether it is revoked. Never a key or passphrase. Mode `0600`. |
-| `panel/firewall-policy.json` | at ocpanel's first start | The firewall policy: its rules in order, the networks, devices, services and groups they name, and the draft not yet applied. The first start writes it from the Sites page's rules, client isolation and a rule letting every VPN client reach anywhere. See [Control What VPN Clients Reach](../../how-to/control-what-vpn-clients-reach/). |
-| `panel/site-rules.json` | at the first site-to-site rule or egress choice | The site-to-site rules and each site's egress choice. Owned by root, mode `0600`. |
-| `panel/country-rules.json` | when an owner first saves the country rules | The country rule and the listed countries chosen on the Bans page, beneath `COUNTRY_RULE` and `COUNTRIES`. Owned by root, mode `0600`. |
-| `panel/country-drops.json` | at the first hourly reading of the country rules' counter | The packets and bytes the country rules dropped so far today, for the daily summary, read from the firewall every hour and as ocpanel stops, so only a crash loses up to an hour of them. |
-| `panel/crowdsec.json` | when an owner first saves the CrowdSec card | The CrowdSec settings saved on the Bans page, the bouncer key and the machine password among them, which the panel never shows again. See [Block Attackers With CrowdSec](../../how-to/block-attackers-with-crowdsec/). |
-| `panel/blocklist.json` | at the first block | The firewall blocklist: each blocked address or network, when its block lifts, who made it and why. ocpanel's firewall loads it at every start. |
-| `panel/alerts.json` | when an admin first saves alerts or a channel | What each admin chose on the Alerts page and where it goes, with the channels' tokens and webhook URLs, and the mail server an owner saved with its password. Owned by root, mode `0600`. |
-| `panel/scan-settings.json` | when an owner or operator first saves the scan settings | How the Firewall page's scans run: the probes a second, the TCP ports tried and how long each probe waits. Owned by root, mode `0600`. |
-| `panel/history.json` | at ocpanel's first stop | The dashboard's samples, the Live events and the refused sign-ins cleared from the VPN users page, as the panel saved them when ocpanel last stopped. The next start reads them back, keeping the last `PANEL_HISTORY_HOURS`. It is never in a backup. Owned by root, mode `0600`. |
-| `panel/location-checks.json` | when an owner first saves the location checks | Whether the checks are on and how often they look for newer data, as chosen on the Bans page, beneath `LOCATION_CHECKS` and `LOCATION_REFRESH_HOURS`. Owned by root, mode `0600`. |
-| `panel/locations.json` | at the first sign-in the location checks learn | What each VPN user's and admin's sign-ins showed: the areas they sign in from, their networks, countries and hours, the devices each VPN user signed in from with when each was first and last seen, their last place, and any vacation. An area is forgotten 180 days after it was last seen, and each account keeps its 50 most recent. Owned by root, mode `0600`. |
-| `panel/metrics-tokens.json` | when an owner first makes a metrics token | Each [metrics](../../how-to/read-the-metrics-with-prometheus/) token's name, who made it and when, and a digest of the token, never the token itself. Owned by root, mode `0600`. |
-| `panel/quotas.json` | when an owner first sets a data allowance or last day | Each VPN user's and group's data allowance, its period and last day. Owned by root, mode `0600`. |
-| `panel/usage.json` | at the first count while any data allowance is set | What each VPN user used, by the hour over the last day and by the day over the last 31 days, when an admin last reset it, and the alerts sent. Owned by root, mode `0600`. |
-| `panel/vpn-users.json` | at the first email given to a VPN user, onboarding emailed or portal passkey added | What the panel keeps about each VPN user beside the password file: their email and the other emails their onboarding went to, and their [user portal](../../how-to/use-the-admin-panel/#let-vpn-users-help-themselves) passkeys, each with its name, when it was added and last used, and its public key, never a secret. Owned by root, mode `0600`. |
-| `panel/setup-links.json` | at the first [setup link](../../how-to/onboard-users-by-email/) sent | Each setup link sent and not yet used: its user, who sent it, when, and when it stops working, with a digest of the link, never the link itself. Owned by root, mode `0600`. |
-| `panel/backup/` | at the first [backup](../../how-to/back-up-and-restore-the-server/) made or restore checked | The panel's working directory for backups: a backup made for download until the download ends, a backup on its way in for a restore, and in `staged/` a checked restore waiting for ocpanel's next start, when `ocpanel restore-staged` moves it into place. Owned by root, mode `0700`, and never in a backup itself. |
-| `panel/restore-kept/TIME/` | at the start that applies a restore with **Keep copies of replaced files** | The files the restore replaced or removed, by their paths under `/var/lib/ocpanel`, to undo it by hand; the copies of ocserv's password file, one-time password file and `ocserv.conf` it replaced sit under `host/` in it. Never in a backup. |
-| `geoip/dbip-country-lite-YYYY-MM.mmdb` | at ocpanel's first start without a MaxMind key, and a newer one each month | DB-IP Country Lite, named by its month, which the country rules read unless a MaxMind key fetched GeoLite2. Each download is checked as a country database before it replaces the one before. See [Block Countries](../../how-to/block-countries/). |
-| `geoip/GeoLite2-Country.mmdb` | at the first download with a MaxMind key | MaxMind GeoLite2 Country, which the country rules read instead of DB-IP Country Lite; fetched again once three days old. Mode `0600`. |
-| `geoip/maxmind.conf` | when MaxMind accepts a key an owner saves on the Bans page | That MaxMind account ID and license key. Mode `0600`. |
-| `geoip/dbip-city-lite-YYYY-MM.mmdb`, `geoip/dbip-asn-lite-YYYY-MM.mmdb` | while the location checks are on, at their first look for data | DB-IP City Lite and ASN Lite, named by their month, which place the addresses the location checks judge and name their networks; a newer month replaces the older. Mode `0600`. |
-| `geoip/GeoLite2-City.mmdb`, `geoip/GeoLite2-ASN.mmdb` | the same, while a MaxMind key is set | MaxMind GeoLite2 City and ASN, which the location checks read instead of DB-IP's; fetched again once three days old. Mode `0600`. |
+## Admins and settings
 
-## ocserv.conf
+| Path | Contents |
+|---|---|
+| `panel/admins.json` | The admins with the hashes of their passwords, their authenticator keys, passkeys and linked company accounts. |
+| `panel/api-tokens.json` | The digests of the tokens for the [REST API](../use-the-rest-api/). |
+| `panel/identity_providers.json` | The identity providers and LDAP directories with their secrets, and which of their groups give which rights. |
+| `panel/settings.env` | The settings that owners saved in the panel. |
+| `panel/settings-record` | Only on a Linux host: the settings with which ocserv started the last time. The panel shows with it which settings still need a restart. |
+| `panel/servers.json` | The [other servers](../manage-several-servers/) that you manage from this panel, with their tokens. |
+| `panel/alerts.json` | Which alerts each admin gets, the channels with their tokens, and the mail server with its password. |
+| `panel/notifications.jsonl`, `panel/notification-marks.json` | The messages behind the bell of the panel, and which ones each admin has read. Each server has its own. |
 
-A save on the Settings page rewrites only the lines of the options the saved settings give, and removes those of a setting the panel set before and no longer stores, which returns it to ocserv's default. Comments, blank lines, every other option and every section stay as written, and the file the save replaced stays beside it as `ocserv.conf.previous`. ocpanel reloads ocserv when a reload applies the change; a setting that waits for ocserv's restart shows as pending on the Settings page until then.
+## Apps in the portal
 
-Authentication, RADIUS, single sign-on, DTLS and the backup servers stay `ocserv.conf`'s own, and the Settings page shows them as it sets them. NAT and intrusion detection read "Not on this host."
+| Path | Contents |
+|---|---|
+| `panel/web-apps.json` | The web apps. |
+| `panel/ssh-hosts.json`, `panel/rdp-desktops.json`, `panel/vnc-desktops.json`, `panel/file-shares.json` | The SSH hosts, RDP desktops, VNC desktops and file shares. |
+| `panel/ssh-known-hosts.json`, `panel/rdp-known-certificates.json`, `panel/vnc-known-keys.json`, `panel/file-known-hosts.json` | The keys and certificates of these computers that users accepted. |
+| `panel/app-images/` | The icons and preview pictures that you uploaded. |
+| `panel/oidc-clients.json` | The apps that [use the portal for the sign-in](../sign-in-to-apps-with-the-portal/), with the digests of their secrets. |
+| `panel/oidc-signing-keys.json` | The keys with which the portal signs its tokens for these apps. |
+| `panel/oidc-subjects.json` | The random ID that these apps get for each user. |
 
-## Ownership and modes
+## Certificates
 
-ocpanel's service makes `/var/lib/ocpanel` mode `0700` and `/run/ocpanel`, which holds the helper's sockets and the session events, mode `0750`, at each start. Setup makes `/etc/ocpanel` mode `0700`. ocserv runs the session hook as root, and the hook runs your session scripts as root too, so anyone who can write to them can run commands on the host.
+| Path | Contents |
+|---|---|
+| `certs/client-ca.pem`, `certs/client-ca-key.pem` | The CA for the [certificates of VPN users](../sign-in-with-certificates/) and its key. |
+| `certs/client-ca-next.pem`, `certs/client-ca-next-key.pem` | The new CA while you replace the old one. |
+| `certs/client-ca-bundle.pem` | All CAs whose certificates the VPN server accepts at the moment. |
+| `certs/client-crl.pem`, `certs/client-revoked/` | The list of revoked certificates, and the certificates themselves. ocpanel writes the list again each day. |
+| `certs/device-ca.pem` | The CA for the certificates of your users' devices, without its key. |
+| `panel/client-certificates.json` | The certificates that ocpanel created for VPN users, without their keys. |
+
+These files exist only in Docker, if you did not provide your own certificate:
+
+| Path | Contents |
+|---|---|
+| `certs/ca.pem`, `certs/ca-key.pem` | The CA of the container and its key. Clients that do not check the pin need `ca.pem`. |
+| `certs/server-cert.pem`, `certs/server-key.pem` | The certificate of the VPN server and its key. The key stays the same when the certificate is renewed. |
+| `certs/ca-next.pem`, `certs/ca-next-key.pem`, `certs/ca-next-given` | The new CA while you replace the old one, and the users who already received it. |
+| `certs/server-cert-next.pem`, `certs/server-key-next.pem` | The new key of the VPN server until you switch to it. |
+| `certs/.generated` | A note with which the container recognizes its own certificate. It never changes a certificate that you provided. |
+| `panel/tls/cert.pem`, `panel/tls/key.pem` | The certificate of the panel and its key. |
+| `panel/tls/apps.pem` | The certificates for the names of web apps. |
+
+## Firewall and protection
+
+| Path | Contents |
+|---|---|
+| `panel/firewall-policy.json` | The firewall rules and the draft. |
+| `panel/site-rules.json` | Which sites send their internet traffic through the server. |
+| `panel/ipsec.json` | The IPsec tunnels with their keys. |
+| `panel/domain-addresses.json`* | The addresses of the domain names in the firewall rules. |
+| `panel/domain-routes.json`* | The addresses of these domain names that clients get as routes. |
+| `panel/blocklist.json` | The blocked addresses and networks. |
+| `panel/country-rules.json` | The country rule and its countries. |
+| `panel/country-drops.json` | How many packets the country rule dropped today. |
+| `panel/crowdsec.json` | The connection to CrowdSec with its key and password. Each server has its own. |
+| `panel/cloudflare-ranges.json` | The networks of Cloudflare, if the panel is behind its proxy. |
+| `panel/guard.json` | The data of the [attack protection](../stop-password-attacks/): known networks, providers and browsers of each account, failed sign-ins, locks and lockdowns. |
+| `panel/location-checks.json` | The settings of the location checks. |
+| `panel/locations.json` | The usual places, networks, times and devices of each account, and its vacation. |
+| `panel/scan-settings.json` | The settings for the network scan on the page **Firewall**. |
+| `panel/ids-mutes.json` | The rules of [Suricata](../detect-intrusions-with-suricata/) that you muted. |
+| `ids/`* | The downloaded rules for Suricata. |
+| `camouflage-secret` | Only in Docker: the secret for [camouflage](../hide-the-server-with-camouflage/). |
+| `geoip/` | The databases of countries, places and networks, and in `maxmind.conf` your MaxMind key. A backup contains the databases only if you choose this. |
+
+## Logs and monitoring
+
+| Path | Contents |
+|---|---|
+| `panel/audit.log` | The [audit log](../read-the-audit-log/), with one entry on each line. It never contains passwords or keys. |
+| `panel/history.json`* | The charts of the dashboard and the live events. ocpanel writes this file when it stops. |
+| `panel/metrics-tokens.json` | The digests of the tokens for the metrics. |
+| `panel/siem-destinations.json` | The systems to which ocpanel [sends its logs](../stream-logs-to-a-siem/), with their tokens. |
+| `panel/siem-<number>.queue`* | The events that such a system has not received yet. |
+
+## Backups
+
+| Path | Contents |
+|---|---|
+| `panel/backup/`* | A backup while you download or upload it, and in `staged/` a backup that will be restored at the next start. |
+| `panel/restore-kept/<time>/`* | Copies of the files that a restore replaced. You can delete them when the server works. |
+
+## Failover
+
+These files exist only on the servers of a [failover cluster](../set-up-failover/).
+
+| Path | Contents |
+|---|---|
+| `panel/failover/state.json` | The name of this server in the cluster, and which server is the primary. |
+| `panel/failover/members.json` | The servers of the cluster. |
+| `panel/failover/member.pem`, `panel/failover/member-key.pem` | The certificate with which this server proves its identity to the others, and its key. |
+| `panel/failover/ca.pem`, `panel/failover/ca-key.pem` | The CA for these certificates and its key. |
+| `panel/failover/rotation.json`, `panel/failover/ca-next-key.pem`, `panel/failover/member-next.pem`, `panel/failover/member-next-key.pem` | The new CA and certificates while you replace the old ones. |
+| `panel/failover/tokens.json` | The digests of join tokens that still work. |
+| `panel/failover/outbox.jsonl`, `panel/failover/taken.json` | What happened on a replica and still has to be sent to the primary, for example sign-ins. |
+| `panel/failover/kept/` | Copies of files that a server had before it became a replica. |
+| `panel/peer-sessions/<server>/`* | Copies of the saved sessions of the other servers. |
+
+## Your own files
+
+These files do not exist until you create them:
+
+| Path | Contents |
+|---|---|
+| `ocserv-extra.conf` | Only in Docker: your own options for ocserv. See [Customize ocserv](../customize-ocserv/). |
+| `ocserv.conf` | Only in Docker: your complete configuration, if you use `POWER_USER=true`. |
+| `hooks/connect.sh`, `hooks/disconnect.sh` | Only in Docker: [your scripts](../run-a-script-when-a-client-connects/) for connections. |
+| `*.legacy` | Only in Docker: your old files from an image before version 2.0. |
+
+Your scripts run as root. Make sure that only trusted people can change them, because whoever can change them controls the server.
+
+## Files outside this folder
+
+{{< tabs >}}
+{{< tab name="Docker" >}}
+| Path | Contents |
+|---|---|
+| `/run/ocserv/ocserv.conf` | The configuration that the container wrote when it started. |
+| `/run/ocserv/<name of the server>.xml` | The profile for the clients of Cisco, if you use camouflage or backup servers. |
+
+This command shows the configuration:
+
+```bash
+docker exec openconnect cat /run/ocserv/ocserv.conf
+```
+
+If you set `PUID` and `PGID`, the container gives all files in `/config` to this user and group each time it starts.
+{{< /tab >}}
+{{< tab name="Linux host" >}}
+| Path | Contents |
+|---|---|
+| `/etc/ocpanel/ocpanel.env` | The settings of ocpanel. Restart ocpanel after you changed this file. |
+| `/etc/ocserv/ocserv.conf` | The configuration of ocserv. [How The Configuration Is Built](../how-the-configuration-is-built/) explains which lines ocpanel changes. |
+| `/etc/ocserv/ocserv.conf.before-ocpanel` | A copy of this file from before you installed ocpanel. |
+| `/etc/ocserv/ocserv.conf.previous` | A copy of this file from before the last change in the panel. |
+| `/run/ocpanel/` | Files that ocpanel needs only while it runs. |
+| `/etc/ocpanel/witness.env` | Only on a witness: its settings. |
+| `/var/lib/ocpanel-witness/` | Only on a witness: its data. The key of the cluster's CA is never on a witness. |
+{{< /tab >}}
+{{< /tabs >}}

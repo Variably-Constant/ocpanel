@@ -1,0 +1,65 @@
+# The steps of the installation for each system. The commands are the same as
+# in the quick start of the README.
+- id: debian
+  name: Debian and Ubuntu
+  steps:
+    - text: Add the ocpanel package repository and its key, with which your system checks the packages.
+      code: |-
+        curl -fsSL https://packages.ocpanel.app/keys/packages.ocpanel.app.gpg \
+          | sudo tee /usr/share/keyrings/ocpanel.gpg >/dev/null
+        echo "deb [signed-by=/usr/share/keyrings/ocpanel.gpg] https://packages.ocpanel.app/apt stable main" \
+          | sudo tee /etc/apt/sources.list.d/ocpanel.list
+    - text: Install ocpanel.
+      code: sudo apt update && sudo apt install ocpanel
+    - text: Set up ocpanel. Replace vpn.example.com with the name of your server, and 192.168.1.0/24 with your own network.
+      code: sudo ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
+  extra:
+    text: For Debian 13, the repository also has an ocserv that can do more than the ocserv from Debian. Your users stay signed in when the server restarts, data transfer is faster, and the server can use post-quantum keys. To install this ocserv, add a second line to the repository list.
+    code: |-
+      echo "deb [signed-by=/usr/share/keyrings/ocpanel.gpg] https://packages.ocpanel.app/apt trixie main" \
+        | sudo tee /etc/apt/sources.list.d/ocpanel-ocserv.list
+      sudo apt update && sudo apt install ocserv
+- id: fedora
+  name: Fedora and RHEL
+  steps:
+    - text: Add the ocpanel package repository and its key, with which your system checks the packages.
+      code: |-
+        sudo tee /etc/yum.repos.d/ocpanel.repo >/dev/null <<'EOF'
+        [ocpanel]
+        name=ocpanel
+        baseurl=https://packages.ocpanel.app/rpm
+        gpgcheck=1
+        repo_gpgcheck=1
+        gpgkey=https://packages.ocpanel.app/keys/packages.ocpanel.app.asc
+        EOF
+    - text: Install ocpanel.
+      code: sudo dnf install ocpanel
+    - text: Set up ocpanel. Replace vpn.example.com with the name of your server, and 192.168.1.0/24 with your own network.
+      code: sudo ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
+  note: On RHEL and systems based on it, such as AlmaLinux, ocserv is in the EPEL repository. Turn on EPEL before you install ocserv.
+- id: alpine
+  name: Alpine
+  steps:
+    - text: Add the ocpanel package repository and its key, with which your system checks the packages.
+      code: |-
+        wget -qO /etc/apk/keys/packages.ocpanel.app.rsa.pub \
+          https://packages.ocpanel.app/keys/packages.ocpanel.app.rsa.pub
+        echo "https://packages.ocpanel.app/alpine/v$(cut -d. -f1,2 /etc/alpine-release)/main" >>/etc/apk/repositories
+    - text: Install ocpanel and ocserv. Alpine itself has no package for ocserv.
+      code: apk add ocpanel ocserv
+    - text: The file /etc/ocserv/ocserv.conf contains only an example. Enter your certificate, your password file and your network there, and start ocserv.
+      code: |-
+        rc-update add ocserv default
+        rc-service ocserv start
+    - text: Set up ocpanel. Replace vpn.example.com with the name of your server, and 192.168.1.0/24 with your own network.
+      code: ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
+  note: If your users should sign in at an identity provider in the VPN client, install ocserv-oidc in place of ocserv.
+- id: static
+  name: Other systems
+  text: For other Linux systems with systemd or OpenRC, each release contains the program together with the installation script install.sh. The program runs on x86-64, ARM64 and ARMv7.
+  link: Releases on GitHub
+- id: docker
+  name: Docker
+  text: The Docker image docker-openconnect contains ocserv and ocpanel. The docs show the file docker-compose.yml that you need, and explain each step.
+  link: Install with Docker
+  href: https://docs.ocpanel.app/docs/get-started/install-with-docker/

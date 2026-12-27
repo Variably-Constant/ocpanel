@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block body %}
+<main class="signin">
+<section class="card signin-card" aria-labelledby="device-title">
+<div class="signin-head">
+<img class="logo-lg" src="{{ page.logo }}" alt="">
+<h1 id="device-title">{{ heading }}</h1>
+<p>Signed in as {{ user }}</p>
+</div>
+{% if let Some(error) = error %}
+<div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ error }}</span></div>
+{% endif %}
+<p class="signin-ask">{{ advice.ask }}</p>
+{% for reason in advice.reasons %}
+<div class="callout callout-warn"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SHIELD_WARNING }}"></path></svg><span>{{ reason }}</span></div>
+{% endfor %}
+{% for way in advice.ways %}
+<form method="post" action="/confirm/device">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="to" value="{{ to }}">
+<input type="hidden" name="at" value="{{ way.at }}">
+<button class="btn {% if advice.ways.len() == 1 %}btn-primary {% endif %}btn-block" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::LAPTOP }}"></path></svg>{{ way.text }}</button>
+</form>
+{% else %}
+<a class="btn btn-primary btn-block" href="{{ again }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg>Try again</a>
+{% endfor %}
+<p class="signin-foot">{{ advice.note }}</p>
+<p class="signin-foot"><a href="/">Back to your apps</a></p>
+</section>
+</main>
+{% endblock %}

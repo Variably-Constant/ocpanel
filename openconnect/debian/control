@@ -1,0 +1,86 @@
+Source: openconnect
+Section: net
+Priority: optional
+Maintainer: Variably Constant <admin@variablyconstant.com>
+Build-Depends: debhelper-compat (= 13),
+               groff,
+               libbrotli-dev,
+               libgmp-dev,
+               libidn2-dev,
+               libkrb5-dev,
+               liblz4-dev,
+               libp11-kit-dev,
+               libpcsclite-dev,
+               libproxy-dev,
+               libpskc-dev,
+               libstoken-dev,
+               libtasn1-6-dev,
+               libtss2-dev,
+               libunistring-dev,
+               libxml2-dev,
+               libzstd-dev,
+               m4,
+               meson,
+               nettle-dev,
+               ninja-build,
+               pkgconf,
+               python3:any,
+               zlib1g-dev
+Standards-Version: 4.7.2
+Homepage: https://www.infradead.org/openconnect/
+Rules-Requires-Root: no
+
+Package: openconnect
+Architecture: any
+Depends: libopenconnect5 (= ${binary:Version}),
+         procps,
+         vpnc-scripts,
+         ${misc:Depends},
+         ${shlibs:Depends}
+Recommends: python3
+Suggests: bash-completion, xdg-utils
+Description: open client for various network vendors SSL VPNs ${openconnect:With}
+ OpenConnect is an SSL VPN client initially created to support Cisco's
+ AnyConnect SSL VPN, and the client for the OpenConnect VPN server, ocserv.
+ .
+ This build links libopenconnect to a GnuTLS of its own in
+ /usr/lib/openconnect/gnutls, built with leancrypto for ML-KEM key exchange
+ and ML-DSA keys, and with a nettle of its own there too on a release whose
+ nettle is older than GnuTLS needs. The system's GnuTLS stays as it is.
+
+Package: libopenconnect5
+Architecture: any
+Multi-Arch: same
+Section: libs
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Recommends: ca-certificates
+Pre-Depends: ${misc:Pre-Depends}
+Description: open client for various network vendors SSL VPNs - shared library ${openconnect:With}
+ OpenConnect is an SSL VPN client initially created to support Cisco's
+ AnyConnect SSL VPN, and the client for the OpenConnect VPN server, ocserv.
+ .
+ This package provides the shared library, which NetworkManager's
+ OpenConnect plugin uses, linked to a GnuTLS of its own in
+ /usr/lib/openconnect/gnutls built with leancrypto for ML-KEM key exchange,
+ and with a nettle of its own there on a release whose nettle is older than
+ GnuTLS needs.
+
+Package: libopenconnect-dev
+Architecture: any
+Multi-Arch: same
+Section: libdevel
+Depends: liblz4-dev,
+         libopenconnect5 (= ${binary:Version}),
+         libp11-kit-dev,
+         libpcsclite-dev,
+         libproxy-dev,
+         libpskc-dev,
+         libstoken-dev,
+         libxml2-dev,
+         zlib1g-dev,
+         ${misc:Depends}
+Description: open client for various network vendors SSL VPNs - development files
+ OpenConnect is an SSL VPN client initially created to support Cisco's
+ AnyConnect SSL VPN, and the client for the OpenConnect VPN server, ocserv.
+ .
+ This package provides the header and development files.

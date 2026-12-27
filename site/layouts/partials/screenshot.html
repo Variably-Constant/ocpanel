@@ -1,0 +1,42 @@
+{{- /* A panel screenshot in the theme in force: (dict "name" "dashboard" "alt" "..." "sizes" "..." "eager" true "height" 1200 "anchor" "Bottom" "box" (slice 57 692 1721 1778)).
+Takes assets/screens/light/<name>.png and assets/screens/dark/<name>.png, or else the manual's pictures of that name (wiki/static/images/panel and its dark folder), and offers each as lossless WebP at the widths below that do not exceed it, which keeps the panel's flat colors exact. box cuts out one part of a picture, given as its left, top, right and bottom edge in the picture's own pixels. height cuts a tall picture to that many of its own pixels, from the top or from the anchor. The dark source has data-scheme, which site.js points at the theme chosen with the switch. */ -}}
+{{- $light := or (resources.Get (printf "screens/light/%s.png" .name)) (resources.Get (printf "manual/%s.png" .name)) -}}
+{{- $dark := or (resources.Get (printf "screens/dark/%s.png" .name)) (resources.Get (printf "manual/dark/%s.png" .name)) -}}
+{{- $sizes := .sizes | default "(min-width: 76rem) 72rem, calc(100vw - 32px)" -}}
+{{- if not (and $light $dark) -}}
+  {{- if hugo.IsProduction -}}
+    {{- errorf "site: screenshot %s needs a light and a dark picture under assets/screens, or in the manual" .name -}}
+  {{- else -}}
+    {{- warnf "site: screenshot %s is missing; a placeholder stands in for it" .name -}}
+<div class="shot-missing" role="img" aria-label="{{ .alt }}">Screenshot: {{ .name }}</div>
+  {{- end -}}
+{{- else -}}
+  {{- with .box -}}
+    {{- $corner := printf "%dx%d TopLeft" (index . 2) (index . 3) -}}
+    {{- $part := printf "%dx%d BottomRight" (sub (index . 2) (index . 0)) (sub (index . 3) (index . 1)) -}}
+    {{- $light = ($light.Crop $corner).Crop $part -}}
+    {{- $dark = ($dark.Crop $corner).Crop $part -}}
+  {{- end -}}
+  {{- with .height -}}
+    {{- $anchor := $.anchor | default "Top" -}}
+    {{- if lt . $light.Height -}}{{- $light = $light.Crop (printf "%dx%d %s" $light.Width . $anchor) -}}{{- end -}}
+    {{- if lt . $dark.Height -}}{{- $dark = $dark.Crop (printf "%dx%d %s" $dark.Width . $anchor) -}}{{- end -}}
+  {{- end -}}
+  {{- $widths := slice 640 960 1280 2560 -}}
+  {{- $sets := dict -}}
+  {{- range $scheme, $image := dict "light" $light "dark" $dark -}}
+    {{- $entries := slice -}}
+    {{- range $width := $widths | append $image.Width | uniq | sort -}}
+      {{- if le $width $image.Width -}}
+        {{- $resized := $image.Resize (printf "%dx webp lossless" $width) -}}
+        {{- $entries = $entries | append (printf "%s %dw" $resized.RelPermalink $width) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $sets = merge $sets (dict $scheme (delimit $entries ", ")) -}}
+  {{- end -}}
+  {{- $fallback := $light.Resize (printf "%dx webp lossless" (cond (lt $light.Width 1280) $light.Width 1280)) -}}
+<picture>
+<source data-scheme="dark" media="(prefers-color-scheme: dark)" type="image/webp" srcset="{{ index $sets "dark" }}" sizes="{{ $sizes }}">
+<img src="{{ $fallback.RelPermalink }}" srcset="{{ index $sets "light" }}" sizes="{{ $sizes }}" width="{{ $light.Width }}" height="{{ $light.Height }}" alt="{{ .alt }}"{{ if .eager }} fetchpriority="high"{{ else }} loading="lazy"{{ end }} decoding="async">
+</picture>
+{{- end -}}

@@ -78,6 +78,7 @@ impl Service {
                 problems.push(format!("The groups and sites could not be read: {error}"));
             }
         }
+        hits.extend(search::tunnel_hits(self.tunnels.list(), query));
         let certificates: Vec<ClientCertificate> = self
             .client_certificates
             .newest_first()

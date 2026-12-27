@@ -1,0 +1,48 @@
+{% extends "shell.html" %}
+{% import "server_choices.html" as server_choices %}
+{% block content %}
+{% include "servers_head.html" %}
+<section class="card" aria-labelledby="all-blocks-title">
+<div class="card-h"><h2 class="card-t" id="all-blocks-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SHIELD_STAR }}"></path></svg>Firewall blocklists</h2>{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="all-blocks-add-dialog" command="show-modal" aria-label="Block an address" data-tip="Block an address"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PROHIBIT }}"></path></svg></button>{% endif %}</div>
+{% if rows.is_empty() %}
+<p class="card-b empty">Nothing is blocked.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Address or network</th><th scope="col">Blocked on</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td class="wrap mono">{{ row.network }}</td>
+<td class="wrap" data-label="Blocked on">{% for place in row.places %}<div>{{ place.server }}: {{ place.lifts }}</div>{% if !place.why.is_empty() %}<div class="cell-sub">{{ place.why }}</div>{% endif %}{% endfor %}</td>
+{% if can_operate %}<td class="actions">{% if row.can_lift %}<button class="btn btn-sm btn-icon" type="button" commandfor="{{ row.dom }}-dialog" command="show-modal" aria-label="Lift the block of {{ row.network }}" data-tip="Lift the block"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ERASER }}"></path></svg></button>{% endif %}</td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+{% if can_operate %}
+<dialog class="card modal" id="all-blocks-add-dialog" aria-labelledby="all-blocks-add-title">
+<form method="post" action="/servers/block"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="all-blocks-add-title">Block an address</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="all-blocks-network">Address or network</label><input class="input mono" id="all-blocks-network" name="network" placeholder="203.0.113.7 or 2001:db8::/64" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="all-blocks-duration">For</label><select class="input" id="all-blocks-duration" name="duration"><option value="1">1 hour</option><option value="24" selected>1 day</option><option value="168">1 week</option><option value="lifted">Until lifted</option></select></div>
+{% call server_choices::choices(spots) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="all-blocks-add-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Block</button></div>
+</form>
+</dialog>
+{% for row in rows %}{% if row.can_lift %}
+<dialog class="card modal" id="{{ row.dom }}-dialog" aria-labelledby="{{ row.dom }}-title">
+<form method="post" action="/servers/unblock"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="network" value="{{ row.network }}">
+<div class="card-h"><h2 class="card-t" id="{{ row.dom }}-title">Lift the block of {{ row.network }}</h2></div>
+<div class="card-b stack">{% call server_choices::choices(row.spots) %}{% endcall %}</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ row.dom }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Lift the block</button></div>
+</form>
+</dialog>
+{% endif %}{% endfor %}
+{% endif %}
+{% endblock %}

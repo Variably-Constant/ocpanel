@@ -2,7 +2,7 @@
 //! directories its `config-per-user` and `config-per-group` options name,
 //! when a user connects. The panel manages a fixed IPv4 address (users
 //! only), routes, DNS servers, download and upload limits, and whether a
-//! user is held to their routes; every other line of a file is kept as it
+//! user is limited to their routes; every other line of a file is kept as it
 //! stands. ocserv reads a user's group file and then the user's own:
 //! routes, DNS servers and the other lists (NetBIOS name servers, domains
 //! resolved through the VPN, networks kept out of the tunnel and published
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dns_filters;
 use crate::extras;
 use crate::files;
 use crate::net::Network;
@@ -168,6 +169,7 @@ impl Overrides {
             },
             routes: self.routes.join("\n"),
             dns: self.dns.join("\n"),
+            dns_choice: String::new(),
             download: limit(self.download),
             upload: limit(self.upload),
             restrict: match self.restrict {
@@ -189,6 +191,16 @@ impl Overrides {
                     (option.clone(), text)
                 })
                 .collect(),
+        }
+    }
+
+    /// What a settings form shows as chosen for these DNS servers, as
+    /// [`Form::dns_choice`] has it.
+    pub fn dns_choice(&self) -> &'static str {
+        match dns_filters::of(&self.dns) {
+            Some(filter) => filter.key,
+            None if self.dns.is_empty() => "inherit",
+            None => "typed",
         }
     }
 
@@ -290,7 +302,12 @@ impl Overrides {
 pub struct Form {
     pub fixed_ipv4: String,
     pub routes: String,
+    /// The typed DNS servers, which `dns_choice` can set aside.
     pub dns: String,
+    /// `inherit` for no DNS servers, a key of dns_filters.rs for that
+    /// filter's, and `typed` or nothing for those in `dns`.
+    #[serde(default)]
+    pub dns_choice: String,
     pub download: String,
     pub upload: String,
     pub restrict: String,
@@ -320,7 +337,10 @@ impl Form {
                 self.routes = posted.routes.clone();
                 self.restrict = posted.restrict.clone();
             }
-            Section::Dns => self.dns = posted.dns.clone(),
+            Section::Dns => {
+                self.dns = posted.dns.clone();
+                self.dns_choice = posted.dns_choice.clone();
+            }
             Section::Speed => {
                 self.download = posted.download.clone();
                 self.upload = posted.upload.clone();
@@ -407,21 +427,6 @@ pub fn check(
                 .to_owned(),
         );
     }
-    let mut dns = Vec::new();
-    for line in form
-        .dns
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        let server: IpAddr = line
-            .parse()
-            .map_err(|error| format!("DNS server '{line}' is not an IP address: {error}"))?;
-        let server = server.to_string();
-        if !dns.contains(&server) {
-            dns.push(server);
-        }
-    }
     let restrict = match form.restrict.as_str() {
         "" | "inherit" => None,
         "yes" => Some(true),
@@ -435,12 +440,42 @@ pub fn check(
     Ok(Overrides {
         fixed_ipv4,
         routes,
-        dns,
+        dns: dns_servers(form, context.pool6.is_some())?,
         download: limit(&form.download, "download limit")?,
         upload: limit(&form.upload, "upload limit")?,
         restrict,
         extra: extras::check(&form.extra, owner, context)?,
     })
+}
+
+/// The DNS servers a form chooses, each once. A filter's servers with an
+/// IPv6 address are among them only when the VPN gives clients one, `ipv6`:
+/// ocserv also sends them to a client without.
+fn dns_servers(form: &Form, ipv6: bool) -> Result<Vec<String>, String> {
+    let typed = match form.dns_choice.as_str() {
+        "inherit" => return Ok(Vec::new()),
+        "" | "typed" => &form.dns,
+        key => {
+            return match dns_filters::named(key) {
+                Some(filter) => Ok(filter.servers(ipv6)),
+                None => Err(format!("'{key}' is not a choice for the DNS servers")),
+            };
+        }
+    };
+    let mut servers = Vec::new();
+    for line in typed.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let server: IpAddr = line
+            .parse()
+            .map_err(|error| format!("DNS server '{line}' is not an IP address: {error}"))?;
+        let server = server.to_string();
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    match form.dns_choice == "typed" && servers.is_empty() {
+        true => Err("type the address of a DNS server, or choose \"As inherited\"".to_owned()),
+        false => Ok(servers),
+    }
 }
 
 /// A limit typed in Mbps, as bytes per second; none when empty.
@@ -859,13 +894,18 @@ impl Directories {
     }
 
     /// The networks the users' and groups' files publish, but `except`'s,
-    /// each with who publishes it, as "user alex" or "group lab".
-    pub fn published(&self, except: (Owner, &str)) -> Result<Vec<(String, Network)>, String> {
+    /// each with whose it is, as "which user alex publishes".
+    pub fn published(
+        &self,
+        except: Option<(Owner, &str)>,
+    ) -> Result<Vec<(String, Network)>, String> {
         Ok(self
             .publishers()?
             .into_iter()
-            .filter(|(owner, name, _network)| (*owner, name.as_str()) != except)
-            .map(|(owner, name, network)| (format!("{} {name}", owner.noun()), network))
+            .filter(|(owner, name, _network)| Some((*owner, name.as_str())) != except)
+            .map(|(owner, name, network)| {
+                (format!("which {} {name} publishes", owner.noun()), network)
+            })
             .collect())
     }
 
@@ -937,6 +977,7 @@ mod tests {
                 "fixed_ipv4" => form.fixed_ipv4 = value,
                 "routes" => form.routes = value,
                 "dns" => form.dns = value,
+                "dns_choice" => form.dns_choice = value,
                 "download" => form.download = value,
                 "upload" => form.upload = value,
                 "restrict" => form.restrict = value,
@@ -1020,6 +1061,41 @@ mod tests {
                 "{pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_form_chooses_a_filters_dns_servers_or_types_others() {
+        let pool6 = Network::parse("fd00:9::/64").unwrap();
+        let checked = |choice: &str, pool6: Option<&Network>| {
+            let form = form(&[("dns", "10.20.0.53"), ("dns_choice", choice)]);
+            let context = extras::Context {
+                pool6,
+                ..context(None)
+            };
+            check(&form, Owner::Group, &context, &[])
+        };
+        let four = ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"];
+        for (choice, pool6, servers) in [
+            ("inherit", None, &[][..]),
+            ("", None, &["10.20.0.53"][..]),
+            ("typed", None, &["10.20.0.53"][..]),
+            ("quad9", None, &four[..2]),
+            ("quad9", Some(&pool6), &four[..]),
+        ] {
+            let settings = checked(choice, pool6).unwrap();
+            assert_eq!(settings.dns, servers, "{choice}");
+            let shown = match choice {
+                "" => "typed",
+                choice => choice,
+            };
+            assert_eq!(settings.dns_choice(), shown, "{choice}");
+        }
+        assert_eq!(
+            checked("quad8", None).unwrap_err(),
+            "'quad8' is not a choice for the DNS servers"
+        );
+        let nothing = form(&[("dns", " \n"), ("dns_choice", "typed")]);
+        assert!(check(&nothing, Owner::Group, &context(None), &[]).is_err());
     }
 
     #[test]
@@ -1118,11 +1194,11 @@ mod tests {
             let routes: Vec<String> = routes.iter().map(|route| (*route).to_owned()).collect();
             directories.write_site_routes(owner, name, &routes).unwrap()
         };
-        let held = |owner: Owner, name: &str| directories.site_routes(owner, name).unwrap();
+        let routes_of = |owner: Owner, name: &str| directories.site_routes(owner, name).unwrap();
         let both = ["10.99.0.0/16", "10.88.0.0/24"];
         assert!(write(Owner::Group, "staff", &both));
         assert_eq!(directories.read(Owner::Group, "staff").unwrap(), None);
-        assert_eq!(held(Owner::Group, "staff"), both);
+        assert_eq!(routes_of(Owner::Group, "staff"), both);
         assert!(!write(Owner::Group, "staff", &both));
         assert!(write(Owner::Group, "staff", &[]));
         assert!(!groups.join("staff").exists());
@@ -1133,7 +1209,7 @@ mod tests {
         assert_eq!(own.routes, ["10.1.0.0/16"]);
         own.dns = vec!["10.1.0.53".to_owned()];
         directories.write(Owner::User, "alex", &own).unwrap();
-        assert_eq!(held(Owner::User, "alex"), ["10.88.0.0/24"]);
+        assert_eq!(routes_of(Owner::User, "alex"), ["10.88.0.0/24"]);
         assert_eq!(directories.read(Owner::User, "alex").unwrap(), Some(own));
         assert!(write(Owner::User, "alex", &[]));
         let alex = fs::read_to_string(users.join("alex")).unwrap();
@@ -1243,9 +1319,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            directories.published((Owner::User, "branch")).unwrap(),
-            [("group lab".to_owned(), net("fd00:10::/64"))]
+            directories
+                .published(Some((Owner::User, "branch")))
+                .unwrap(),
+            [("which group lab publishes".to_owned(), net("fd00:10::/64"))]
         );
+        assert_eq!(directories.published(None).unwrap().len(), 3);
         assert_eq!(
             route_network("10.12.0.0/255.255.0.0").unwrap(),
             net("10.12.0.0/16")
@@ -1275,12 +1354,14 @@ mod tests {
         };
         let posted = Form {
             dns: "10.2.0.53".to_owned(),
+            dns_choice: "typed".to_owned(),
             routes: "ignored, since routes are not on the DNS tab".to_owned(),
             extra: BTreeMap::from([("tunnel-all-dns".to_owned(), "on".to_owned())]),
             ..Form::default()
         };
         let merged = saved.form().with_section(Section::Dns, &posted).unwrap();
         assert_eq!(merged.dns, "10.2.0.53");
+        assert_eq!(merged.dns_choice, "typed");
         assert_eq!(
             (merged.routes.as_str(), merged.restrict.as_str()),
             ("10.1.0.0/16", "yes")

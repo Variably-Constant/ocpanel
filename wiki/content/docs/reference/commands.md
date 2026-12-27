@@ -1,104 +1,148 @@
 ---
 title: Commands
-weight: 4
+weight: 2
 ---
 
-These programs set up ocpanel and manage the ocserv beside it. Run them as root.
+You can manage the VPN server in a terminal without the panel. This page lists the commands.
+
+{{< tabs >}}
+{{< tab name="Docker" >}}
+The programs are in the container. Write `docker exec openconnect` in front of each command:
+
+```bash
+docker exec openconnect occtl show users
+```
+
+If a command asks for a password, write `docker exec -it openconnect`.
+{{< /tab >}}
+{{< tab name="Linux host" >}}
+The programs need root rights. Write `sudo` in front of each command:
+
+```bash
+sudo occtl show users
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Program | Tasks |
+|---|---|
+| [`ocpasswd`](#ocpasswd-manage-users) | Add, change, lock and remove VPN users. |
+| [`occtl`](#occtl-manage-sessions-and-bans) | Show and end sessions, lift bans, and load the configuration again. |
+| [`ocpanel backup` and `ocpanel restore`](#ocpanel-backup-and-ocpanel-restore) | Make a backup of the server and restore it. |
+| [`ocpanel setup`](#ocpanel-setup) | Set ocpanel up on a Linux host after the installation. |
+| [`ocpanel check-config`](#ocpanel-check-config) | Check the settings on a Linux host before a restart. |
+
+## ocpasswd: manage users
+
+`ocpasswd` changes the file with the passwords of the VPN users. ocserv reads this file at each sign-in, so you do not have to restart anything.
+
+```text
+ocpasswd -c FILE [options] USERNAME
+```
+
+`FILE` is the path of the password file. In Docker, it is `/config/ocpasswd`. On a Linux host, you find it in `ocserv.conf` in the line with `plain[passwd=...]`, for example `/etc/ocserv/ocpasswd`.
+
+| Command | What the command does |
+|---|---|
+| `ocpasswd -c FILE alice` | Adds the user `alice`, or changes the password if the user exists. The command asks for the password twice. |
+| `ocpasswd -c FILE -g staff,admins alice` | Also sets the groups of the user. |
+| `ocpasswd -c FILE -l alice` | Locks the user. The user cannot sign in anymore. |
+| `ocpasswd -c FILE -u alice` | Unlocks the user. |
+| `ocpasswd -c FILE -d alice` | Removes the user. |
+
+In a script, you can send the password to the standard input of the command.
+
+If a user is connected when you lock or remove them, their session continues. To end it, use `occtl terminate user alice`.
+
+## occtl: manage sessions and bans
+
+`occtl` controls the running VPN server. On a Linux host, `ocserv.conf` must contain the line `use-occtl = true`. `ocpanel setup` adds it.
+
+```text
+occtl [--json] COMMAND
+```
+
+With `--json`, the output is JSON, which is easier to read for scripts.
+
+| Command | What the command does |
+|---|---|
+| `show status` | Shows whether the server runs, and its counters. If the server does not respond, the exit status is not 0. |
+| `show users` | Lists the connected sessions. |
+| `show user NAME` | Shows the details of all sessions of a user. |
+| `show id ID` | Shows the details of one session. You find the ID in the output of `show users`. |
+| `show events` | Shows connections and disconnections at the moment they happen. Press Control+C to stop. |
+| `show iroutes` | Lists the networks behind users that are [sites](../connect-sites-through-the-vpn/). |
+| `show sessions all`, `show sessions valid` | Lists all saved sign-ins, or only those that a client can still use to connect again. |
+| `show session SID` | Shows one saved sign-in. |
+| `disconnect user NAME`, `disconnect id ID` | Ends a session. The user then has to enter the password again. If you have set `persistent-cookies = true` in `ocserv.conf`, the saved sign-in stays, and the client can connect again without the password. |
+| `terminate user NAME`, `terminate id ID` | Ends a session and always deletes the saved sign-in, also with `persistent-cookies = true`. The user then has to enter the password again. This command exists in ocserv 1.4.2 and later. |
+| `terminate session SID` | Deletes a saved sign-in. If the client is still connected, the connection stays open. This command exists in ocserv 1.4.2 and later. |
+| `show ip bans` | Lists the banned addresses. |
+| `show ip ban points` | Lists all addresses that have points for wrong passwords. |
+| `unban ip ADDRESS` | Lifts the ban of an address. |
+| `reload` | Loads the configuration and the certificates again without a restart. |
+| `stop now` | Stops the VPN server. In Docker, the container stops too, and Docker starts it again if the compose file contains `restart: unless-stopped`. To stop the container until you start it yourself, use `docker stop openconnect`. |
+
+## ocpanel backup and ocpanel restore
+
+`ocpanel backup` writes a backup to the standard output. `ocpanel restore` reads a backup from the standard input and checks it. ocpanel restores the files when it starts the next time. [Back Up And Restore The Server](../back-up-and-restore-the-server/) has complete examples.
+
+| Command | What the command does |
+|---|---|
+| `ocpanel backup` | Makes a backup that is encrypted with a passphrase. |
+| `ocpanel backup --plain` | Makes a backup without encryption. |
+| `ocpanel backup --with-location-databases` | Also includes the databases of countries and places. |
+| `ocpanel restore` | Restores a backup. Files that are not in the backup are removed. ocpanel saves a copy of each replaced file in `panel/restore-kept/` in the data folder. |
+| `ocpanel restore --lay-over` | Does not remove files that are not in the backup. |
+| `ocpanel restore --discard-replaced` | Does not save copies of the replaced files. |
+
+Only one backup can wait for the next start. If you run `ocpanel restore` a second time before the restart, the command refuses the second backup. To use the second one instead, select **Cancel the restore** in the panel, or delete the folder `panel/backup/staged` in the data folder. Then run the command again.
+
+There are two ways to provide the passphrase:
+
+- Add `--passphrase-file PATH` with the path of a file that contains the passphrase.
+- Set the variable `OCPANEL_PASSPHRASE`. In Docker, `docker exec -e OCPANEL_PASSPHRASE` passes the variable to the container. `sudo` does not pass it.
 
 ## ocpanel setup
 
-Sets ocpanel up beside the host's ocserv after its package is installed: writes `/etc/ocpanel/ocpanel.env` from ocserv.conf, makes ocpanel's session hook ocserv's connect-script and disconnect-script, which hands each session on to the scripts ocserv.conf named before, has ocserv reload and starts ocpanel.
+This command exists only on a Linux host. Run it once after you installed the package. It sets ocpanel up for the installed ocserv and starts it. [How The Configuration Is Built](../how-the-configuration-is-built/#what-ocpanel-setup-changes) lists what the command changes.
 
 ```bash
 sudo ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
 ```
 
-| Option | Effect |
+| Option | What the option does |
 |---|---|
-| `--hostname NAME` | The name admins reach the panel by. Without it, the host's own name. |
-| `--port PORT` | The panel's port, 8443 unless given. |
-| `--allow NETWORKS` | The networks that may reach the panel besides VPN clients, comma-separated. Without it, only the host itself and VPN clients. |
-| `--lan NETWORKS` | The networks where a password alone signs in; elsewhere the panel also asks for a second factor. |
-| `--config FILE` | ocserv's configuration, `/etc/ocserv/ocserv.conf` unless given. |
-| `--service NAME` | ocserv's systemd unit or OpenRC service, `ocserv` unless given. |
-| `--uninstall` | Puts ocserv.conf's own scripts back, stops ocpanel and takes its firewall out. Removing the package does the same. |
-| `--uninstall --purge` | Also removes `/etc/ocpanel` and `/var/lib/ocpanel`. |
+| `--hostname NAME` | The name with which you open the panel. The default is the name of the host. |
+| `--port PORT` | The port of the panel. The default is 8443. |
+| `--allow NETWORKS` | The networks from which the panel can be opened. Separate several networks with commas. Without this option, only the host itself and connected VPN clients can open the panel. |
+| `--lan NETWORKS` | The networks in which admins can sign in with only a password. In all other networks, they need a second factor. |
+| `--config FILE` | The configuration file of ocserv. The default is `/etc/ocserv/ocserv.conf`. |
+| `--service NAME` | The name of the ocserv service. The default is `ocserv`. |
+| `--uninstall` | Stops ocpanel, removes its firewall rules and restores your own scripts in `ocserv.conf`. This also happens when you remove the package. |
+| `--uninstall --purge` | Also deletes the settings and all data of ocpanel in `/etc/ocpanel` and `/var/lib/ocpanel`. |
 
-Run again over an existing `/etc/ocpanel/ocpanel.env`, setup keeps it; change a setting by editing the file and restarting ocpanel.
+The first four options apply only when you run the command for the first time. To change these settings later, edit `/etc/ocpanel/ocpanel.env` and restart ocpanel.
 
-## ocpasswd
+## ocpanel check-config
 
-Edits the password file. ocserv reads the file at every login, so a change applies to the next login.
+This command checks the settings of ocpanel. If a value is not valid, it shows the name of the variable and the reason. Otherwise, it shows the address of the panel and what the settings turn on.
+
+On a Linux host, run it after you have changed `/etc/ocpanel/ocpanel.env` and before you restart ocpanel. The command reads the settings from this file:
 
 ```bash
-sudo ocpasswd -c /etc/ocserv/ocpasswd [options] USERNAME
+sudo ocpanel check-config
 ```
 
-| Option | Effect |
-|---|---|
-| none | Adds the user or changes the password. Asks twice on a terminal; without one, reads one line from standard input. |
-| `-g GROUPS`, `--groupname=GROUPS` | Sets the user's groups, comma-separated. |
-| `-l`, `--lock` | Locks the user; logins are refused. |
-| `-u`, `--unlock` | Unlocks the user. |
-| `-d`, `--delete` | Removes the user. |
-| `-c FILE`, `--passwd=FILE` | The password file: the one ocserv.conf's `plain[passwd=...]` names, which ocpanel's env file also gives as `PASSWD_FILE`. |
-
-## occtl
-
-Queries and controls the running server through its control socket, which needs `use-occtl = true` in ocserv.conf.
+In Docker, the command shows the settings with which the container runs:
 
 ```bash
-sudo occtl [--json] COMMAND
+docker exec openconnect ocpanel check-config
 ```
 
-`--json` prints JSON instead of text, for scripts. `occtl` with no command opens an interactive prompt.
+## Examples of the output
 
-| Command | Effect |
-|---|---|
-| `show status` | Server status and statistics; exits non-zero when ocserv does not respond. |
-| `show users` | The connected sessions, one per line. |
-| `show user NAME` | Details of each session of one user: addresses, DNS, routes, traffic and the client. |
-| `show id ID` | The same for one session, by the ID `show users` prints. |
-| `show sessions all`, `show sessions valid` | Session cookies, all or only those a client can still reconnect with. |
-| `show session SID` | One session cookie. |
-| `show ip bans` | Banned client addresses. |
-| `show ip ban points` | Every client address with points toward a ban. |
-| `show iroutes` | Routes that users' per-user settings make them offer. |
-| `show events` | Connections and disconnections as they happen, until interrupted. |
-| `disconnect user NAME`, `disconnect id ID` | Ends sessions; the client may reconnect with its cookie. |
-| `terminate user NAME`, `terminate id ID` | Ends sessions and invalidates their cookies, so the client must log in again. |
-| `terminate session SID` | Invalidates one cookie of a disconnected session. |
-| `unban ip ADDRESS` | Lifts a ban. |
-| `reload` | Reloads the configuration and certificates. |
-| `stop now` | Stops ocserv; its service manager may start it again. |
-
-## ocpanel backup and ocpanel restore
-
-Write a backup of ocpanel's data and ocserv's files to standard output, and stage one from standard input for ocpanel's next start. See [Back Up And Restore The Server](../../how-to/back-up-and-restore-the-server/).
-
-```bash
-sudo ocpanel backup --passphrase-file /root/backup-passphrase > server.tar.gz.age
-sudo ocpanel restore --passphrase-file /root/backup-passphrase < server.tar.gz.age
-sudo systemctl restart ocpanel
-```
-
-Both read ocpanel's settings from `/etc/ocpanel/ocpanel.env`. The passphrase comes from the file `--passphrase-file` names, without its line ending, or from `OCPANEL_PASSPHRASE` in the command's own environment, which `sudo` does not pass on.
-
-| Command and switch | Effect |
-|---|---|
-| `ocpanel backup` | Writes a backup encrypted with the passphrase. Refuses to write to a terminal. |
-| `ocpanel backup --plain` | Writes a plain tar.gz instead, and takes no passphrase. |
-| `ocpanel backup --with-location-databases` | Puts the location databases in `/var/lib/ocpanel/geoip` in the backup too. |
-| `ocpanel restore` | Checks the backup on standard input whole and stages it. ocpanel's next start replaces `/var/lib/ocpanel` with it, removing files not in the backup, puts ocserv's files back where the env file keeps them, and keeps copies of replaced files in `/var/lib/ocpanel/panel/restore-kept/`. |
-| `ocpanel restore --lay-over` | Leaves files that are not in the backup where they are. |
-| `ocpanel restore --discard-replaced` | Keeps no copies of what the restore replaces. |
-| `--passphrase-file PATH` | Reads the passphrase from the file at `PATH`. |
-
-## Output
-
-From a test run, with two sessions of the user `smoke` connected.
-
-`occtl show users`:
+`occtl show users` shows one line for each session:
 
 ```text
       id     user    vhost             ip         vpn-ip device   since    dtls-cipher    status
@@ -106,9 +150,11 @@ From a test run, with two sessions of the user `smoke` connected.
       88    smoke  default      10.89.0.3 192.168.255.80  vpns0    34s      (no-dtls) connected
 ```
 
-`ip` is the client's own address and `vpn-ip` its address in the tunnel. `dtls-cipher` shows the UDP channel's cipher, or `(no-dtls)` while the session runs over TCP only.
+- `ip` is the address from which the client connects.
+- `vpn-ip` is the address of the client in the VPN.
+- `dtls-cipher` is the cipher of the UDP connection. `(no-dtls)` means that the client uses only TCP.
 
-`occtl show user smoke` prints a block per session:
+`occtl show user smoke` shows the details of each session of the user `smoke`:
 
 ```text
 	ID: 94
@@ -136,7 +182,7 @@ From a test run, with two sessions of the user `smoke` connected.
 	Restricted to routes: False
 ```
 
-`occtl --json show users` prints the same fields as a JSON array, one object per session, with numbers and lists as JSON values:
+`occtl --json show users` shows the same details as JSON. This example is shortened:
 
 ```json
 [
@@ -158,9 +204,7 @@ From a test run, with two sessions of the user `smoke` connected.
 ]
 ```
 
-The object above is cut to the commonly used fields; each object also has `Groupname`, `vhost`, `MTU`, `Local Device IP`, `P-t-P IPv4`, `P-t-P IPv6`, `User-Agent`, the `_RX`/`_TX` text forms, the averages, `DPD`, `KeepAlive`, `Hostname`, both timestamps in text and `raw_` form, `Full session`, `Session`, `NBNS`, `Split-DNS-Domains`, `Routes`, `No-routes`, `iRoutes` and `Restricted to ports`.
-
-`occtl show status`:
+`occtl show status` shows the state of the server. The same counters for the current statistics period follow after these lines:
 
 ```text
 General info:
@@ -174,5 +218,3 @@ General info:
 	Total authentication failures: 0
 	IPs in ban list: 0
 ```
-
-followed by the same counters for the current statistics period.

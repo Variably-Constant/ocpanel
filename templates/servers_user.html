@@ -1,0 +1,39 @@
+{% extends "shell.html" %}
+{% import "server_choices.html" as server_choices %}
+{% import "password_choice.html" as password_choice %}
+{% block content %}
+{% include "servers_head.html" %}
+<section class="card" aria-labelledby="one-user-title">
+<div class="card-h"><h2 class="card-t" id="one-user-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS }}"></path></svg>{{ name }}</h2><span class="act-row">{% for act in acts %}<button class="btn btn-sm btn-icon{% if act.danger %} btn-danger{% endif %}" type="button" commandfor="{{ act.key }}-dialog" command="show-modal" aria-label="{{ act.title }}" data-tip="{{ act.title }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ act.icon }}"></path></svg></button>{% endfor %}</span></div>
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Server</th><th scope="col">Status</th><th scope="col">Groups</th><th scope="col">Sessions</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td class="wrap">{{ row.server }}</td>
+<td data-label="Status"><span class="pill {{ row.pill.0 }}">{{ row.pill.1 }}</span></td>
+<td class="wrap" data-label="Groups">{{ row.groups }}</td>
+<td data-label="Sessions">{{ row.sessions }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+</section>
+{% for act in acts %}
+<dialog class="card modal{% if act.password %} modal-wide{% endif %}" id="{{ act.key }}-dialog" aria-labelledby="{{ act.key }}-title">
+<form method="post" action="/servers/change-user"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="change" value="{{ act.key }}"><input type="hidden" name="name" value="{{ name }}">
+<div class="card-h"><h2 class="card-t" id="{{ act.key }}-title">{{ act.title }}</h2></div>
+<div class="card-b form-grid">
+<p class="empty field-span">{{ act.text }}</p>
+{% call server_choices::choices(act.spots) %}{% endcall %}
+{% if let Some(groups) = act.groups %}<div class="field{% if !act.email %} field-span{% endif %}"><label class="label" for="{{ act.key }}-groups">Groups</label><input class="input" id="{{ act.key }}-groups" name="groups" value="{{ groups }}" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Separate several with commas; empty for none.</p></div>{% endif %}
+{% if act.email %}<div class="field"><label class="label" for="{{ act.key }}-email">Email</label><input class="input" id="{{ act.key }}-email" name="email" type="email" placeholder="name@example.com" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="hint">Optional.</p></div>{% endif %}
+{% if act.password %}{% call password_choice::choice(act.key, min_length) %}{% endcall %}{% endif %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ act.key }}-dialog" command="close">Cancel</button><button class="btn {% if act.danger %}btn-danger{% else %}btn-primary{% endif %}" type="submit">{{ act.submit }}</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% endblock %}

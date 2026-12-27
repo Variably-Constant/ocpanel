@@ -1,14 +1,31 @@
 //! IP networks in CIDR notation, as PANEL_LAN_NETWORKS and the other network
 //! lists are written.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// An IPv4 or IPv6 network: an address and a prefix length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Network {
     address: IpAddr,
     prefix: u8,
+}
+
+/// As text in CIDR form.
+impl Serialize for Network {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Network {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Network::parse(&text).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Network {
@@ -75,17 +92,28 @@ impl Network {
         }
     }
 
+    /// Whether the two networks have an address in common, which is when one
+    /// of them is inside the other.
+    pub fn overlaps(&self, other: &Network) -> bool {
+        self.contains(other.address) || other.contains(self.address)
+    }
+
     pub fn is_ipv4(&self) -> bool {
         self.address.is_ipv4()
     }
 
-    /// Whether the network holds every address of its family, as
+    /// The length of the network's prefix, in bits.
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Whether the network contains every address of its family, as
     /// `0.0.0.0/0` and `::/0` do.
     pub fn is_every_address(&self) -> bool {
         self.prefix == 0
     }
 
-    /// The network as ipset's hash:net sets hold it: itself, or, since they
+    /// The network as ipset's hash:net sets store it: itself, or, since they
     /// take no prefix of length 0, the two halves of a network that spans
     /// its whole family.
     pub fn ipset_parts(&self) -> Vec<String> {
@@ -149,6 +177,47 @@ pub fn any_contains(networks: &[Network], address: IpAddr) -> bool {
     networks.iter().any(|network| network.contains(address))
 }
 
+/// Networks, to find out whether another one overlaps any of them without
+/// comparing it with each.
+#[derive(Debug, Default)]
+pub struct Covered {
+    /// The first and the last address of each network that is inside no other
+    /// one. Networks that overlap are inside each other, so none of these do.
+    spans: BTreeMap<IpAddr, IpAddr>,
+}
+
+impl Covered {
+    pub fn add(&mut self, network: &Network) {
+        let (first, last) = span(network);
+        let before = self.spans.range(..=first).next_back();
+        if before.is_some_and(|(_first, end)| *end >= last) {
+            return;
+        }
+        let inside = self.spans.range(first..=last);
+        let inside: Vec<IpAddr> = inside.map(|(start, _end)| *start).collect();
+        for start in inside {
+            self.spans.remove(&start);
+        }
+        self.spans.insert(first, last);
+    }
+
+    /// Whether one of the networks has an address in common with `network`.
+    pub fn overlaps(&self, network: &Network) -> bool {
+        let (first, last) = span(network);
+        let before = self.spans.range(..=last).next_back();
+        before.is_some_and(|(_first, end)| *end >= first)
+    }
+}
+
+/// The edges of `network`, those of IPv4-mapped IPv6 addresses as IPv4.
+fn span(network: &Network) -> (IpAddr, IpAddr) {
+    let (first, last) = network.edges();
+    match (first.to_canonical(), last.to_canonical()) {
+        (IpAddr::V4(first), IpAddr::V4(last)) => (IpAddr::V4(first), IpAddr::V4(last)),
+        (_, _) => (first, last),
+    }
+}
+
 fn mask_u32(prefix: u8) -> u32 {
     match prefix {
         0 => 0,
@@ -185,6 +254,73 @@ mod tests {
         let lan = Network::parse("192.168.1.7/24").unwrap();
         assert!(lan.contains(ip("192.168.1.200")));
         assert_eq!(lan.to_string(), "192.168.1.0/24");
+    }
+
+    #[test]
+    fn a_set_of_networks_overlaps_what_one_of_them_overlaps() {
+        let parsed = |texts: &[&str]| -> Vec<Network> {
+            let networks = texts.iter().map(|text| Network::parse(text));
+            networks.collect::<Result<_, _>>().unwrap()
+        };
+        let networks = parsed(&[
+            "10.1.2.3",
+            "10.0.0.0/8",
+            "192.0.2.0/24",
+            "192.0.2.128/25",
+            "198.51.100.7",
+            "2001:db8:5::/64",
+            "2001:db8:6::1",
+            "2001:db8::/32",
+            "::/0",
+            "0.0.0.0/0",
+        ]);
+        let others = parsed(&[
+            "9.255.255.255",
+            "10.200.0.0/16",
+            "11.0.0.0/8",
+            "192.0.2.1",
+            "192.0.3.0/24",
+            "198.51.100.0/24",
+            "198.51.100.8",
+            "203.0.113.0/24",
+            "203.0.113.9",
+            "2001:db8:5::7",
+            "2001:db9::/32",
+            "fd00::/8",
+            "8000::/1",
+            "128.0.0.0/1",
+        ]);
+        for count in 0..=networks.len() {
+            let mut covered = Covered::default();
+            for network in &networks[..count] {
+                covered.add(network);
+            }
+            for network in networks.iter().chain(&others) {
+                let one_by_one = networks[..count].iter().any(|one| one.overlaps(network));
+                assert_eq!(covered.overlaps(network), one_by_one, "{count}: {network}");
+            }
+        }
+        let mapped = parsed(&["::ffff:203.0.113.9", "203.0.113.0/24", "::/0"]);
+        let mut covered = Covered::default();
+        covered.add(&mapped[0]);
+        let found: Vec<bool> = mapped.iter().map(|one| covered.overlaps(one)).collect();
+        assert_eq!(found, [true, true, false]);
+    }
+
+    #[test]
+    fn networks_overlap_when_one_is_inside_the_other() {
+        let overlaps = |one: &str, other: &str| {
+            let (one, other) = (Network::parse(one).unwrap(), Network::parse(other).unwrap());
+            assert_eq!(one.overlaps(&other), other.overlaps(&one));
+            one.overlaps(&other)
+        };
+        assert!(overlaps("192.0.2.0/24", "192.0.2.7"));
+        assert!(overlaps("192.0.2.7/24", "192.0.2.128/25"));
+        assert!(overlaps("0.0.0.0/0", "192.0.2.7"));
+        assert!(overlaps("2001:db8::/32", "2001:db8:5::/64"));
+        assert!(!overlaps("192.0.2.0/25", "192.0.2.128/25"));
+        assert!(!overlaps("0.0.0.0/0", "::/0"));
+        assert!(!overlaps("2001:db8:5::/64", "2001:db8:6::/64"));
     }
 
     #[test]

@@ -1,0 +1,69 @@
+{{- /* A picture of the panel as a page shows it: (dict "image" <the picture file as a resource> "query" <the values behind the picture's address>).
+box=<left>,<top>,<right>,<bottom> cuts out that part of the picture. mark=<left>,<top>,<right>,<bottom> puts an outline around a button or a field and can stand there several times. A fifth value from 1 to 9 puts this number at the left side of the outline, or at the top left corner of a tall one. A t behind the number, such as 2t, puts it at the middle of the upper side, for a button that has another button at its left. A b, such as 2b, puts it at the middle of the lower side, for a button at the upper edge of the picture. All edges are in the picture file's own pixels, so they stay the same when the box changes. The pieces of the outline are in assets/marks. */ -}}
+{{- $image := .image -}}
+{{- $left := 0 -}}
+{{- $top := 0 -}}
+{{- with index .query "box" -}}
+  {{- $edges := apply (split (index . 0) ",") "int" "." -}}
+  {{- if ne (len $edges) 4 -}}{{- errorf "box=%s of the picture %s needs four edges" (index . 0) $image.Name -}}{{- end -}}
+  {{- $left = index $edges 0 -}}
+  {{- $top = index $edges 1 -}}
+  {{- $right := index $edges 2 -}}
+  {{- $bottom := index $edges 3 -}}
+  {{- if or (gt $right $image.Width) (gt $bottom $image.Height) (ge $left $right) (ge $top $bottom) -}}
+    {{- errorf "box=%s does not fit into the picture %s with %d by %d pixels" (index . 0) $image.Name $image.Width $image.Height -}}
+  {{- end -}}
+  {{- $image = $image.Crop (printf "%dx%d TopLeft" $right $bottom) -}}
+  {{- $image = $image.Crop (printf "%dx%d BottomRight" (sub $right $left) (sub $bottom $top)) -}}
+{{- end -}}
+
+{{- $gap := 6 -}}
+{{- $width := 10 -}}
+{{- $corner := 26 -}}
+{{- $filters := slice -}}
+{{- range index .query "mark" -}}
+  {{- $above := strings.HasSuffix . "t" -}}
+  {{- $below := strings.HasSuffix . "b" -}}
+  {{- $values := apply (split (strings.TrimRight "tb" .) ",") "int" "." -}}
+  {{- if lt (len $values) 4 -}}{{- errorf "mark=%s of the picture %s needs four edges" . $image.Name -}}{{- end -}}
+  {{- $l := sub (index $values 0) $left $gap $width -}}
+  {{- $t := sub (index $values 1) $top $gap $width -}}
+  {{- $r := add (sub (index $values 2) $left) $gap $width -}}
+  {{- $b := add (sub (index $values 3) $top) $gap $width -}}
+  {{- $least := mul 2 $corner -}}
+  {{- if or (le (sub $r $l) $least) (le (sub $b $t) $least) -}}
+    {{- errorf "mark=%s of the picture %s is too small: an outline needs more than %d pixels in each direction" . $image.Name (sub $least $gap $gap $width $width) -}}
+  {{- end -}}
+  {{- $across := (resources.Get "marks/bar-across.png").Resize (printf "%dx%d Box" (sub $r $l $corner $corner) $width) -}}
+  {{- $down := (resources.Get "marks/bar-down.png").Resize (printf "%dx%d Box" $width (sub $b $t $corner $corner)) -}}
+  {{- $filters = $filters | append
+    (images.Overlay $across (add $l $corner) $t)
+    (images.Overlay $across (add $l $corner) (sub $b $width))
+    (images.Overlay $down $l (add $t $corner))
+    (images.Overlay $down (sub $r $width) (add $t $corner))
+    (images.Overlay (resources.Get "marks/corner-top-left.png") $l $t)
+    (images.Overlay (resources.Get "marks/corner-top-right.png") (sub $r $corner) $t)
+    (images.Overlay (resources.Get "marks/corner-bottom-left.png") $l (sub $b $corner))
+    (images.Overlay (resources.Get "marks/corner-bottom-right.png") (sub $r $corner) (sub $b $corner))
+  -}}
+  {{- if gt (len $values) 4 -}}
+    {{- $badge := resources.Get (printf "marks/badge-%d.png" (index $values 4)) -}}
+    {{- $x := sub $l 21 -}}
+    {{- $y := div (sub (add $t $b) $badge.Height) 2 -}}
+    {{- if $above -}}
+      {{- $x = div (sub (add $l $r) $badge.Width) 2 -}}
+      {{- $y = sub $t 21 -}}
+    {{- else if $below -}}
+      {{- $x = div (sub (add $l $r) $badge.Width) 2 -}}
+      {{- $y = sub $b 21 -}}
+    {{- else if gt (sub $b $t) 240 -}}
+      {{- $x = sub $l 28 -}}
+      {{- $y = sub $t 28 -}}
+    {{- end -}}
+    {{- $filters = $filters | append (images.Overlay $badge (int (math.Max 0 $x)) (int (math.Max 0 $y))) -}}
+  {{- end -}}
+{{- end -}}
+{{- with $filters -}}
+  {{- $image = $image.Filter . -}}
+{{- end -}}
+{{- return $image.Process "webp lossless" -}}

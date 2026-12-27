@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block body %}
+<main class="signin">
+<section class="card signin-card" aria-labelledby="invitation-title">
+<div class="signin-head">
+<img class="logo-lg" src="{{ page.logo }}" alt="">
+<h1 id="invitation-title">Link a sign-in</h1>
+<p>{{ host }}</p>
+</div>
+{% if let Some(error) = error %}
+<div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning }}"></path></svg><span>{{ error }}</span></div>
+{% endif %}
+{% if providers.is_empty() && directories.is_empty() && access.is_none() %}
+<p class="signin-ask">{{ nobody }}</p>
+{% else %}
+<p class="signin-ask">{% if !providers.is_empty() %}Sign in at your provider to link that account. {% endif %}{% if !directories.is_empty() %}A directory account links with its user name and password. {% endif %}This invitation works once.</p>
+{% if let Some(email) = access %}<p class="signin-ask">{% if email.is_empty() %}Signed in to Cloudflare Access.{% else %}Signed in to Cloudflare Access as {{ email }}.{% endif %}</p>
+{% endif %}
+{% if !providers.is_empty() || access.is_some() %}
+<div class="provider-row">
+{% if access.is_some() %}<form method="post" action="/signin/invitation/access"><input type="hidden" name="token" value="{{ token }}"><button class="btn btn-icon" type="submit" aria-label="Link Cloudflare Access" data-tip="Link Cloudflare Access">{{ crate::brands::mark(&crate::identities::Preset::CloudflareAccess)|safe }}</button></form>
+{% endif %}
+{% for provider in providers %}<form method="post" action="/signin/invitation"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="provider" value="{{ provider.id }}"><button class="btn btn-icon" type="submit" aria-label="Link {{ provider.name }}" data-tip="Link {{ provider.name }}">{{ crate::brands::mark(provider.preset)|safe }}</button></form>
+{% endfor %}
+</div>
+{% endif %}
+{% if !directories.is_empty() %}
+<form class="stack" method="post" action="/signin/invitation/directory"><input type="hidden" name="token" value="{{ token }}">
+<div class="field"><label class="label" for="name">User name</label><input class="input" id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label class="label" for="password">Password</label><input class="input" id="password" name="password" type="password" autocomplete="current-password" required></div>
+<div class="field"><label class="label" for="directory">Password from</label><select class="input" id="directory" name="directory">{% for option in directories %}<option value="{{ option.id }}">{{ option.name }}</option>{% endfor %}</select></div>
+<button class="btn btn-primary btn-block" type="submit" aria-label="Link" data-tip="Link"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TREE_STRUCTURE }}"></path></svg></button>
+</form>
+{% endif %}
+{% endif %}
+</section>
+</main>
+{% endblock %}

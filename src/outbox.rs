@@ -1,6 +1,7 @@
 //! What happened on a replica that its primary must record: audit lines,
-//! admins' sign-ins, the portal passkeys VPN users signed in with, and the
-//! places accounts signed in from. Each event
+//! admins' sign-ins, the portal passkeys VPN users signed in with, the
+//! places accounts signed in from, and the live events log streaming sends.
+//! Each event
 //! waits in the outbox, `failover/outbox.jsonl` in the panel's data
 //! directory, one JSON line per event, until the primary has taken it.
 //! Events are numbered, and the primary keeps the highest number it has
@@ -60,6 +61,15 @@ pub enum Event {
         at: u64,
         passkey: PasskeyUse,
     },
+    /// A live event the replica recorded, which the primary queues for the
+    /// log streaming destinations that take its kind.
+    Live { event: crate::events::Event },
+    /// The replica locked a VPN user whose device sent a packet Suricata
+    /// blocked.
+    Locked { user: String },
+    /// Something about a sign-in, at `at`, in Unix seconds, for the attack
+    /// protection to record and count.
+    Guard { noted: crate::guard::Noted, at: u64 },
 }
 
 /// A passkey an admin or a VPN user signed in with: its name, and its

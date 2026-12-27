@@ -1,0 +1,77 @@
+{% extends "shell.html" %}
+{% import "server_choices.html" as server_choices %}
+{% import "rule_fields.html" as rule_fields %}
+{% block content %}
+{% include "servers_head.html" %}
+<nav class="seg seg-tabs" aria-label="Server shown">{% for item in servers %}<a class="seg-item{% if item.current %} on{% endif %}" href="{{ item.href }}"{% if item.current %} aria-current="true"{% endif %}>{{ item.name }}</a>{% endfor %}</nav>
+{% if !pending.is_empty() %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ shown_name }} has firewall changes that are not applied yet. Apply or discard them <a href="{{ shown_href }}">there</a> before you change its rules here.</span></div>{% endif %}
+{% for why in unread %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>A rule of {{ shown_name }} is not shown, since this version of ocpanel cannot read it: {{ why }}.</span></div>{% endfor %}
+<section class="card" aria-labelledby="server-rules-title">
+<div class="card-h"><h2 class="card-t" id="server-rules-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SHIELD_STAR }}"></path></svg>Rules</h2><span class="act-row"><span class="pill pill-info">First match applies</span>{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="{{ adding.key }}-dialog" command="show-modal" aria-label="Add a rule" data-tip="Add a rule"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
+{% if !read %}
+<p class="card-b empty">The rules cannot be read now.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Order</th><th scope="col">ID</th><th scope="col">Rule</th><th scope="col">State</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for rule in rules %}
+<tr>
+<td data-label="Order">{{ rule.order }}</td>
+<td class="mono" data-label="ID">{{ rule.id }}</td>
+<td class="wrap"><div>{% if rule.allow %}<span class="pill pill-ok">Allow</span>{% else %}<span class="pill pill-bad">Deny</span>{% endif %} {{ crate::app::whole_dates::WholeDates(&rule.text) }}</div>{% if !rule.remark.is_empty() %}<div class="cell-sub">{{ rule.remark }}</div>{% endif %}{% if rule.log %}<div class="cell-sub">Logs each match</div>{% endif %}{% if let Err(why) = rule.copy %}<div class="cell-sub">Cannot be copied: {{ why }}</div>{% endif %}</td>
+<td data-label="State">{% if rule.on %}<span class="pill pill-ok">On</span>{% else %}<span class="pill pill-mute">Off</span>{% endif %}</td>
+{% if can_operate %}<td class="actions"><div class="row-actions">
+{% if !others.is_empty() && rule.copy.is_ok() %}<button class="btn btn-sm btn-icon" type="button" commandfor="copy-{{ rule.id }}-dialog" command="show-modal" aria-label="Copy rule {{ rule.id }} to other servers" data-tip="Copy to other servers"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button>{% endif %}
+{% if can_change %}<form method="post" action="/servers/change-rule"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="server" value="{{ shown }}"><input type="hidden" name="id" value="{{ rule.id }}"><input type="hidden" name="change" value="{% if rule.on %}off{% else %}on{% endif %}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Turn rule {{ rule.id }} {% if rule.on %}off{% else %}on{% endif %}" data-tip="Turn {% if rule.on %}off{% else %}on{% endif %}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{% if rule.on %}{{ crate::icons::TOGGLE_RIGHT }}{% else %}{{ crate::icons::TOGGLE_LEFT }}{% endif %}"></path></svg></button></form>
+<button class="btn btn-sm btn-danger btn-icon" type="button" commandfor="remove-{{ rule.id }}-dialog" command="show-modal" aria-label="Remove rule {{ rule.id }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>{% endif %}
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+<tr>
+<td>End</td>
+<td></td>
+<td class="wrap"><div><span class="pill pill-bad">Deny</span> Everything no rule above allows</div></td>
+<td data-label="State"><span class="pill pill-mute">Always</span></td>
+{% if can_operate %}<td class="actions"></td>{% endif %}
+</tr>
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+{% if can_operate %}
+<p class="hint">Each change here is applied at once.</p>
+<dialog class="card modal modal-wide" id="{{ adding.key }}-dialog" aria-labelledby="{{ adding.key }}-title">
+<form method="post" action="{{ adding.action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="shown" value="{{ shown }}">
+<div class="card-h"><h2 class="card-t" id="{{ adding.key }}-title">{{ adding.title }}</h2></div>
+<div class="card-b stack">
+{% call server_choices::choices(spots) %}{% endcall %}
+{% call rule_fields::fields(adding, address_kinds, service_kinds) %}{% endcall %}
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ adding.key }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">{{ adding.submit }}</button></div>
+</form>
+</dialog>
+{% for rule in rules %}
+{% if !others.is_empty() %}{% if let Ok(seen) = rule.copy %}<dialog class="card modal" id="copy-{{ rule.id }}-dialog" aria-labelledby="copy-{{ rule.id }}-title">
+<form method="post" action="/servers/copy-rule"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="shown" value="{{ shown }}"><input type="hidden" name="id" value="{{ rule.id }}"><input type="hidden" name="seen" value="{{ seen }}">
+<div class="card-h"><h2 class="card-t" id="copy-{{ rule.id }}-title">Copy rule {{ rule.id }} to other servers</h2></div>
+<div class="card-b stack">
+<p class="empty">{{ crate::app::whole_dates::WholeDates(&rule.sentence) }}</p>
+{% call server_choices::choices(others) %}{% endcall %}
+<div class="field"><label class="label" for="copy-{{ rule.id }}-place">Place</label><select class="input" id="copy-{{ rule.id }}-place" name="place"><option value="top">First</option><option value="end">Last</option></select></div>
+<p class="hint">A server without the networks, services or groups the rule names refuses it.</p>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="copy-{{ rule.id }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Copy and apply</button></div>
+</form>
+</dialog>{% endif %}{% endif %}
+{% if can_change %}<dialog class="card modal" id="remove-{{ rule.id }}-dialog" aria-labelledby="remove-{{ rule.id }}-title">
+<form method="post" action="/servers/change-rule"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="server" value="{{ shown }}"><input type="hidden" name="id" value="{{ rule.id }}"><input type="hidden" name="change" value="remove">
+<div class="card-h"><h2 class="card-t" id="remove-{{ rule.id }}-title">Remove rule {{ rule.id }} of {{ shown_name }}?</h2></div>
+<p class="card-b empty">{{ crate::app::whole_dates::WholeDates(&rule.sentence) }}</p>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-{{ rule.id }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove and apply</button></div>
+</form>
+</dialog>{% endif %}
+{% endfor %}
+{% endif %}
+{% endblock %}

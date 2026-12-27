@@ -11,7 +11,7 @@ use webauthn_rs::prelude::{
     WebauthnBuilder,
 };
 
-use crate::config::Host;
+use crate::config::{Host, Site, parse_origin};
 use crate::store::StoredPasskey;
 
 /// The name authenticators show when an admin's passkey is created or used.
@@ -27,12 +27,12 @@ pub const MAX_PASSKEYS: usize = 10;
 /// The longest passkey name, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
-/// The relying party for the panel's origin.
+/// The relying party for the panel or the user portal.
 #[derive(Debug, Clone)]
 pub struct RelyingParty {
-    /// The relying party ID passkeys are bound to: the panel's host name.
+    /// The relying party ID passkeys are bound to: the site's host name.
     pub id: String,
-    /// The WebAuthn verifier configured for the panel's origin.
+    /// The WebAuthn verifier configured for the site's origins.
     pub webauthn: Webauthn,
 }
 
@@ -115,11 +115,11 @@ impl RelyingParty {
     /// against the registration's state.
     pub fn finish_registration(
         &self,
-        answer: &str,
+        response: &str,
         state: &PasskeyRegistration,
     ) -> Result<Passkey, Refused> {
         let credential: RegisterPublicKeyCredential =
-            serde_json::from_str(answer).map_err(|error| {
+            serde_json::from_str(response).map_err(|error| {
                 Refused(format!("the browser's reply is not a new passkey: {error}"))
             })?;
         self.webauthn
@@ -167,10 +167,10 @@ impl RelyingParty {
     /// sign-in's state: which passkey signed, and its new counter.
     pub fn finish_sign_in(
         &self,
-        answer: &str,
+        response: &str,
         state: &PasskeyAuthentication,
     ) -> Result<AuthenticationResult, Refused> {
-        let credential: PublicKeyCredential = serde_json::from_str(answer).map_err(|error| {
+        let credential: PublicKeyCredential = serde_json::from_str(response).map_err(|error| {
             Refused(format!(
                 "the browser's reply is not a passkey signature: {error}"
             ))
@@ -238,7 +238,7 @@ impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unavailable::IpAddress => f.write_str(
-                "the panel is reached at an IP address, and browsers bind passkeys to a host name",
+                "the panel opens at an IP address, and browsers bind passkeys to a host name",
             ),
             Unavailable::Refused(reason) => write!(f, "the host name was refused: {reason}"),
             Unavailable::PortalOff => f.write_str("the user portal is off"),
@@ -250,7 +250,7 @@ impl Unavailable {
     /// Why the user portal offers no passkeys, in the portal's words.
     pub fn portal_reason(&self) -> String {
         match self {
-            Unavailable::IpAddress => "the portal is reached at an IP address, and browsers bind \
+            Unavailable::IpAddress => "the portal opens at an IP address, and browsers bind \
                                        passkeys to a host name"
                 .to_owned(),
             Unavailable::Refused(_) | Unavailable::PortalOff => self.to_string(),
@@ -258,26 +258,48 @@ impl Unavailable {
     }
 }
 
-/// Builds the relying party `name` for `https://<host>:<port>`, whose ID is
-/// the host name; the browser's passkey prompt waits `timeout`.
+/// The host name the passkeys of `site` belong to: the one in its public
+/// address when it has one, else its own. Browsers make and use a passkey
+/// only on pages at that host name.
+pub fn host_name(site: &Site) -> Result<String, Unavailable> {
+    let host = match site.public_url {
+        Some(url) => parse_origin(url).map_err(Unavailable::Refused)?.1,
+        None => site.host.clone(),
+    };
+    match host {
+        Host::Name(name) => Ok(name),
+        Host::Address(_) => Err(Unavailable::IpAddress),
+    }
+}
+
+/// Builds the relying party `name` for `site`, whose ID is the site's
+/// [`host_name`]. It accepts passkeys from the site's public address, and
+/// from its own host and port when the two have the same host name; the
+/// browser's passkey prompt waits `timeout`.
 pub fn relying_party(
     name: &str,
-    host: &Host,
-    port: u16,
+    site: &Site,
     timeout: Duration,
 ) -> Result<RelyingParty, Unavailable> {
-    let Host::Name(host) = host else {
-        return Err(Unavailable::IpAddress);
-    };
-    let origin = Url::parse(&format!("https://{host}:{port}"))
+    let id = host_name(site)?;
+    let own = format!("https://{id}:{}", site.port);
+    let origin =
+        |text: &str| Url::parse(text).map_err(|error| Unavailable::Refused(error.to_string()));
+    let main = origin(match site.public_url {
+        Some(url) => url,
+        None => &own,
+    })?;
+    let mut builder = WebauthnBuilder::new(&id, &main)
+        .map_err(|error| Unavailable::Refused(error.to_string()))?
+        .rp_name(name)
+        .timeout(timeout);
+    if matches!(site.host, Host::Name(host) if *host == id) {
+        builder = builder.append_allowed_origin(&origin(&own)?);
+    }
+    let webauthn = builder
+        .build()
         .map_err(|error| Unavailable::Refused(error.to_string()))?;
-    let webauthn = WebauthnBuilder::new(host, &origin)
-        .and_then(|builder| builder.rp_name(name).timeout(timeout).build())
-        .map_err(|error| Unavailable::Refused(error.to_string()))?;
-    Ok(RelyingParty {
-        id: host.clone(),
-        webauthn,
-    })
+    Ok(RelyingParty { id, webauthn })
 }
 
 /// The relying party `name` for the development server's plain HTTP pages at
@@ -311,7 +333,35 @@ pub mod tests {
     const WINDOW: Duration = Duration::from_secs(300);
 
     fn party(host: &str, port: u16) -> Result<RelyingParty, Unavailable> {
-        relying_party(PANEL_NAME, &Host::parse(host).unwrap(), port, WINDOW)
+        behind(host, port, None)
+    }
+
+    /// The relying party of a site at `host` and `port` whose public address
+    /// is `public_url`.
+    fn behind(
+        host: &str,
+        port: u16,
+        public_url: Option<&str>,
+    ) -> Result<RelyingParty, Unavailable> {
+        let site = Site {
+            host: &Host::parse(host).unwrap(),
+            port,
+            public_url,
+        };
+        relying_party(PANEL_NAME, &site, WINDOW)
+    }
+
+    /// Registers a passkey with `party` on a page at `origin`, then signs in
+    /// with it there. The error is the first refusal.
+    fn use_at(party: &RelyingParty, origin: &str) -> Result<(), Refused> {
+        let mut browser = Browser::at(origin);
+        let (options, state) = party
+            .begin_registration(Uuid::new_v4(), "alex", &[])
+            .unwrap();
+        let passkey = party.finish_registration(&browser.register(&options), &state)?;
+        let (options, state) = party.begin_sign_in(&[passkey]).unwrap();
+        party.finish_sign_in(&browser.sign(&options), &state)?;
+        Ok(())
     }
 
     /// A browser with a software passkey: it responds to the panel's prompts as
@@ -323,7 +373,7 @@ pub mod tests {
         /// The IDs of the passkeys it registered, which it offers at a prompt
         /// that lists none, as a browser offers the discoverable passkeys it
         /// stores.
-        held: Vec<String>,
+        registered: Vec<String>,
     }
 
     impl Browser {
@@ -331,14 +381,14 @@ pub mod tests {
             Browser {
                 origin: Url::parse(origin).unwrap(),
                 key: SoftPasskey::new(true),
-                held: Vec::new(),
+                registered: Vec::new(),
             }
         }
 
         /// The browser's response to a registration prompt, as JSON.
         pub fn register(&mut self, options: &str) -> String {
             let options: CreationChallengeResponse = serde_json::from_str(options).unwrap();
-            self.answer_registration(options)
+            self.respond_to_registration(options)
         }
 
         /// The browser's response to a prompt for a discoverable passkey. The
@@ -354,27 +404,28 @@ pub mod tests {
             );
             selection.require_resident_key = false;
             selection.resident_key = None;
-            self.answer_registration(options)
+            self.respond_to_registration(options)
         }
 
-        fn answer_registration(&mut self, options: CreationChallengeResponse) -> String {
-            let answer = self
+        fn respond_to_registration(&mut self, options: CreationChallengeResponse) -> String {
+            let credential = self
                 .key
                 .do_registration(self.origin.clone(), options)
                 .unwrap();
-            let answer = serde_json::to_value(&answer).unwrap();
-            self.held.push(answer["rawId"].as_str().unwrap().to_owned());
-            answer.to_string()
+            let credential = serde_json::to_value(&credential).unwrap();
+            self.registered
+                .push(credential["rawId"].as_str().unwrap().to_owned());
+            credential.to_string()
         }
 
         /// The browser's response to a sign-in prompt, as JSON.
         pub fn sign(&mut self, options: &str) -> String {
             let options: RequestChallengeResponse = serde_json::from_str(options).unwrap();
-            let answer = self
+            let credential = self
                 .key
                 .do_authentication(self.origin.clone(), options)
                 .unwrap();
-            serde_json::to_string(&answer).unwrap()
+            serde_json::to_string(&credential).unwrap()
         }
 
         /// The browser's response to a sign-in prompt that lists no passkeys:
@@ -387,7 +438,7 @@ pub mod tests {
                 "the prompt lists passkeys"
             );
             *listed = self
-                .held
+                .registered
                 .iter()
                 .map(|id| serde_json::json!({ "type": "public-key", "id": id }))
                 .collect();
@@ -424,6 +475,38 @@ pub mod tests {
         for host in ["192.168.1.20", "fd3e::1"] {
             let reason = party(host, DEFAULT_PORT).unwrap_err();
             assert_eq!(reason, Unavailable::IpAddress, "for {host}");
+        }
+    }
+
+    #[test]
+    fn behind_a_proxy_passkeys_belong_to_the_public_address_s_host_name() {
+        let party = behind("vpn.example.com", 8443, Some("https://panel.example.com")).unwrap();
+        assert_eq!(party.id, "panel.example.com");
+        assert_eq!(use_at(&party, "https://panel.example.com"), Ok(()));
+        assert!(use_at(&party, "https://panel.example.com:8443").is_err());
+        for host in ["192.168.1.20", "fd3e::1"] {
+            let party = behind(host, 8443, Some("https://panel.example.com:9443")).unwrap();
+            assert_eq!(party.id, "panel.example.com", "{host}");
+            let used = use_at(&party, "https://panel.example.com:9443");
+            assert_eq!(used, Ok(()), "{host}");
+        }
+        for url in ["https://192.0.2.7", "https://[2001:db8::7]:8443"] {
+            let reason = behind("vpn.example.com", 8443, Some(url)).unwrap_err();
+            assert_eq!(reason, Unavailable::IpAddress, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_public_address_at_the_site_s_own_host_name_keeps_both_addresses() {
+        let party = behind("vpn.example.com", 8443, Some("https://vpn.example.com")).unwrap();
+        assert_eq!(party.id, "vpn.example.com");
+        for (origin, works) in [
+            ("https://vpn.example.com", true),
+            ("https://vpn.example.com:8443", true),
+            ("https://vpn.example.com:9443", false),
+        ] {
+            let used = use_at(&party, origin);
+            assert_eq!(used.is_ok(), works, "{origin}: {used:?}");
         }
     }
 
@@ -478,13 +561,12 @@ pub mod tests {
 
     #[test]
     fn a_discoverable_passkey_signs_in_at_a_prompt_that_lists_no_passkeys() {
-        let party = relying_party(
-            PORTAL_NAME,
-            &Host::parse("vpn.example.com").unwrap(),
-            4443,
-            WINDOW,
-        )
-        .unwrap();
+        let site = Site {
+            host: &Host::parse("vpn.example.com").unwrap(),
+            port: 4443,
+            public_url: None,
+        };
+        let party = relying_party(PORTAL_NAME, &site, WINDOW).unwrap();
         let (options, state) = party
             .begin_discoverable_registration(Uuid::new_v4(), "sam", &[])
             .unwrap();
@@ -524,9 +606,9 @@ pub mod tests {
         let (with_one, _state) = party.begin_unlisted_sign_in(&[passkey]).unwrap();
         let (with_none, nothing) = party.begin_unlisted_sign_in(&[]).unwrap();
         assert_eq!(without_challenge(&with_one), without_challenge(&with_none));
-        let answer = browser.sign_unlisted(&with_none);
+        let response = browser.sign_unlisted(&with_none);
         assert!(
-            party.finish_sign_in(&answer, &nothing).is_err(),
+            party.finish_sign_in(&response, &nothing).is_err(),
             "a prompt for no passkeys accepted a reply"
         );
     }

@@ -1,0 +1,32 @@
+{% extends "shell.html" %}
+{% block refreshes %} data-refreshes="0"{% endblock %}
+{% block refresh_menu %}{% include "refresh_menu.html" %}{% endblock %}
+{% block content %}
+{% include "servers_head.html" %}
+<section class="card">
+{% if rows.is_empty() %}
+<p class="card-b empty">No one is connected.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">User</th><th scope="col">Server</th><th scope="col">Client</th><th scope="col">VPN address</th><th scope="col">From</th><th scope="col">Connected for</th><th scope="col">Traffic</th><th class="actions" scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td class="wrap"><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.user }}</div><div class="cell-sub">{{ row.detail }}</div></div></div></td>
+<td class="wrap" data-label="Server">{{ row.server_name }}</td>
+<td class="wrap" data-label="Client">{{ row.client }}{% if !row.client_version.is_empty() %}<div class="cell-sub">{{ row.client_version }}</div>{% endif %}</td>
+<td data-label="VPN address">{% for address in row.vpn %}<div class="mono">{{ address }}</div>{% endfor %}</td>
+<td class="mono" data-label="From">{{ row.remote }}</td>
+<td class="wrap" data-label="Connected for">{{ row.connected }}</td>
+<td data-label="Traffic"><div class="traffic"><span><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_DOWN }}"></path></svg><span class="sr-only">Sent to the user: </span>{{ row.sent }}</span><span class="cell-sub"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_UP }}"></path></svg><span class="sr-only">Received from the user: </span>{{ row.received }}</span></div></td>
+<td class="actions">{% if row.ends %}<form method="post" action="/servers/end-session"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="server" value="{{ row.server }}"><input type="hidden" name="id" value="{{ row.id }}"><input type="hidden" name="user" value="{{ row.user }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="End session {{ row.id }} of {{ row.user }} on {{ row.server_name }}" data-tip="End this session"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_OUT }}"></path></svg></button></form>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+<p class="hint">The arrows show traffic to and from each user. Ending a session disconnects the device until the user signs in again.</p>
+{% endblock %}

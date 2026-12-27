@@ -1,0 +1,4 @@
+{{- /* The old addresses of data/moved.yaml under this folder. */ -}}
+{{- range index hugo.Data.moved "explanation" -}}
+  {{- $.AddPage (dict "path" . "title" . "layout" "redirect" "params" (dict "to" .) "build" (dict "list" "never" "render" "always")) -}}
+{{- end -}}

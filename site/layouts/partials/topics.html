@@ -1,0 +1,59 @@
+{{- /* The topics of a page, one below the other: (dict "page" . "topics" .Params.features).
+Each topic has an id, a title and a text in Markdown. It can also have needs,
+tasks and limits (lists for the cards below the text), flow (a list of title
+and text, shown as boxes with arrows between them), shot (name, alt, height,
+anchor, small) and docs (page under the manual's /docs/, or url, and text). */ -}}
+{{- $page := .page -}}
+{{- range .topics }}
+<section class="topic" id="{{ .id }}" aria-labelledby="{{ .id }}-title">
+<div class="topic-side">
+<h2 id="{{ .id }}-title">{{ .title }}</h2>
+{{- with .docs }}
+<ul class="topic-docs">
+{{- range . }}
+<li><a href="{{ with .url }}{{ . }}{{ else }}{{ site.Params.docs }}docs/{{ .page }}{{ end }}">{{ partial "icon.html" (dict "name" "book-open-text") }}<span>{{ .text }}</span></a></li>
+{{- end }}
+</ul>
+{{- end }}
+</div>
+<div class="topic-main">
+{{- $beside := and .shot (default false .shot.small) }}
+{{- if $beside }}
+<div class="topic-beside">
+{{- end }}
+<div class="topic-text">
+{{ $page.RenderString (dict "display" "block") .text }}
+</div>
+{{- with .shot }}
+<figure class="shot rise">{{ partial "screenshot.html" (dict "name" .name "alt" .alt "height" .height "anchor" .anchor "sizes" (cond $beside "(min-width: 44rem) 19rem, calc(100vw - 32px)" "(min-width: 76rem) 49rem, (min-width: 60rem) 66vw, calc(100vw - 32px)")) }}</figure>
+{{- end }}
+{{- if $beside }}
+</div>
+{{- end }}
+{{- with .flow }}
+<ol class="flow">
+{{- range . }}
+<li><h3>{{ .title }}</h3><p>{{ .text }}</p></li>
+{{- end }}
+</ol>
+{{- end }}
+{{- if or .needs .tasks .limits }}
+<div class="terms">
+{{- range slice (dict "title" "What you need" "items" .needs) (dict "title" "What you have to do" "items" .tasks) (dict "title" "Limits" "items" .limits) }}
+{{- $title := .title }}
+{{- with .items }}
+<div>
+<h3>{{ $title }}</h3>
+<ul>
+{{- range . }}
+<li>{{ $page.RenderString . }}</li>
+{{- end }}
+</ul>
+</div>
+{{- end }}
+{{- end }}
+</div>
+{{- end }}
+</div>
+</section>
+{{- end }}
