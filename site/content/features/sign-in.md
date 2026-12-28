@@ -38,7 +38,7 @@ features:
     needs:
       - Choose the name of the website before your users add passkeys, and do not change it later. A passkey works only with the name for which it was made. If you change the name, all users have to add their passkeys again.
     limits:
-      - VPN clients cannot use passkeys. For the VPN itself, users still need another way to sign in.
+      - A passkey works only in a browser. A VPN client asks for the name and the password in its own window, and cannot use a passkey there. For the VPN itself, users need another way to sign in.
     docs:
       - page: users-and-groups/turn-on-the-user-portal/#passkeys-need-a-fixed-name
         text: Set the name for passkeys

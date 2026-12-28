@@ -25,14 +25,12 @@ During the update, the VPN stops for a few seconds. After that, the VPN clients 
 
 ### Which updates you get
 
-A new image is published once a week. If there is a new version of ocserv or of another important program in the image, a new image is published within a day.
-
 The part of the image name after the colon is called the tag. With the tag, you choose which updates you get:
 
 | Tag | What you get |
 |---|---|
-| `latest` | Always the newest image. |
-| `1.6` or `1.6.1` | The newest image that contains this version of ocserv. |
+| `latest` | The newest image that has been published. |
+| `1.6` or `1.6.1` | The newest published image that contains this version of ocserv. |
 | `sha-<commit>` | Always the same image. You do not get updates, and no security updates either. |
 
 Each tag also exists with `-oidc` at the end, such as `latest-oidc`. Use one of these images if your users [sign in at an identity provider](../sign-in-with-radius-or-oidc/) in the VPN client.

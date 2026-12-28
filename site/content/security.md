@@ -121,7 +121,7 @@ topics:
       This is how we protect the programs that you install:
 
       - **Packages**: Each package and each package repository has a digital signature. Your system checks the signature before it installs or updates ocpanel, so nobody can replace a package with a harmful one.
-      - **Docker image**: We build ocserv, GnuTLS and strongSwan from the source code of their developers. The build checks the signature of the source code, and stops if a signature is wrong. When one of these programs or Suricata has a new version, a new image is published within a day. A new image is also published every week, so that it contains the newest security fixes of Alpine Linux.
+      - **Docker image**: We build ocserv, GnuTLS and strongSwan from the source code of their developers. The build checks the signature of the source code, and stops if a signature is wrong.
       - **Libraries**: ocpanel uses libraries from other developers. Each change of ocpanel is checked against a public list of security problems in such libraries. A new version of a library must be at least 14 days old before we use it, unless it fixes a security problem. During this time, others can find harmful code in it.
       - **Source code**: ocpanel is free software with the license GPL-3.0. Everyone can read the source code and build the program. ocpanel is written in Rust, and the compiler is set to refuse every part of the program in which Rust cannot check the use of memory.
     tasks:
@@ -131,7 +131,7 @@ topics:
       - page: get-started/update-and-remove/
         text: Update or remove ocpanel
       - url: https://wiki.variablyconstant.com/docker-openconnect/guide/how-the-image-stays-current/
-        text: How the image stays current
+        text: What the image contains
   - id: tests
     title: How we test the security
     text: |

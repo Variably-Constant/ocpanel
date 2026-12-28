@@ -100,7 +100,7 @@ features:
   - id: reverse-proxy
     title: One port for the VPN and a web server
     text: |
-      Normally, a web server and a VPN server cannot both use port 443 on the same computer. A reverse proxy solves this. It looks at the name that the client has asked for, and passes the connection to the web server or to the VPN server. It does not decrypt the connections for the VPN. The manual has examples for Traefik and HAProxy.
+      Normally, a web server and a VPN server cannot both use port 443 on the same computer. A reverse proxy solves this. It looks at the name that the client has asked for, and passes the connection to the web server or to the VPN server. It does not decrypt the connections for the VPN. The manual has examples for nginx, Traefik and HAProxy.
     needs:
       - You need a reverse proxy that can pass on a connection without decrypting it, and that supports the PROXY protocol. With this protocol, the proxy tells the VPN server the address of each client.
     docs:
@@ -111,7 +111,7 @@ features:
     text: |
       ocpanel has packages for Debian, Ubuntu, Fedora, RHEL and Alpine, for the processors x86-64, ARM64 and ARMv7. The packages are signed, and your system checks the signature before it installs a package. For other systems, each release contains the program with an installation script.
 
-      The Docker image docker-openconnect contains the whole server with ocserv, ocpanel, strongSwan and Suricata. A new image is published every week. When ocserv or another important program in the image has a new version, a new image is published within a day.
+      The Docker image docker-openconnect contains the whole server with ocserv, ocpanel, strongSwan and Suricata. Before an image is published, VPN clients connect to it and test it. If a test fails, the image is not published.
 
       The package repository also has an ocserv for Alpine and Debian 13 with all features on these pages, and an OpenConnect with post-quantum keys for Debian 13 and Ubuntu.
     needs:
