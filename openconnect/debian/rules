@@ -1,18 +1,23 @@
 #!/usr/bin/make -f
-# openconnect linked to a GnuTLS of its own. The source package's leancrypto
-# and gnutls components build first and install into /usr/lib/openconnect/gnutls
-# in the build container, as private-gnutls.mk does for ocserv's package too,
-# after its nettle component on a release whose own nettle is older than
-# GnuTLS needs; openconnect builds against that GnuTLS, and libopenconnect5
-# contains those libraries there, where libopenconnect finds GnuTLS and GnuTLS
-# finds the others by their run paths. The system's GnuTLS stays as it is.
-# Since the build installs into /usr/lib/openconnect/gnutls, it runs only in a
-# container.
+# openconnect with a GnuTLS of its own inside of libopenconnect.so.5, which
+# exports none of GnuTLS's functions. A program that has loaded the system's
+# GnuTLS already, as NetworkManager's sign-in window has, can therefore use
+# the library too: the loader never loads two shared libraries with the name
+# libgnutls.so.30. The source package's leancrypto and gnutls components build
+# first, as static libraries, into /usr/lib/openconnect/gnutls in the build
+# container (private-gnutls.mk, which ocserv's package uses too), after its
+# nettle component on a release whose own nettle is older than GnuTLS needs;
+# openconnect then builds against them. Since the build installs into
+# /usr/lib/openconnect/gnutls, it runs only in a container.
 
 private := /usr/lib/openconnect/gnutls
+gnutls_static := yes
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
-export DEB_LDFLAGS_MAINT_APPEND = -Wl,-rpath,$(private)/lib
+# A static GnuTLS names every library that it can use. The packages depend on
+# those that openconnect does use, and a function that no library has ends the
+# build.
+export DEB_LDFLAGS_MAINT_APPEND = -Wl,--as-needed -Wl,-z,defs
 DPKG_EXPORT_BUILDFLAGS = 1
 include /usr/share/dpkg/buildflags.mk
 include /usr/share/dpkg/buildopts.mk
@@ -50,7 +55,9 @@ override_dh_auto_configure:
 		--with-gnutls \
 		--with-default-gnutls-priority='$(priority)' \
 		--without-gnutls-version-check \
-		--with-vpnc-script=/usr/share/vpnc-scripts/vpnc-script
+		--with-vpnc-script=/usr/share/vpnc-scripts/vpnc-script \
+		GNUTLS_CFLAGS=-I$(private)/include \
+		GNUTLS_LIBS="$$(PKG_CONFIG_PATH=$(private)/lib/pkgconfig pkg-config --static --libs gnutls) -lleancrypto"
 	$(MAKE) version.c
 	sed -i -e 's|".*"|"v$(DEB_VERSION)"|' version.c
 
@@ -58,15 +65,12 @@ override_dh_auto_configure:
 # installs the packages in a clean container and runs openconnect instead.
 override_dh_auto_test:
 
+# A program that uses the library does not need GnuTLS's own pkg-config file:
+# the library contains GnuTLS.
 override_dh_auto_install:
 	dh_auto_install
-	install -d debian/libopenconnect5$(private)/lib
-	cp -a $(private)/lib/libgnutls.so.30* $(private)/lib/libleancrypto.so.* \
-		debian/libopenconnect5$(private)/lib/
-	if [ -n "$(NETTLE_VERSION)" ]; then \
-		cp -a $(private)/lib/libnettle.so.* $(private)/lib/libhogweed.so.* \
-			debian/libopenconnect5$(private)/lib/; \
-	fi
+	sed -i -e '/^Requires\.private:/s/ gnutls\b//' debian/tmp/usr/lib/*/pkgconfig/openconnect.pc
+	! grep '^Requires.*gnutls' debian/tmp/usr/lib/*/pkgconfig/openconnect.pc
 
 override_dh_auto_clean:
 	dh_auto_clean
@@ -89,18 +93,6 @@ override_dh_dwz:
 
 override_dh_strip:
 	dh_strip --no-automatic-dbgsym
-
-# The private libraries are libopenconnect's alone: no shlibs entry offers
-# them to other packages, and libopenconnect's own dependencies are found
-# beside them.
-override_dh_makeshlibs:
-	dh_makeshlibs -X$(private)
-
-# The openconnect program links the private GnuTLS too, which lives in
-# libopenconnect5 and has no shlibs entry; control makes openconnect depend
-# on the libopenconnect5 of the same build instead.
-override_dh_shlibdeps:
-	dh_shlibdeps -l$(CURDIR)/debian/libopenconnect5$(private)/lib -- --ignore-missing-info
 
 # dpkg-gencontrol takes the substitution variable from the command line, and
 # dpkg-genchanges from debian/substvars.

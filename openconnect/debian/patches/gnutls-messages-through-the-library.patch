@@ -1,0 +1,54 @@
+Description: Switch on GnuTLS's messages through the library
+ libopenconnect contains its GnuTLS and exports none of GnuTLS's functions.
+ The option --gnutls-debug of the openconnect program therefore calls a
+ function of libopenconnect that only this program uses.
+Author: Variably Constant <admin@variablyconstant.com>
+Forwarded: not-needed
+
+--- a/gnutls.c
++++ b/gnutls.c
+@@ -2576,6 +2576,12 @@
+ 	}
+ }
+
++void openconnect_log_gnutls(int level, void (*log)(int level, const char *str))
++{
++	gnutls_global_set_log_level(level);
++	gnutls_global_set_log_function(log);
++}
++
+ int openconnect_init_ssl(void)
+ {
+ #ifdef _WIN32
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -140,6 +140,7 @@
+ 	openconnect_sha1;
+ 	openconnect_version_str;
+ 	openconnect_read_file;
++	openconnect_log_gnutls;
+  local:
+ 	*;
+ };
+--- a/main.c
++++ b/main.c
+@@ -2255,8 +2255,7 @@
+ #ifdef OPENCONNECT_GNUTLS
+ 		case OPT_GNUTLS_DEBUG:
+ 			assert_nonnull_config_arg("gnutls-debug", config_arg);
+-			gnutls_global_set_log_level(atoi(config_arg));
+-			gnutls_global_set_log_function(oc_gnutls_log_func);
++			openconnect_log_gnutls(atoi(config_arg), oc_gnutls_log_func);
+ 			break;
+ #endif
+ 		case OPT_CIPHERSUITES:
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -1476,6 +1476,7 @@
+
+ /* {gnutls,openssl}.c */
+ const char *openconnect_get_tls_library_version(void);
++void openconnect_log_gnutls(int level, void (*log)(int level, const char *str));
+ int can_enable_insecure_crypto(void);
+ int ssl_nonblock_read(struct openconnect_info *vpninfo, int dtls, void *buf, int maxlen);
+ int ssl_nonblock_write(struct openconnect_info *vpninfo, int dtls, void *buf, int buflen);

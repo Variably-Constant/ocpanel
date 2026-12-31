@@ -3,13 +3,29 @@
 # private, the prefix it installs into, and jobs, and after including
 # /usr/share/dpkg/buildflags.mk. build_private_gnutls builds the source
 # package's leancrypto and gnutls components into $(private) with the options
-# of the Alpine package's APKBUILD: leancrypto as a shared library without the
-# parts GnuTLS does not use, its assembly or its test programs, then GnuTLS
-# with leancrypto. When NETTLE_VERSION is set, as openconnect's build.sh sets
-# it for a release whose own nettle is older than GnuTLS needs, the source
-# package has a nettle component too, which builds into $(private) first and
-# which GnuTLS then finds there through pkg-config. clean_private_gnutls
-# removes what that leaves in the tree.
+# of the Alpine package's APKBUILD: leancrypto without the parts GnuTLS does
+# not use, its assembly or its test programs, then GnuTLS with leancrypto.
+# When NETTLE_VERSION is set, as openconnect's build.sh sets it for a release
+# whose own nettle is older than GnuTLS needs, the source package has a nettle
+# component too, which builds into $(private) first and which GnuTLS then finds
+# there through pkg-config. clean_private_gnutls removes what that leaves in
+# the tree.
+
+# The three are shared libraries, or static ones for a package whose rules set
+# gnutls_static to yes before they include this file, and whose own library
+# then contains them. Static objects are compiled for use in a shared library,
+# and GnuTLS's functions for keys in a TPM stay out, since openconnect has its
+# own with the same names.
+ifeq ($(gnutls_static),yes)
+leancrypto_kind := static
+nettle_kind := --disable-shared
+gnutls_kind := --enable-static --disable-shared --with-pic --disable-tools \
+	--disable-tests --without-tpm2 --without-tpm
+else
+leancrypto_kind := shared
+nettle_kind := --disable-static
+gnutls_kind := --disable-static
+endif
 
 # leancrypto sets _FORTIFY_SOURCE itself, at 3 where the compiler supports
 # it, and meson keeps only the last of identical -U flags, so the build
@@ -38,11 +54,11 @@ define write_fips_checksum
 endef
 
 ifneq ($(NETTLE_VERSION),)
-# The shared libraries alone, without the manual, which needs makeinfo, or
-# the benchmark's link to OpenSSL.
+# The libraries alone, without the manual, which needs makeinfo, or the
+# benchmark's link to OpenSSL.
 define build_private_nettle
 	cd nettle && ./configure --prefix=$(private) --libdir=$(private)/lib \
-		--disable-static --disable-documentation --disable-openssl
+		$(nettle_kind) --disable-documentation --disable-openssl
 	$(MAKE) -C nettle -j$(jobs)
 	$(MAKE) -C nettle install
 endef
@@ -53,7 +69,8 @@ define build_private_gnutls
 	$(build_private_nettle)
 	cd leancrypto && CPPFLAGS="$(leancrypto_cppflags)" meson setup build \
 		--prefix=$(private) --libdir=lib --buildtype=plain \
-		-Ddefault_library=shared -Ddisable-asm=true -Dapps=disabled -Dtests=disabled \
+		-Ddefault_library=$(leancrypto_kind) \
+		-Ddisable-asm=true -Dapps=disabled -Dtests=disabled \
 		-Dascon=disabled -Dascon_keccak=disabled \
 		-Dbike_5=disabled -Dbike_3=disabled -Dbike_1=disabled \
 		-Dkyber_x25519=disabled -Ddilithium_ed25519=disabled \
@@ -76,7 +93,7 @@ define build_private_gnutls
 		LEANCRYPTO_CFLAGS="-I$(private)/include" \
 		LEANCRYPTO_LIBS="-L$(private)/lib -lleancrypto" \
 		./configure --prefix=$(private) --sysconfdir=/etc --enable-ktls \
-		--disable-openssl-compatibility --disable-rpath --disable-static \
+		--disable-openssl-compatibility --disable-rpath $(gnutls_kind) \
 		--disable-valgrind-tests --disable-doc --disable-cxx --disable-gcc-warnings \
 		--with-leancrypto --with-default-trust-store-file=/etc/ssl/certs/ca-certificates.crt \
 		$(gnutls_options)

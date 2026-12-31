@@ -1,10 +1,10 @@
 #!/bin/sh
 # Builds the openconnect client's .deb packages, openconnect, libopenconnect5
 # and libopenconnect-dev, for the Debian or Ubuntu release and architecture
-# this runs on, linked to a GnuTLS of their own built with leancrypto, the
-# same build ocserv's package uses (../ocserv/private-gnutls.mk). On a release
-# whose own nettle is older than GnuTLS needs, as Ubuntu 24.04's is, GnuTLS
-# is built with a nettle of its own too. Runs as root in a debian:trixie,
+# this runs on. libopenconnect contains a GnuTLS of its own built with
+# leancrypto, with the options of ocserv's package (../ocserv/private-gnutls.mk).
+# On a release whose own nettle is older than GnuTLS needs, as Ubuntu 24.04's
+# is, it contains a nettle of its own too. Runs as root in a debian:trixie,
 # ubuntu:24.04 or ubuntu:26.04 container that has the repository's ocserv and
 # openconnect directories mounted side by side. GNUTLS_VERSION,
 # LEANCRYPTO_VERSION and NETTLE_VERSION name the GnuTLS, leancrypto and
@@ -18,9 +18,10 @@
 #   build.sh deb-smoke <out dir>
 #       Installs openconnect from <out dir> through apt, which must prefer
 #       it and its libopenconnect5 to the release's own, and checks that it
-#       runs and that libopenconnect loads GnuTLS, and GnuTLS leancrypto, and
-#       nettle when the package has its own, from the package's private
-#       directory.
+#       runs, that libopenconnect contains GnuTLS, leancrypto and, where the
+#       package has its own, nettle, that it exports none of their functions,
+#       and that a program that has loaded the release's GnuTLS first can
+#       connect with it.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +35,6 @@ work=/tmp/openconnect-build
 ocserv_dir=$here/../ocserv
 # shellcheck source=ocserv/releases.sh
 . "$ocserv_dir/releases.sh"
-private=/usr/lib/openconnect/gnutls
 
 # fetch_nettle_release <dir> downloads the nettle release NETTLE_VERSION
 # names, the newest of nettle 3 when unset, into <dir> once its signature
@@ -120,9 +120,9 @@ deb_lay_out() {
         "$gnutls_version" "$leancrypto_version" "$nettle_version" >"$tree/debian/versions.mk"
     {
         printf 'openconnect (%s-%s) %s; urgency=medium\n\n' "$version" "$revision" "$codename"
-        printf '  * openconnect %s linked to GnuTLS %s built with leancrypto %s%s,\n' \
+        printf '  * openconnect %s with GnuTLS %s built with leancrypto %s%s\n' \
             "$version" "$gnutls_version" "$leancrypto_version" "${nettle_version:+ and nettle $nettle_version}"
-        printf '    all private to libopenconnect, for ML-KEM key exchange.\n\n'
+        printf '    inside of libopenconnect, for ML-KEM key exchange.\n\n'
         printf ' -- %s  %s\n' "$deb_maintainer" "$(date -R)"
     } >"$tree/debian/changelog"
     cd "$tree"
@@ -175,21 +175,96 @@ case ${1:-} in
         openconnect --version
         library=$(dpkg -L libopenconnect5 | awk '/\/libopenconnect\.so\.5$/ { print; exit }')
         [ -n "$library" ] || { echo "libopenconnect5 contains no libopenconnect.so.5" >&2; exit 1; }
-        ldd "$library" >/tmp/libopenconnect-ldd
-        awk -v want="$private/lib/libgnutls.so.30" 'index($0, want) { found = 1 } END { exit !found }' \
-            /tmp/libopenconnect-ldd || { echo "libopenconnect does not load GnuTLS from $private" >&2; exit 1; }
-        ldd "$private/lib/libgnutls.so.30" >/tmp/gnutls-ldd
-        awk -v want="$private/lib/libleancrypto.so" 'index($0, want) { found = 1 } END { exit !found }' \
-            /tmp/gnutls-ldd || { echo "GnuTLS does not load leancrypto from $private" >&2; exit 1; }
-        if [ -n "$(find "$private/lib" -maxdepth 1 -name 'libnettle.so.*')" ]; then
-            for want in libnettle.so libhogweed.so; do
-                awk -v want="$private/lib/$want" 'index($0, want) { found = 1 } END { exit !found }' \
-                    /tmp/gnutls-ldd || { echo "GnuTLS does not load ${want%.so} from $private" >&2; exit 1; }
-            done
-            echo "GnuTLS loads its own nettle from $private"
-        fi
+        # configure names the program that opens the user's browser, for a
+        # sign-in there, only if the build has it.
+        case $(tr -d '\0' <"$library") in
+            */usr/bin/xdg-open*) echo "libopenconnect opens the user's browser" ;;
+            *) echo "libopenconnect does not know how to open a browser" >&2; exit 1 ;;
+        esac
         dpkg-query -W -f='${Package} ${Version}\n' openconnect libopenconnect5
         echo "openconnect installs and runs"
+        apt-get install -y -qq --no-install-recommends gcc libc6-dev pkg-config libopenconnect-dev >/dev/null
+        printf '%s\n' '#include <openconnect.h>' '#include <stdio.h>' \
+            'int main(void) { return puts(openconnect_get_version()) < 0; }' >/tmp/version.c
+        # pkg-config prints several options.
+        # shellcheck disable=SC2046
+        gcc /tmp/version.c -o /tmp/version $(pkg-config --cflags --libs openconnect)
+        /tmp/version
+        echo "a program builds with libopenconnect-dev and pkg-config"
+        # What the library contains, as the package's summary names it, it
+        # does not load as a shared library.
+        contains="gnutls leancrypto"
+        case $(dpkg-query -W -f='${binary:Summary}' libopenconnect5) in
+            *", nettle "*) contains="$contains nettle hogweed" ;;
+        esac
+        loads=$(readelf -d "$library")
+        for name in $contains; do
+            case $loads in
+                *"[lib$name."*)
+                    echo "libopenconnect loads a shared lib$name" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+        echo "libopenconnect contains its own $contains"
+        # A function of GnuTLS that the library exported would take the place
+        # of the release's in a program that uses both.
+        nm -D --defined-only "$library" >/tmp/exported
+        while read -r _ _ name; do
+            case $name in
+                openconnect_* | OPENCONNECT_*) ;;
+                *) echo "libopenconnect exports $name" >&2; exit 1 ;;
+            esac
+        done </tmp/exported
+        echo "libopenconnect exports its own functions alone"
+        apt-get install -y -qq --no-install-recommends libgnutls28-dev openssl >/dev/null
+        # pkg-config prints several options.
+        # shellcheck disable=SC2046
+        gcc -Wall -Werror "$here/beside-gnutls.c" -o /tmp/beside-gnutls -Wl,--no-as-needed \
+            $(pkg-config --cflags --libs gnutls openconnect)
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+            -subj /CN=localhost -keyout /tmp/server.key -out /tmp/server.crt 2>/tmp/server-key.log
+        # The server sends back what it gets, reversed. That is no answer that
+        # libopenconnect knows, so it reports the TLS connection and ends.
+        openssl s_server -accept 127.0.0.1:4443 -key /tmp/server.key -cert /tmp/server.crt -rev \
+            >/tmp/server.log 2>&1 &
+        tries=0
+        until openssl s_client -connect 127.0.0.1:4443 </dev/null >/tmp/client.log 2>&1; do
+            tries=$((tries + 1))
+            if [ "$tries" -ge 20 ]; then
+                cat /tmp/server.log >&2
+                echo "the TLS server of this check does not respond" >&2
+                exit 1
+            fi
+            sleep 1
+        done
+        timeout 60 /tmp/beside-gnutls https://127.0.0.1:4443/ >/tmp/beside-gnutls.log 2>&1 ||
+            echo "beside-gnutls ended with status $?" >>/tmp/beside-gnutls.log
+        cat /tmp/beside-gnutls.log
+        # An openssl that has the hybrid group offers it.
+        group=""
+        case $(openssl list -kem-algorithms) in
+            *X25519MLKEM768*) group=X25519-MLKEM768 ;;
+        esac
+        case $(cat /tmp/beside-gnutls.log) in
+            *"Connected to HTTPS on "*"$group"*) ;;
+            *)
+                echo "libopenconnect cannot connect${group:+ with $group} beside the release's GnuTLS" >&2
+                exit 1
+                ;;
+        esac
+        echo "a program that has loaded the release's GnuTLS connects${group:+ with $group}"
+        # The server's nonsense ends the program with an error here too.
+        openconnect --gnutls-debug=4 --non-inter --authenticate https://127.0.0.1:4443/ \
+            </dev/null >/tmp/gnutls-debug.log 2>&1 || echo "openconnect ended with status $?"
+        case $(cat /tmp/gnutls-debug.log) in
+            *"HSK["*) echo "openconnect --gnutls-debug shows the messages of the library's GnuTLS" ;;
+            *)
+                cat /tmp/gnutls-debug.log >&2
+                echo "openconnect --gnutls-debug shows no messages of the library's GnuTLS" >&2
+                exit 1
+                ;;
+        esac
         ;;
     *)
         echo "usage: build.sh deb-package|deb-smoke ..." >&2
